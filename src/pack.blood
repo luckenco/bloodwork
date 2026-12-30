@@ -1,30 +1,41 @@
-/// Terminal formatters for `draws`, `markers`, `convert`, and `ingest --dry-run`.
+/// Terminal formatters for `stats`, `draws`, `markers`, `convert`, and `ingest --dry-run`.
 namespace bloodwork
 
-priv fn format_range_bounds(low: Option<f64>, high: Option<f64>, decimals: u64) -> str {
-    match (low, high) {
-        (.Some(lo), .Some(hi)) => "${format_num(lo, decimals)}-${format_num(hi, decimals)}"
-        (.None, .Some(hi)) => "<=${format_num(hi, decimals)}"
-        (.Some(lo), .None) => ">=${format_num(lo, decimals)}"
-        (.None, .None) => "-"
+priv fn find_point_for_draw(points: [SeriesPoint], draw_id: i64, decimals: u64) -> str {
+    for p in points {
+        if p.draw_id == draw_id {
+            return format_num(p.display_value, decimals)
+        }
+    }
+    "-"
+}
+
+priv fn find_ratio_for_draw(points: [RatioPoint], draw_id: i64, decimals: u64) -> str {
+    for p in points {
+        if p.draw_id == draw_id {
+            return format_num(p.value, decimals)
+        }
+    }
+    "-"
+}
+
+priv fn format_baseline_cell(mean: f64, sd: Option<f64>, decimals: u64, count: u64) -> str {
+    if count < 2u64 {
+        return "-"
+    }
+    let m_str: str = format_num(mean, decimals)
+    match sd {
+        .Some(s) => "$m_str±${format_num(s, decimals)}"
+        .None => m_str
     }
 }
 
-priv fn convert_custom_compatible(val: f64, from_unit: str, to_unit: str) -> Option<f64> {
-    let u1: str = normalize_unit(from_unit)
-    let u2: str = normalize_unit(to_unit)
-    if u1 == u2 { return .Some(val) }
-    if mass_conc_g_per_l(u1) is .Some(a) && mass_conc_g_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
-    if molar_conc_mol_per_l(u1) is .Some(a) && molar_conc_mol_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
-    if iu_conc_per_l(u1) is .Some(a) && iu_conc_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
-    .None
+priv fn format_flags_cell(flags: Vec<str>, fallback: str) -> str {
+    if flags.is_empty() { fallback.clone() } else { std.text.join(flags, ",") }
 }
 
-priv fn scale_bound(spec: MarkerSpec, bound_us: Option<f64>, units: UnitSystem) -> Option<f64> {
-    match bound_us {
-        .Some(v) => .Some(value_in_units(spec, v, units))
-        .None => .None
-    }
+priv fn md_cell(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
 }
 
 priv fn format_raw_num(val: f64) -> str {
@@ -33,6 +44,133 @@ priv fn format_raw_num(val: f64) -> str {
     if a == 0.0 || a >= 0.1 { format_num(val, 2u64) }
     else if a >= 0.0001 { format_num(val, 4u64) }
     else { std.text.show(val) }
+}
+
+/// Renders a multi-draw longitudinal summary table for `bloodwork stats`.
+priv fn render_stats_overview(
+    report: AnalysisReport,
+    panel_filter: Option<Panel>,
+    flagged_only: bool,
+    filtered_empty: bool,
+) -> str {
+    let units_label: str = if report.units is .Us { "US Conventional" } else { "SI" }
+    let out: str = ""
+    if report.draws.is_empty() {
+        if filtered_empty {
+            out.push("# Bloodwork Context\nNo bloodwork draws match the selected date/window filter.\n")
+        } else {
+            out.push("# Bloodwork Context\nNo bloodwork draws stored yet.\n")
+        }
+        return out
+    }
+
+    let n_draws: u64 = report.draws.len()
+    let first_date: str = report.draws[0u64].draw_date.clone()
+    let last_date: str = report.draws[n_draws - 1u64].draw_date.clone()
+
+    out.push("# Longitudinal Bloodwork Summary\n")
+    out.push("- Draws: $n_draws ($first_date to $last_date) | Units: $units_label (all historical values normalized)\n")
+    out.push("- Draw log: ")
+    for i in 0u64..report.draws.len() {
+        let d: DrawHeader = report.draws[i].clone()
+        if i > 0u64 { out.push(", ") }
+        let fast_tag: str = if d.fasted { "fasted" } else { "unfasted" }
+        out.push("${d.draw_date} (${md_cell(d.lab_name)}, $fast_tag)")
+    }
+    out.push("\n- Legend: `Ref`=lab/clinical reference, `Opt`=longevity/optimal target, `ΔPrev`=% change vs prior draw, `Base`=personal mean±SD, `Z`=latest deviation vs prior personal baseline in SDs (`s`).\n\n")
+
+    let signal_lines: Vec<str> = []
+    let matched_count: u64 = 0u64
+    let ranged_count: u64 = 0u64
+    for m in report.markers {
+        if panel_filter is .Some(pf) && m.panel != pf { continue }
+        matched_count += 1u64
+        if m.range_status != "UNRANGED" { ranged_count += 1u64 }
+        if m.actionable {
+            let flg: str = format_flags_cell(m.flags, m.range_status)
+            let delta_note: str = match m.delta_pct { .Some(p) => ", ΔPrev ${format_signed_pct(p)}", .None => "" }
+            let date_note: str = if m.latest_date != last_date { " (as of ${m.latest_date})" } else { "" }
+            signal_lines.push("- **${md_cell(m.display_name)}**: ${format_num(m.latest, m.decimals)} ${md_cell(m.unit)}$date_note [$flg] (Ref ${format_range_bounds(m.ref_low, m.ref_high, m.decimals)}, Opt ${format_range_bounds(m.opt_low, m.opt_high, m.decimals)}$delta_note)")
+        }
+    }
+    for r in report.ratios {
+        if panel_filter.is_some() { continue }
+        matched_count += 1u64
+        if r.status != "UNRANGED" { ranged_count += 1u64 }
+        if r.actionable {
+            let r_date: view str = if !r.points.is_empty() { r.points[r.points.len() - 1u64].draw_date } else { last_date }
+            let date_note: str = if r_date != last_date { " (as of $r_date)" } else { "" }
+            signal_lines.push("- **${md_cell(r.name)}**: ${format_num(r.latest, r.decimals)} ${md_cell(r.unit)}$date_note [${r.status}] (Ref ${format_range_bounds(r.ref_low, r.ref_high, r.decimals)}, Opt ${format_range_bounds(r.opt_low, r.opt_high, r.decimals)})")
+        }
+    }
+
+    let unranged_count: u64 = matched_count - ranged_count
+    out.push("## Key Signals & Out-of-Target Shifts\n")
+    if matched_count == 0u64 {
+        out.push("- No measured biomarkers match the selected filter.\n\n")
+    } else if signal_lines.is_empty() && ranged_count == 0u64 {
+        out.push("- Measured biomarkers have no reference or optimal bounds configured.\n\n")
+    } else if signal_lines.is_empty() && unranged_count > 0u64 {
+        out.push("- All ranged biomarkers and derived ratios are within reference and optimal targets ($unranged_count custom/unranged biomarker(s) have no reference bounds configured).\n\n")
+    } else if signal_lines.is_empty() {
+        out.push("- All measured biomarkers and derived ratios are within reference and optimal targets.\n\n")
+    } else {
+        for sl in signal_lines { out.push("$sl\n") }
+        out.push("\n")
+    }
+
+    if panel_filter.is_none() {
+        let ratio_rows: Vec<DerivedRatioStats> = []
+        for r in report.ratios {
+            if !flagged_only || r.actionable { ratio_rows.push(r.clone()) }
+        }
+        if !ratio_rows.is_empty() {
+            out.push("## Derived Clinical Ratios\nRatio | Unit | Ref | Opt")
+            for d in report.draws { out.push(" | ${d.draw_date}") }
+            out.push(" | ΔPrev | Status\n--- | --- | --- | ---")
+            for _ in report.draws { out.push(" | ---") }
+            out.push(" | --- | ---\n")
+
+            for r in ratio_rows {
+                let delta_s: str = match r.delta_pct { .Some(p) => format_signed_pct(p), .None => "-" }
+                out.push("${md_cell(r.name)} | ${md_cell(r.unit)} | ${format_range_bounds(r.ref_low, r.ref_high, r.decimals)} | ${format_range_bounds(r.opt_low, r.opt_high, r.decimals)}")
+                for d in report.draws {
+                    out.push(" | ${find_ratio_for_draw(r.points.view_of(), d.id, r.decimals)}")
+                }
+                out.push(" | $delta_s | ${r.status}\n")
+            }
+            out.push("\n")
+        }
+    }
+
+    for p in all_panels() {
+        if panel_filter is .Some(pf) && p != pf { continue }
+        let panel_markers: Vec<MarkerStats> = []
+        for m in report.markers {
+            if m.panel == p && (!flagged_only || m.actionable) {
+                panel_markers.push(m.clone())
+            }
+        }
+        if panel_markers.is_empty() { continue }
+
+        out.push("## ${panel_title(p)}\nMarker | Unit | Ref | Opt")
+        for d in report.draws { out.push(" | ${d.draw_date}") }
+        out.push(" | ΔPrev | Base(μ±σ) | Z | Flags\n--- | --- | --- | ---")
+        for _ in report.draws { out.push(" | ---") }
+        out.push(" | --- | --- | --- | ---\n")
+
+        for m in panel_markers {
+            let delta_s: str = match m.delta_pct { .Some(pct) => format_signed_pct(pct), .None => "-" }
+            let z_s: str = match m.personal_z { .Some(z) => format_signed_z(z), .None => "-" }
+            out.push("${md_cell(m.display_name)} | ${md_cell(m.unit)} | ${format_range_bounds(m.ref_low, m.ref_high, m.decimals)} | ${format_range_bounds(m.opt_low, m.opt_high, m.decimals)}")
+            for d in report.draws {
+                out.push(" | ${find_point_for_draw(m.points.view_of(), d.id, m.decimals)}")
+            }
+            out.push(" | $delta_s | ${format_baseline_cell(m.mean, m.sd, m.decimals, m.points.len())} | $z_s | ${format_flags_cell(m.flags, m.range_status)}\n")
+        }
+        out.push("\n")
+    }
+    out
 }
 
 priv fn pad_right(s: str, width: u64) -> str {
@@ -47,6 +185,39 @@ priv fn pad_right(s: str, width: u64) -> str {
     while cols < width {
         out.push_byte(' ')
         cols += 1u64
+    }
+    out
+}
+
+/// Renders a single biomarker's full draw-by-draw trajectory for `bloodwork stats <marker>`.
+priv fn render_single_marker_detail(m: MarkerStats, raw_rows: [StoredMeasurement]) -> str {
+    let out: str = ""
+    out.push("${m.display_name} (${m.marker_id}) — Panel: ${panel_title(m.panel)}\n")
+    out.push("Canonical Unit: ${m.unit} | Ref: ${format_range_bounds(m.ref_low, m.ref_high, m.decimals)} | Optimal: ${format_range_bounds(m.opt_low, m.opt_high, m.decimals)}\n")
+    let z_s: str = match m.personal_z {
+        .Some(z) => format_signed_z(z)
+        .None => if m.points.len() < 3u64 { "n/a (need >=3 draws)" } else { "n/a (prior baseline SD below minimum floor)" }
+    }
+    out.push("Summary (${m.points.len()} draws): Latest ${format_num(m.latest, m.decimals)} on ${m.latest_date} | Mean±SD: ${format_baseline_cell(m.mean, m.sd, m.decimals, m.points.len())} | Min..Max: ${format_num(m.min_val, m.decimals)}..${format_num(m.max_val, m.decimals)} | Personal Z: $z_s | Status: ${format_flags_cell(m.flags, m.range_status)}\n\n")
+    out.push("Date       | Lab          | Value (${m.unit}) | Raw Reported       | ΔPrev\n")
+    out.push("-----------+--------------+---------------+--------------------+--------\n")
+
+    for i in 0u64..m.points.len() {
+        let pt: SeriesPoint = m.points[i].clone()
+        let raw_str: str = for rr in raw_rows {
+            if rr.draw_id == pt.draw_id {
+                break "${format_raw_num(rr.raw_value)} ${rr.raw_unit}"
+            }
+        } else {
+            "-"
+        }
+        let delta_s: str = if i > 0u64 && m.points[i - 1u64].display_value.abs() > 0.000000000000001 {
+            let prev_v: f64 = m.points[i - 1u64].display_value
+            format_signed_pct(((pt.display_value - prev_v) / prev_v) * 100.0)
+        } else {
+            "-"
+        }
+        out.push("${pad_right(pt.draw_date, 10u64)} | ${pad_right(pt.lab_name, 12u64)} | ${pad_right(format_num(pt.display_value, m.decimals), 13u64)} | ${pad_right(raw_str, 18u64)} | $delta_s\n")
     }
     out
 }

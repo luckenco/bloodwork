@@ -1,0 +1,499 @@
+/// Longitudinal biomarker statistics, personal Z-score baselines, trend flags, and derived clinical ratios.
+namespace bloodwork
+
+@derive(Eq)
+pub struct DrawHeader {
+    pub id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: bool
+}
+
+@derive(Eq)
+pub struct SeriesPoint {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub us_value: f64
+    pub display_value: f64
+    pub lab_ref_low_us: Option<f64>
+    pub lab_ref_high_us: Option<f64>
+    pub printed_flag: str
+}
+
+@derive(Eq)
+pub struct MarkerStats {
+    pub marker_id: str
+    pub display_name: str
+    pub panel: Panel
+    pub unit: str
+    pub decimals: u64
+    pub ref_low: Option<f64>
+    pub ref_high: Option<f64>
+    pub opt_low: Option<f64>
+    pub opt_high: Option<f64>
+    pub points: Vec<SeriesPoint>
+    pub latest: f64
+    pub latest_date: str
+    pub prev: Option<f64>
+    pub delta_abs: Option<f64>
+    pub delta_pct: Option<f64>
+    pub mean: f64
+    pub sd: Option<f64>
+    pub min_val: f64
+    pub max_val: f64
+    pub personal_z: Option<f64>
+    pub range_status: str
+    pub flags: Vec<str>
+    pub actionable: bool
+}
+
+@derive(Eq)
+pub struct RatioPoint {
+    pub draw_id: i64
+    pub draw_date: str
+    pub value: f64
+}
+
+@derive(Eq)
+pub struct DerivedRatioStats {
+    pub id: str
+    pub name: str
+    pub unit: str
+    pub decimals: u64
+    pub ref_low: Option<f64>
+    pub ref_high: Option<f64>
+    pub opt_low: Option<f64>
+    pub opt_high: Option<f64>
+    pub points: Vec<RatioPoint>
+    pub latest: f64
+    pub prev: Option<f64>
+    pub delta_pct: Option<f64>
+    pub status: str
+    pub actionable: bool
+}
+
+@derive(Eq)
+pub struct AnalysisReport {
+    pub units: UnitSystem
+    pub draws: Vec<DrawHeader>
+    pub markers: Vec<MarkerStats>
+    pub ratios: Vec<DerivedRatioStats>
+}
+
+priv fn mean_and_sd(vals: [f64]) -> (f64, Option<f64>) {
+    let n: u64 = vals.len()
+    if n == 0u64 {
+        return (0.0, .None)
+    }
+    let sum: f64 = 0.0
+    for v in vals {
+        sum += v
+    }
+    let mean: f64 = sum / n.to_f64()
+    if n < 2u64 {
+        return (mean, .None)
+    }
+    let sq_sum: f64 = 0.0
+    for v in vals {
+        let diff: f64 = v - mean
+        sq_sum += diff * diff
+    }
+    (mean, .Some((sq_sum / (n - 1u64).to_f64()).sqrt()))
+}
+
+priv fn format_range_bounds(low: Option<f64>, high: Option<f64>, decimals: u64) -> str {
+    match (low, high) {
+        (.Some(lo), .Some(hi)) => "${format_num(lo, decimals)}-${format_num(hi, decimals)}"
+        (.None, .Some(hi)) => "<=${format_num(hi, decimals)}"
+        (.Some(lo), .None) => ">=${format_num(lo, decimals)}"
+        (.None, .None) => "-"
+    }
+}
+
+priv fn format_signed_pct(pct: f64) -> str {
+    let sign: str = if pct > 0.0001 { "+" } else { "" }
+    "$sign${format_num(pct, 1u64)}%"
+}
+
+priv fn format_signed_z(z: f64) -> str {
+    let sign: str = if z > 0.0001 { "+" } else { "" }
+    "$sign${format_num(z, 1u64)}s"
+}
+
+priv fn classify_bounds(
+    val: f64,
+    ref_low: Option<f64>,
+    ref_high: Option<f64>,
+    opt_low: Option<f64>,
+    opt_high: Option<f64>,
+) -> (str, bool) {
+    if ref_low is .Some(lo) && val + 0.000000001 * lo.abs().max(1.0) < lo { return ("LOW", true) }
+    if ref_high is .Some(hi) && val - 0.000000001 * hi.abs().max(1.0) > hi { return ("HIGH", true) }
+    if opt_low is .Some(lo) && val + 0.000000001 * lo.abs().max(1.0) < lo { return ("SUBOPT_LOW", true) }
+    if opt_high is .Some(hi) && val - 0.000000001 * hi.abs().max(1.0) > hi { return ("SUBOPT_HIGH", true) }
+    if opt_low.is_some() || opt_high.is_some() { return ("OPTIMAL", false) }
+    if ref_low.is_some() || ref_high.is_some() { return ("IN_RANGE", false) }
+    ("UNRANGED", false)
+}
+
+/// Converts a custom biomarker value between dimensionally compatible metric mass, SI molar, or IU units.
+priv fn convert_custom_compatible(val: f64, from_unit: str, to_unit: str) -> Option<f64> {
+    let u1: str = normalize_unit(from_unit)
+    let u2: str = normalize_unit(to_unit)
+    if u1 == u2 { return .Some(val) }
+    if mass_conc_g_per_l(u1) is .Some(a) && mass_conc_g_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    if molar_conc_mol_per_l(u1) is .Some(a) && molar_conc_mol_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    if iu_conc_per_l(u1) is .Some(a) && iu_conc_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    .None
+}
+
+priv fn scale_bound(spec: MarkerSpec, bound_us: Option<f64>, units: UnitSystem) -> Option<f64> {
+    match bound_us {
+        .Some(v) => .Some(value_in_units(spec, v, units))
+        .None => .None
+    }
+}
+
+priv fn build_marker_stats(
+    move raw_points: Vec<StoredMeasurement>,
+    units: UnitSystem,
+) -> MarkerStats {
+    let first: StoredMeasurement = raw_points[0u64].clone()
+    let spec: MarkerSpec = match find_marker_by_id(first.marker_id) {
+        .Some(s) => s
+        .None => MarkerSpec {
+            id: first.marker_id.clone(),
+            panel: panel_from_key(first.panel),
+            ..make_custom_spec(first.display_name, first.us_unit)
+        }
+    }
+    let is_custom: bool = spec.panel is .Custom
+    let points: Vec<SeriesPoint> = []
+    let display_vals: Vec<f64> = []
+    let us_vals: Vec<f64> = []
+    let min_v: f64 = 0.0
+    let max_v: f64 = 0.0
+
+    for m in raw_points {
+        let pt_us: f64 = if is_custom {
+            convert_custom_compatible(m.us_value, m.us_unit, first.us_unit) ?? m.us_value
+        } else {
+            m.us_value
+        }
+        let pt_ref_low_us: Option<f64> = match m.lab_ref_low {
+            .Some(lo) => .Some(if is_custom { convert_custom_compatible(lo, m.us_unit, first.us_unit) ?? lo } else { lo })
+            .None => .None
+        }
+        let pt_ref_high_us: Option<f64> = match m.lab_ref_high {
+            .Some(hi) => .Some(if is_custom { convert_custom_compatible(hi, m.us_unit, first.us_unit) ?? hi } else { hi })
+            .None => .None
+        }
+        let disp: f64 = value_in_units(spec, pt_us, units)
+        if display_vals.is_empty() {
+            min_v = disp
+            max_v = disp
+        } else {
+            min_v = min_v.min(disp)
+            max_v = max_v.max(disp)
+        }
+        display_vals.push(disp)
+        us_vals.push(pt_us)
+        points.push(SeriesPoint {
+            draw_id: m.draw_id,
+            draw_date: m.draw_date.clone(),
+            lab_name: m.lab_name.clone(),
+            us_value: pt_us,
+            display_value: disp,
+            lab_ref_low_us: pt_ref_low_us,
+            lab_ref_high_us: pt_ref_high_us,
+            printed_flag: m.printed_flag.clone(),
+        })
+    }
+
+    let count: u64 = points.len()
+    let last_pt: SeriesPoint = points[count - 1u64].clone()
+    let latest: f64 = last_pt.display_value
+
+    // Use the latest draw's lab-reported reference interval as a coherent pair when present.
+    let has_lab_ref: bool = last_pt.lab_ref_low_us.is_some() || last_pt.lab_ref_high_us.is_some()
+    let ref_low_us: Option<f64> = if has_lab_ref { last_pt.lab_ref_low_us } else { spec.ref_low_us }
+    let ref_high_us: Option<f64> = if has_lab_ref { last_pt.lab_ref_high_us } else { spec.ref_high_us }
+
+    let prev: Option<f64> = if count >= 2u64 { .Some(points[count - 2u64].display_value) } else { .None }
+    let delta_abs: Option<f64> = match prev {
+        .Some(p) => .Some(latest - p)
+        .None => .None
+    }
+    let delta_pct: Option<f64> = match prev {
+        .Some(p) => if p.abs() > 0.000000000000001 { .Some(((latest - p) / p) * 100.0) } else { .None }
+        .None => .None
+    }
+    let (mean, sd): (f64, Option<f64>) = mean_and_sd(display_vals.view_of())
+
+    // Classify range status and flags on canonical US values so `--units us` and `--units si`
+    // always produce identical status/flags (including affine-offset HbA1c).
+    let (range_status, is_out): (str, bool) = classify_bounds(
+        last_pt.us_value,
+        ref_low_us,
+        ref_high_us,
+        spec.opt_low_us,
+        spec.opt_high_us,
+    )
+    let flags: Vec<str> = []
+    let actionable: bool = is_out
+    if is_out {
+        flags.push(range_status.clone())
+    } else if range_status == "OPTIMAL" {
+        flags.push("OPTIMAL")
+    }
+
+    let personal_z: Option<f64> = .None
+    if count >= 3u64 {
+        // Monotonic 3-draw directional trend (>= 1% per step and >= 5% cumulative shift, with 1e-9 float tolerance)
+        let v0: f64 = points[count - 3u64].us_value
+        let v1: f64 = points[count - 2u64].us_value
+        let v2: f64 = last_pt.us_value
+        let d0: f64 = if v0.abs() > 0.000000000000001 { v0.abs() } else { 1.0 }
+        let d1: f64 = if v1.abs() > 0.000000000000001 { v1.abs() } else { 1.0 }
+        let step_eps: f64 = 0.01 - 0.000000001
+        let cum_eps: f64 = 0.05 - 0.000000001
+        if ((v1 - v0) / d0) >= step_eps && ((v2 - v1) / d1) >= step_eps && ((v2 - v0) / d0) >= cum_eps {
+            flags.push("RISING_3X")
+            actionable = true
+        } else if ((v0 - v1) / d0) >= step_eps && ((v1 - v2) / d1) >= step_eps && ((v0 - v2) / d0) >= cum_eps {
+            flags.push("FALLING_3X")
+            actionable = true
+        }
+
+        // Personal Z-score vs prior baseline draws with realistic minimum SD floor (>= 1% of |mean| and >= 0.5 US quantum)
+        let us_quantum: f64 = match spec.decimals {
+            0u64 => 1.0
+            1u64 => 0.1
+            2u64 => 0.01
+            _ => 0.001
+        }
+        let (p_mean_us, p_sd_opt): (f64, Option<f64>) = mean_and_sd(us_vals.view_of()[0u64..count - 1u64])
+        let min_sd: f64 = (p_mean_us.abs() * 0.01).max(us_quantum * 0.5).max(0.000001)
+        if p_sd_opt is .Some(p_sd) && (p_sd + 0.000000000001) >= min_sd {
+            let z: f64 = (v2 - p_mean_us) / p_sd
+            personal_z = .Some(z)
+            let denom: f64 = if p_mean_us.abs() > 0.000000000000001 { p_mean_us.abs() } else { 1.0 }
+            if (z.abs() + 0.000000001) >= 2.0 && ((v2 - p_mean_us).abs() / denom) >= cum_eps {
+                flags.push("Z=${format_signed_z(z)}")
+                actionable = true
+            }
+        }
+    }
+
+    MarkerStats {
+        marker_id: first.marker_id,
+        display_name: spec.name.clone(),
+        panel: spec.panel,
+        unit: unit_label(spec, units),
+        decimals: decimals_for_units(spec, units),
+        ref_low: scale_bound(spec, ref_low_us, units),
+        ref_high: scale_bound(spec, ref_high_us, units),
+        opt_low: scale_bound(spec, spec.opt_low_us, units),
+        opt_high: scale_bound(spec, spec.opt_high_us, units),
+        points,
+        latest,
+        latest_date: last_pt.draw_date,
+        prev,
+        delta_abs,
+        delta_pct,
+        mean,
+        sd,
+        min_val: min_v,
+        max_val: max_v,
+        personal_z,
+        range_status,
+        flags,
+        actionable,
+    }
+}
+
+priv fn push_ratio(
+    mut out: Vec<DerivedRatioStats>,
+    id: str,
+    name: str,
+    unit: str,
+    decimals: u64,
+    ref_low: Option<f64>,
+    ref_high: Option<f64>,
+    opt_low: Option<f64>,
+    opt_high: Option<f64>,
+    move points: Vec<RatioPoint>,
+) {
+    if points.is_empty() {
+        return
+    }
+    let n: u64 = points.len()
+    let latest: f64 = points[n - 1u64].value
+    let prev: Option<f64> = if n >= 2u64 { .Some(points[n - 2u64].value) } else { .None }
+    let delta_pct: Option<f64> = match prev {
+        .Some(p) => if p.abs() > 0.000001 { .Some(((latest - p) / p) * 100.0) } else { .None }
+        .None => .None
+    }
+    let (status, actionable): (str, bool) = classify_bounds(latest, ref_low, ref_high, opt_low, opt_high)
+    out.push(DerivedRatioStats {
+        id: id.clone(),
+        name: name.clone(),
+        unit: unit.clone(),
+        decimals,
+        ref_low,
+        ref_high,
+        opt_low,
+        opt_high,
+        points,
+        latest,
+        prev,
+        delta_pct,
+        status,
+        actionable,
+    })
+}
+
+priv fn compute_derived_ratios(
+    draws: [DrawHeader],
+    per_draw_us: Map<i64, Map<str, f64>>,
+    units: UnitSystem,
+) -> Vec<DerivedRatioStats> {
+    let chol_scale: f64 = 1.0 / 38.67
+    let tg_hdl_si_factor: f64 = (1.0 / 88.57) / chol_scale
+    let urea_to_bun: f64 = 2.8014 / 6.0055
+
+    let non_hdl_pts: Vec<RatioPoint> = []
+    let tg_hdl_pts: Vec<RatioPoint> = []
+    let tc_hdl_pts: Vec<RatioPoint> = []
+    let apob_a1_pts: Vec<RatioPoint> = []
+    let homa_pts: Vec<RatioPoint> = []
+    let nlr_pts: Vec<RatioPoint> = []
+    let bun_cr_pts: Vec<RatioPoint> = []
+    let ast_alt_pts: Vec<RatioPoint> = []
+    let tsat_pts: Vec<RatioPoint> = []
+    let free_t_pts: Vec<RatioPoint> = []
+
+    for d in draws {
+        let .Some(m) = per_draw_us.get_view(d.id) else { continue }
+
+        if m.get_view("trig") is .Some(tg) && m.get_view("hdl") is .Some(hdl) && tg > 0.0 && hdl > 0.1 {
+            let val: f64 = if units is .Si { (tg / hdl) * tg_hdl_si_factor } else { tg / hdl }
+            tg_hdl_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: val })
+        }
+        if m.get_view("tc") is .Some(tc) && m.get_view("hdl") is .Some(hdl) && tc > 0.0 && hdl >= 0.0 && tc >= hdl {
+            let val: f64 = if units is .Si { (tc - hdl) * chol_scale } else { tc - hdl }
+            non_hdl_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: val })
+            if hdl > 0.1 {
+                tc_hdl_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: tc / hdl })
+            }
+        }
+        if m.get_view("apob") is .Some(apob) && m.get_view("apoa1") is .Some(a1) && apob > 0.0 && a1 > 0.1 {
+            apob_a1_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: apob / a1 })
+        }
+        if d.fasted && m.get_view("glucose") is .Some(glu) && m.get_view("insulin") is .Some(ins) && glu > 0.0 && ins > 0.0 {
+            homa_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: (glu * ins) / 405.0 })
+        }
+        let bun_opt: Option<f64> = if m.get_view("bun") is .Some(b) {
+            .Some(b + 0.0)
+        } else if m.get_view("urea") is .Some(u) {
+            .Some(u * urea_to_bun)
+        } else {
+            .None
+        }
+        if bun_opt is .Some(bun) && m.get_view("creatinine") is .Some(cr) && bun > 0.0 && cr > 0.01 {
+            bun_cr_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: bun / cr })
+        }
+        if m.get_view("ast") is .Some(ast) && m.get_view("alt") is .Some(alt) && ast > 0.0 && alt > 0.1 {
+            ast_alt_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: ast / alt })
+        }
+        if m.get_view("neutrophils") is .Some(neut) && m.get_view("lymphocytes") is .Some(lymp) && neut >= 0.0 && lymp > 0.001 {
+            nlr_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: neut / lymp })
+        }
+        if m.get_view("iron") is .Some(fe) && m.get_view("tibc") is .Some(tibc) && fe > 0.0 && tibc > 1.0 && fe <= (tibc * 1.000000001) {
+            tsat_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: ((fe / tibc) * 100.0).min(100.0) })
+        }
+        if m.get_view("free_testosterone") is .Some(ft_pg) && m.get_view("testosterone") is .Some(tt_ngdl) &&
+           ft_pg > 0.0 && tt_ngdl > 0.1 && ft_pg <= (tt_ngdl * 10.0 * 1.000000001) {
+            free_t_pts.push(RatioPoint { draw_id: d.id, draw_date: d.draw_date.clone(), value: ((ft_pg * 10.0) / tt_ngdl).min(100.0) })
+        }
+    }
+
+    let is_si: bool = units is .Si
+    let out: Vec<DerivedRatioStats> = []
+    push_ratio(mut out, "non_hdl", "Non-HDL-C", if is_si { "mmol/L" } else { "mg/dL" }, if is_si { 2u64 } else { 0u64 }, .None, .Some(if is_si { 130.0 * chol_scale } else { 130.0 }), .None, .Some(if is_si { 100.0 * chol_scale } else { 100.0 }), move non_hdl_pts)
+    push_ratio(mut out, "tg_hdl", if is_si { "TG/HDL (mmol/L)" } else { "TG/HDL (mg/dL)" }, "ratio", 2u64, .None, .Some(if is_si { 2.0 * tg_hdl_si_factor } else { 2.0 }), .None, .Some(if is_si { 1.5 * tg_hdl_si_factor } else { 1.5 }), move tg_hdl_pts)
+    push_ratio(mut out, "tc_hdl", "TC/HDL", "ratio", 2u64, .None, .Some(5.0), .None, .Some(3.5), move tc_hdl_pts)
+    push_ratio(mut out, "apob_apoa1", "ApoB/ApoA1", "ratio", 2u64, .None, .Some(0.80), .None, .Some(0.60), move apob_a1_pts)
+    push_ratio(mut out, "homa_ir", "HOMA-IR", "index", 2u64, .None, .Some(2.5), .None, .Some(1.5), move homa_pts)
+    push_ratio(mut out, "nlr", "Neutrophil/Lymphocyte", "ratio", 2u64, .Some(0.8), .Some(3.5), .Some(1.0), .Some(2.2), move nlr_pts)
+    push_ratio(mut out, "bun_cr", "BUN/Creatinine (mg/dL)", if is_si { "mg/dL ratio" } else { "ratio" }, 1u64, .Some(10.0), .Some(20.0), .Some(10.0), .Some(18.0), move bun_cr_pts)
+    push_ratio(mut out, "ast_alt", "AST/ALT", "ratio", 2u64, .Some(0.6), .Some(1.5), .Some(0.7), .Some(1.3), move ast_alt_pts)
+    push_ratio(mut out, "tsat", "Transferrin Sat.", "%", 1u64, .Some(20.0), .Some(50.0), .Some(25.0), .Some(45.0), move tsat_pts)
+    push_ratio(mut out, "free_t_pct", "Free Testosterone %", "%", 2u64, .Some(1.5), .Some(3.0), .Some(1.8), .Some(2.8), move free_t_pts)
+    out
+}
+
+priv fn analyze_measurements(rows: [StoredMeasurement], units: UnitSystem) -> AnalysisReport {
+    let draws: Vec<DrawHeader> = []
+    let seen_draws: Set<i64> = Set.new()
+    let grouped: Map<str, Vec<StoredMeasurement>> = Map.new()
+    let marker_order: Vec<str> = []
+    let per_draw_us: Map<i64, Map<str, f64>> = Map.new()
+
+    for r in rows {
+        if !seen_draws.contains(r.draw_id) {
+            seen_draws.insert(r.draw_id)
+            draws.push(DrawHeader {
+                id: r.draw_id,
+                draw_date: r.draw_date.clone(),
+                lab_name: r.lab_name.clone(),
+                fasted: r.fasted != 0i64,
+            })
+        }
+
+        match grouped.lookup(r.marker_id) {
+            .None => {
+                marker_order.push(r.marker_id.clone())
+                grouped.insert(r.marker_id.clone(), [r.clone()])
+            }
+            .Some(existing) => {
+                let updated: Vec<StoredMeasurement> = existing
+                updated.push(r.clone())
+                grouped.insert(r.marker_id.clone(), updated)
+            }
+        }
+
+        let draw_map: Map<str, f64> = per_draw_us.lookup(r.draw_id) ?? Map.new()
+        draw_map.insert(r.marker_id.clone(), r.us_value)
+        per_draw_us.insert(r.draw_id, draw_map)
+    }
+
+    let ordered_ids: Vec<str> = []
+    let added: Set<str> = Set.new()
+    for spec in builtin_markers() {
+        if grouped.contains(spec.id) {
+            ordered_ids.push(spec.id.clone())
+            added.insert(spec.id.clone())
+        }
+    }
+    for mid in marker_order {
+        if !added.contains(mid) {
+            ordered_ids.push(mid.clone())
+        }
+    }
+
+    let markers: Vec<MarkerStats> = []
+    for mid in ordered_ids {
+        if grouped.lookup(mid) is .Some(pts) && !pts.is_empty() {
+            markers.push(build_marker_stats(move pts, units))
+        }
+    }
+
+    AnalysisReport {
+        units,
+        ratios: compute_derived_ratios(draws.view_of(), per_draw_us, units),
+        draws,
+        markers,
+    }
+}

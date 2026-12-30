@@ -1,4 +1,4 @@
-/// CLI entry point for `bloodwork`: local-first lab ingestion, PDF OCR extraction, and US <-> SI unit conversions.
+/// CLI entry point for `bloodwork`: local-first lab ingestion, conversions, and longitudinal baseline statistics.
 namespace bloodwork
 
 @derive(Eq)
@@ -8,11 +8,20 @@ pub enum CliAction {
     Markers { panel_filter: Option<Panel> }
     Text { file_path: str }
     Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
+    Stats {
+        units: UnitSystem
+        last_draws: Option<u64>
+        since_date: Option<str>
+        panel_filter: Option<Panel>
+        flagged_only: bool
+        marker_query: Option<str>
+        db_path: str
+    }
     Draws { db_path: str }
 }
 
 priv fn usage_text() -> str {
-    "bloodwork — local-first bloodwork ingestion & US <-> SI unit converter
+    "bloodwork — local-first bloodwork ingestion, unit conversions & longitudinal stats
 
 Usage:
   bloodwork [--db-path <FILE>] <command> [options]
@@ -20,6 +29,7 @@ Usage:
 Commands:
   ingest <FILE|->      Ingest lab results from CSV, TSV, JSON, plain text, or PDF
   text <FILE>          Extract row-aligned text from a PDF (via darkline, macOS Vision OCR, or poppler)
+  stats [MARKER]       Show longitudinal summary (or full draw-by-draw history for MARKER)
   draws                List stored blood draws in SQLite
   convert <M> <V> [U]  Convert biomarker M value V from unit U between US Conventional and SI
   markers              List built-in canonical biomarkers, units, and reference/optimal ranges
@@ -34,13 +44,24 @@ Ingest options:
       --dry-run             Parse, validate, and preview conversions without writing to SQLite
       --allow-suspect       Allow values outside physiological sanity bounds
 
-Markers options:
+Stats options:
+  -u, --units <us|si>       Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
+  -n, --last <N>            Include last N draws (default: all; 0 = all)
+      --since <YYYY-MM-DD>  Filter draws on or after date
   -p, --panel <NAME>        Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
+      --flagged-only        Only include out-of-range, suboptimal, trending, or personal-outlier rows
 
 Environment:
   BLOODWORK_DB              Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
   BLOODWORK_PDF_CMD         Optional custom PDF-to-text executable before darkline / pdftotext / blood-pdf
 "
+}
+
+priv fn parse_units_flag(s: str) -> UnitSystem fails { AppError } {
+    let k: str = normalize_key(s)
+    if k == "us" || k == "conventional" { .Us }
+    else if k == "si" || k == "eu" || k == "metric" { .Si }
+    else { fail AppError { message: "unknown unit system '$s' (expected 'us' or 'si')" } }
 }
 
 priv fn parse_panel_flag(s: str) -> Panel fails { AppError } {
@@ -50,6 +71,15 @@ priv fn parse_panel_flag(s: str) -> Panel fails { AppError } {
         fail AppError { message: "unknown panel '$s' (expected lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)" }
     }
     p
+}
+
+priv fn parse_last_flag(n_str: str) -> Option<u64> fails { AppError } {
+    let n: u64 = try {
+        std.num.parse_u64(n_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AppError { message: "invalid --last count '$n_str'" }
+    }
+    if n == 0u64 { .None } else { .Some(n) }
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
@@ -126,6 +156,31 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
     .Ingest { file_path, opts, dry_run, db_path: db_path.clone() }
 }
 
+priv fn parse_stats_action(args: [str], db_path: str) -> CliAction fails { AppError } {
+    let units: UnitSystem = .Us
+    let last_draws: Option<u64> = .None
+    let since_date: Option<str> = .None
+    let panel_filter: Option<Panel> = .None
+    let flagged_only: bool = false
+    let marker_query: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" { return .Help }
+        else if a == "-u" || a == "--units" { units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "-n" || a == "--last" { last_draws = parse_last_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "--since" { since_date = .Some(validate_iso_date(require_flag_val(args, i, a)?)?); i += 1u64 }
+        else if a == "-p" || a == "--panel" { panel_filter = .Some(parse_panel_flag(require_flag_val(args, i, a)?)?); i += 1u64 }
+        else if a == "--flagged-only" { flagged_only = true }
+        else if a.starts_with("-") { fail AppError { message: "unknown stats option '$a'" } }
+        else if marker_query.is_none() { marker_query = .Some(a) }
+        else { fail AppError { message: "unexpected extra argument '$a'" } }
+        i += 1u64
+    }
+    .Stats { units, last_draws, since_date, panel_filter, flagged_only, marker_query, db_path: db_path.clone() }
+}
+
 priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppError } {
     let db_path_opt: Option<str> = .None
     let cleaned_args: Vec<str> = []
@@ -154,6 +209,8 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
 
     if subcmd == "ingest" {
         parse_ingest_action(rest, db_path)?
+    } else if subcmd == "stats" {
+        parse_stats_action(rest, db_path)?
     } else if subcmd == "draws" {
         if !rest.is_empty() { fail AppError { message: "unknown draws option '${rest[0u64]}'" } }
         .Draws { db_path }
@@ -225,6 +282,42 @@ priv fn exec_convert(args: [str]) needs { std.sys.Stdio } fails { AppError } {
     }
 }
 
+priv fn exec_stats_db(
+    units: UnitSystem,
+    last_draws: Option<u64>,
+    since_date: Option<str>,
+    panel_filter: Option<Panel>,
+    flagged_only: bool,
+    marker_query: Option<str>,
+) -> str needs { sql.Db } fails { AppError } {
+    init_db()?
+    if marker_query is .Some(q) {
+        let target_id: str = match resolve_marker(q) {
+            .Some(spec) => spec.id
+            .None => if q.starts_with("custom.") { q.clone() } else { slugify_custom_id(q) }
+        }
+        let rows: Vec<StoredMeasurement> = []
+        for r in load_measurements(since_date, last_draws)? {
+            if r.marker_id == target_id { rows.push(r.clone()) }
+        }
+        if rows.is_empty() {
+            fail AppError { message: "no stored measurements found for '$q' (resolved id: '$target_id')" }
+        }
+        let m: MarkerStats = analyze_measurements(rows.view_of(), units).markers[0u64].clone()
+        if panel_filter is .Some(pf) && m.panel != pf {
+            fail AppError { message: "biomarker '${m.display_name}' belongs to panel '${panel_key(m.panel)}', not '${panel_key(pf)}'" }
+        }
+        if flagged_only && !m.actionable {
+            return "${m.display_name} (${m.marker_id}): not flagged (${m.range_status}, latest ${format_num(m.latest, m.decimals)} ${m.unit} on ${m.latest_date}).\n"
+        }
+        return render_single_marker_detail(m, rows.view_of())
+    }
+
+    let rows: Vec<StoredMeasurement> = load_measurements(since_date, last_draws)?
+    let filtered_empty: bool = rows.is_empty() && !list_draws()?.is_empty()
+    render_stats_overview(analyze_measurements(rows.view_of(), units), panel_filter, flagged_only, filtered_empty)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, MacPdfOcr } {
         let args: Vec<str> = std.os.args()
@@ -254,6 +347,12 @@ pub fn main() -> u8 {
                     ingested_opt = .Some(res)
                     p.clone()
                 }
+                .Stats { db_path: p, .. } => {
+                    if !((try std.sys.Fs.exists(p)).ok() ?? false) {
+                        fail AppError { message: "no database found at '$p' (run 'bloodwork ingest <file>' first)" }
+                    }
+                    p.clone()
+                }
                 .Draws { db_path: p } => {
                     if !((try std.sys.Fs.exists(p)).ok() ?? false) {
                         write_stdout(render_draws_list([], p))?
@@ -275,6 +374,9 @@ pub fn main() -> u8 {
                                 }
                                 write_stdout("Ingested ${res.draws.len()} draw(s), $total_markers biomarker measurement(s) [via ${res.extractor_used}] -> $db_path\n")?
                             }
+                        }
+                        .Stats { units, last_draws, since_date, panel_filter, flagged_only, marker_query, .. } => {
+                            write_stdout(exec_stats_db(units, last_draws, since_date, panel_filter, flagged_only, marker_query)?)?
                         }
                         .Draws { .. } => {
                             init_db()?
