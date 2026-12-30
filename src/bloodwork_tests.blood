@@ -1,5 +1,5 @@
 /// Clinical unit-conversion, normalization, multi-format ingestion, derived-ratio,
-/// and longitudinal baseline statistics tests for `bloodwork`.
+/// and SQLite longitudinal integration tests for `bloodwork`.
 namespace bloodwork
 
 priv fn assert_approx_rel(actual: f64, expected: f64, rel_tol: f64) {
@@ -602,8 +602,8 @@ test "all 10 derived clinical ratios verified in .Us and .Si across US and SI/th
     }
 }
 
-test "longitudinal baseline stats, ratio guards, CLI safety, and examples/history.csv invariants" {
-    // 1. Unfasted HOMA-IR suppression, physical ratio guards (Iron > TIBC, TC < HDL), and CLI flag safety
+test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invariants, and LLM pack" {
+    // 1. Unfasted HOMA-IR suppression, physical ratio guards (Iron > TIBC, TC < HDL), and longitudinal trends/Z-score
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory } {
         let guard_csv: str = "date,lab,fasted,marker,value,unit
 2026-05-01,Quest,false,Glucose,95,mg/dL
@@ -630,7 +630,7 @@ test "longitudinal baseline stats, ratio guards, CLI safety, and examples/histor
         }
     }
 
-    // 2. 4-draw mixed US/SI longitudinal series (FALLING_3X, personal_z, stats overview)
+    // 2. 4-draw mixed US/SI longitudinal series (FALLING_3X, personal_z, Markdown + TSV SI context pack)
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let csv_history: str = "date,lab,marker,value,unit,ref_range
 2025-06-01,Quest,ApoB,96,mg/dL,<90
@@ -652,12 +652,23 @@ test "longitudinal baseline stats, ratio guards, CLI safety, and examples/histor
         assert rep.markers[1u64].marker_id == "glucose" && rep.markers[1u64].range_status == "HIGH"
         assert rep.markers[1u64].personal_z is .Some(z) && z > 10.0
 
-        let overview_us: str = exec_stats_db(.Us, .Some(4u64), .None, .None, false, .None)?
-        assert overview_us.contains("Longitudinal Bloodwork Summary") && overview_us.contains("FALLING_3X")
+        let md_us: str = exec_pack_db(PackOptions { units: .Us, prompt: .Some("Summarize trends.") }, .Some(4u64), .None)?
+        assert md_us.contains("<bloodwork_context>") && md_us.contains("FALLING_3X")
+        let tsv_si: str = exec_pack_db(PackOptions { units: .Si, format: .Tsv }, .Some(4u64), .None)?
+        assert tsv_si.contains("mmol/L") && tsv_si.contains("0.68")
     }
 
-    // 3. examples/history.csv (HbA1c affine US/SI parity, BUN Z-score floor, stats single-marker windowing)
+    // 3. CLI convert output + examples/history.csv (HbA1c affine US/SI parity, BUN Z-score floor, stats windowing)
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        exec_convert(["Lp(a)", "30", "mg/dL"])?
+        let lpa_mass: str = std.sys.Stdio.Capture.stdout_text()?
+        assert lpa_mass.contains("72 nmol/L") && lpa_mass.contains("isoform")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        exec_convert(["Lp(a)", "0.075", "umol/L"])?
+        let lpa_molar: str = std.sys.Stdio.Capture.stdout_text()?
+        assert lpa_molar.contains("75 nmol/L") && !lpa_molar.contains("isoform")
+
         let hist_bytes: Vec<u8> = std.sys.Fs.read("examples/history.csv")?
         let hist_parsed: IngestResult = parse_delimited_draws(hist_bytes.view_of(), false, IngestOptions { format: .Csv })?
         init_db()?
@@ -691,6 +702,9 @@ test "longitudinal baseline stats, ratio guards, CLI safety, and examples/histor
             }
         }
         assert saw_bun && saw_apob
+
+        let empty_cbc: str = render_llm_pack(rep_us, PackOptions { panel_filter: .Some(.Cbc) })
+        assert !empty_cbc.contains("All measured biomarkers and derived ratios are within reference and optimal targets.")
 
         let apob_last1: str = exec_stats_db(.Us, .Some(1u64), .None, .None, false, .Some("ApoB"))?
         assert apob_last1.contains("Summary (1 draws)") && !apob_last1.contains("2025-06-10")

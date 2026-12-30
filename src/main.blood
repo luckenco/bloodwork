@@ -1,4 +1,4 @@
-/// CLI entry point for `bloodwork`: local-first lab ingestion, conversions, and longitudinal baseline statistics.
+/// CLI entry point for `bloodwork`: local-first lab ingestion, conversions, longitudinal stats, and LLM context packing.
 namespace bloodwork
 
 @derive(Eq)
@@ -8,6 +8,7 @@ pub enum CliAction {
     Markers { panel_filter: Option<Panel> }
     Text { file_path: str }
     Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
+    Pack { opts: PackOptions, last_draws: Option<u64>, since_date: Option<str>, db_path: str }
     Stats {
         units: UnitSystem
         last_draws: Option<u64>
@@ -21,7 +22,7 @@ pub enum CliAction {
 }
 
 priv fn usage_text() -> str {
-    "bloodwork — local-first bloodwork ingestion, unit conversions & longitudinal stats
+    "bloodwork — local-first bloodwork ingestion, unit conversions, longitudinal stats & LLM context packer
 
 Usage:
   bloodwork [--db-path <FILE>] <command> [options]
@@ -29,6 +30,7 @@ Usage:
 Commands:
   ingest <FILE|->      Ingest lab results from CSV, TSV, JSON, plain text, or PDF
   text <FILE>          Extract row-aligned text from a PDF (via darkline, macOS Vision OCR, or poppler)
+  pack                 Emit token-dense longitudinal context for piping to a local LLM
   stats [MARKER]       Show longitudinal summary (or full draw-by-draw history for MARKER)
   draws                List stored blood draws in SQLite
   convert <M> <V> [U]  Convert biomarker M value V from unit U between US Conventional and SI
@@ -44,12 +46,14 @@ Ingest options:
       --dry-run             Parse, validate, and preview conversions without writing to SQLite
       --allow-suspect       Allow values outside physiological sanity bounds
 
-Stats options:
+Pack & Stats options:
   -u, --units <us|si>       Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
-  -n, --last <N>            Include last N draws (default: all; 0 = all)
+  -n, --last <N>            Include last N draws (default: 5 for pack, all for stats; 0 = all)
       --since <YYYY-MM-DD>  Filter draws on or after date
   -p, --panel <NAME>        Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
       --flagged-only        Only include out-of-range, suboptimal, trending, or personal-outlier rows
+      --tsv                 Emit compact TSV instead of Markdown tables (for 'pack')
+      --prompt <QUESTION>   Wrap output in <bloodwork_context> tags and append QUESTION for direct LLM piping
 
 Environment:
   BLOODWORK_DB              Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
@@ -156,6 +160,28 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
     .Ingest { file_path, opts, dry_run, db_path: db_path.clone() }
 }
 
+priv fn parse_pack_action(args: [str], db_path: str) -> CliAction fails { AppError } {
+    let pack_opts: PackOptions = PackOptions {}
+    let last_draws: Option<u64> = .Some(5u64)
+    let since_date: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" { return .Help }
+        else if a == "-u" || a == "--units" { pack_opts.units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "-n" || a == "--last" { last_draws = parse_last_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "--since" { since_date = .Some(validate_iso_date(require_flag_val(args, i, a)?)?); i += 1u64 }
+        else if a == "-p" || a == "--panel" { pack_opts.panel_filter = .Some(parse_panel_flag(require_flag_val(args, i, a)?)?); i += 1u64 }
+        else if a == "--flagged-only" { pack_opts.flagged_only = true }
+        else if a == "--tsv" { pack_opts.format = .Tsv }
+        else if a == "--prompt" { pack_opts.prompt = .Some(require_flag_val(args, i, a)?); i += 1u64 }
+        else { fail AppError { message: "unknown pack option '$a'" } }
+        i += 1u64
+    }
+    .Pack { opts: pack_opts, last_draws, since_date, db_path: db_path.clone() }
+}
+
 priv fn parse_stats_action(args: [str], db_path: str) -> CliAction fails { AppError } {
     let units: UnitSystem = .Us
     let last_draws: Option<u64> = .None
@@ -209,6 +235,8 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
 
     if subcmd == "ingest" {
         parse_ingest_action(rest, db_path)?
+    } else if subcmd == "pack" {
+        parse_pack_action(rest, db_path)?
     } else if subcmd == "stats" {
         parse_stats_action(rest, db_path)?
     } else if subcmd == "draws" {
@@ -282,6 +310,17 @@ priv fn exec_convert(args: [str]) needs { std.sys.Stdio } fails { AppError } {
     }
 }
 
+priv fn exec_pack_db(opts: PackOptions, last_draws: Option<u64>, since_date: Option<str>) -> str needs { sql.Db } fails { AppError } {
+    init_db()?
+    let rows: Vec<StoredMeasurement> = load_measurements(since_date, last_draws)?
+    let effective_opts: PackOptions = if rows.is_empty() && !list_draws()?.is_empty() {
+        PackOptions { filtered_empty: true, ..opts.clone() }
+    } else {
+        opts.clone()
+    }
+    render_llm_pack(analyze_measurements(rows.view_of(), effective_opts.units), effective_opts)
+}
+
 priv fn exec_stats_db(
     units: UnitSystem,
     last_draws: Option<u64>,
@@ -315,7 +354,14 @@ priv fn exec_stats_db(
 
     let rows: Vec<StoredMeasurement> = load_measurements(since_date, last_draws)?
     let filtered_empty: bool = rows.is_empty() && !list_draws()?.is_empty()
-    render_stats_overview(analyze_measurements(rows.view_of(), units), panel_filter, flagged_only, filtered_empty)
+    render_llm_pack(analyze_measurements(rows.view_of(), units), PackOptions {
+        units,
+        format: .Markdown,
+        panel_filter,
+        flagged_only,
+        prompt: .None,
+        filtered_empty,
+    })
 }
 
 pub fn main() -> u8 {
@@ -347,6 +393,17 @@ pub fn main() -> u8 {
                     ingested_opt = .Some(res)
                     p.clone()
                 }
+                .Pack { opts, db_path: p, .. } => {
+                    if !((try std.sys.Fs.exists(p)).ok() ?? false) {
+                        if opts.prompt.is_some() || (opts.format is .Tsv) {
+                            write_stdout(render_llm_pack(AnalysisReport { units: opts.units, draws: [], markers: [], ratios: [] }, opts))?
+                        } else {
+                            write_stdout("# Bloodwork Context\nNo database found at $p yet. Run 'bloodwork ingest <file>' first.\n")?
+                        }
+                        return 0u8
+                    }
+                    p.clone()
+                }
                 .Stats { db_path: p, .. } => {
                     if !((try std.sys.Fs.exists(p)).ok() ?? false) {
                         fail AppError { message: "no database found at '$p' (run 'bloodwork ingest <file>' first)" }
@@ -375,6 +432,7 @@ pub fn main() -> u8 {
                                 write_stdout("Ingested ${res.draws.len()} draw(s), $total_markers biomarker measurement(s) [via ${res.extractor_used}] -> $db_path\n")?
                             }
                         }
+                        .Pack { opts, last_draws, since_date, .. } => write_stdout(exec_pack_db(opts, last_draws, since_date)?)?
                         .Stats { units, last_draws, since_date, panel_filter, flagged_only, marker_query, .. } => {
                             write_stdout(exec_stats_db(units, last_draws, since_date, panel_filter, flagged_only, marker_query)?)?
                         }

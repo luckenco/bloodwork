@@ -1,5 +1,21 @@
-/// Terminal formatters for `stats`, `draws`, `markers`, `convert`, and `ingest --dry-run`.
+/// Token-dense LLM context packer (`pack`) and terminal formatters for `stats`, `draws`, `markers`, and `convert`.
 namespace bloodwork
+
+@derive(Copy, Eq, Show)
+pub enum PackFormat {
+    Markdown
+    Tsv
+}
+
+@derive(Eq)
+pub struct PackOptions {
+    pub units: UnitSystem = .Us
+    pub format: PackFormat = .Markdown
+    pub panel_filter: Option<Panel> = .None
+    pub flagged_only: bool = false
+    pub prompt: Option<str> = .None
+    pub filtered_empty: bool = false
+}
 
 priv fn find_point_for_draw(points: [SeriesPoint], draw_id: i64, decimals: u64) -> str {
     for p in points {
@@ -34,6 +50,10 @@ priv fn format_flags_cell(flags: Vec<str>, fallback: str) -> str {
     if flags.is_empty() { fallback.clone() } else { std.text.join(flags, ",") }
 }
 
+priv fn tsv_cell(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
 priv fn md_cell(s: str) -> str {
     s.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
 }
@@ -46,20 +66,25 @@ priv fn format_raw_num(val: f64) -> str {
     else { std.text.show(val) }
 }
 
-/// Renders a multi-draw longitudinal summary table for `bloodwork stats`.
-priv fn render_stats_overview(
-    report: AnalysisReport,
-    panel_filter: Option<Panel>,
-    flagged_only: bool,
-    filtered_empty: bool,
-) -> str {
+/// Renders a token-optimal longitudinal bloodwork report designed to be piped directly into a local LLM.
+priv fn render_llm_pack(report: AnalysisReport, opts: PackOptions) -> str {
     let units_label: str = if report.units is .Us { "US Conventional" } else { "SI" }
     let out: str = ""
+    if opts.prompt.is_some() {
+        out.push("<bloodwork_context>\n")
+    }
     if report.draws.is_empty() {
-        if filtered_empty {
+        if opts.format is .Tsv {
+            let reason: str = if opts.filtered_empty { "\tfiltered=empty" } else { "" }
+            out.push("# bloodwork\tdraws=0\tspan=-\tunits=$units_label$reason\n")
+            out.push("panel\tmarker\tunit\tref\topt\tdelta_prev\tbaseline_mean_sd\tpersonal_z\tflags\n")
+        } else if opts.filtered_empty {
             out.push("# Bloodwork Context\nNo bloodwork draws match the selected date/window filter.\n")
         } else {
             out.push("# Bloodwork Context\nNo bloodwork draws stored yet.\n")
+        }
+        if opts.prompt is .Some(q) {
+            out.push("</bloodwork_context>\n\n$q\n")
         }
         return out
     }
@@ -67,6 +92,40 @@ priv fn render_stats_overview(
     let n_draws: u64 = report.draws.len()
     let first_date: str = report.draws[0u64].draw_date.clone()
     let last_date: str = report.draws[n_draws - 1u64].draw_date.clone()
+
+    if opts.format is .Tsv {
+        out.push("# bloodwork\tdraws=$n_draws\tspan=$first_date..$last_date\tunits=$units_label\n")
+        out.push("panel\tmarker\tunit\tref\topt")
+        for d in report.draws { out.push("\t${d.draw_date}") }
+        out.push("\tdelta_prev\tbaseline_mean_sd\tpersonal_z\tflags\n")
+
+        for m in report.markers {
+            if opts.panel_filter is .Some(pf) && m.panel != pf { continue }
+            if opts.flagged_only && !m.actionable { continue }
+            let delta_s: str = match m.delta_pct { .Some(p) => format_signed_pct(p), .None => "-" }
+            let z_s: str = match m.personal_z { .Some(z) => format_signed_z(z), .None => "-" }
+            out.push("${panel_key(m.panel)}\t${tsv_cell(m.display_name)}\t${tsv_cell(m.unit)}\t${format_range_bounds(m.ref_low, m.ref_high, m.decimals)}\t${format_range_bounds(m.opt_low, m.opt_high, m.decimals)}")
+            for d in report.draws {
+                out.push("\t${find_point_for_draw(m.points.view_of(), d.id, m.decimals)}")
+            }
+            out.push("\t$delta_s\t${format_baseline_cell(m.mean, m.sd, m.decimals, m.points.len())}\t$z_s\t${format_flags_cell(m.flags, m.range_status)}\n")
+        }
+
+        for r in report.ratios {
+            if opts.panel_filter.is_some() || (opts.flagged_only && !r.actionable) { continue }
+            let delta_s: str = match r.delta_pct { .Some(p) => format_signed_pct(p), .None => "-" }
+            out.push("ratio\t${tsv_cell(r.name)}\t${tsv_cell(r.unit)}\t${format_range_bounds(r.ref_low, r.ref_high, r.decimals)}\t${format_range_bounds(r.opt_low, r.opt_high, r.decimals)}")
+            for d in report.draws {
+                out.push("\t${find_ratio_for_draw(r.points.view_of(), d.id, r.decimals)}")
+            }
+            out.push("\t$delta_s\t-\t-\t${r.status}\n")
+        }
+
+        if opts.prompt is .Some(q) {
+            out.push("</bloodwork_context>\n\n$q\n")
+        }
+        return out
+    }
 
     out.push("# Longitudinal Bloodwork Summary\n")
     out.push("- Draws: $n_draws ($first_date to $last_date) | Units: $units_label (all historical values normalized)\n")
@@ -83,7 +142,7 @@ priv fn render_stats_overview(
     let matched_count: u64 = 0u64
     let ranged_count: u64 = 0u64
     for m in report.markers {
-        if panel_filter is .Some(pf) && m.panel != pf { continue }
+        if opts.panel_filter is .Some(pf) && m.panel != pf { continue }
         matched_count += 1u64
         if m.range_status != "UNRANGED" { ranged_count += 1u64 }
         if m.actionable {
@@ -94,7 +153,7 @@ priv fn render_stats_overview(
         }
     }
     for r in report.ratios {
-        if panel_filter.is_some() { continue }
+        if opts.panel_filter.is_some() { continue }
         matched_count += 1u64
         if r.status != "UNRANGED" { ranged_count += 1u64 }
         if r.actionable {
@@ -119,10 +178,10 @@ priv fn render_stats_overview(
         out.push("\n")
     }
 
-    if panel_filter.is_none() {
+    if opts.panel_filter.is_none() {
         let ratio_rows: Vec<DerivedRatioStats> = []
         for r in report.ratios {
-            if !flagged_only || r.actionable { ratio_rows.push(r.clone()) }
+            if !opts.flagged_only || r.actionable { ratio_rows.push(r.clone()) }
         }
         if !ratio_rows.is_empty() {
             out.push("## Derived Clinical Ratios\nRatio | Unit | Ref | Opt")
@@ -144,10 +203,10 @@ priv fn render_stats_overview(
     }
 
     for p in all_panels() {
-        if panel_filter is .Some(pf) && p != pf { continue }
+        if opts.panel_filter is .Some(pf) && p != pf { continue }
         let panel_markers: Vec<MarkerStats> = []
         for m in report.markers {
-            if m.panel == p && (!flagged_only || m.actionable) {
+            if m.panel == p && (!opts.flagged_only || m.actionable) {
                 panel_markers.push(m.clone())
             }
         }
@@ -169,6 +228,10 @@ priv fn render_stats_overview(
             out.push(" | $delta_s | ${format_baseline_cell(m.mean, m.sd, m.decimals, m.points.len())} | $z_s | ${format_flags_cell(m.flags, m.range_status)}\n")
         }
         out.push("\n")
+    }
+
+    if opts.prompt is .Some(question) {
+        out.push("</bloodwork_context>\n\nUsing the pre-computed normalized bloodwork tables, personal baselines, and clinical ratios above (do not re-convert units), answer the following:\n$question\n")
     }
     out
 }
