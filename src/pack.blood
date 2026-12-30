@@ -1,0 +1,37 @@
+/// Terminal formatters for `bloodwork` CLI commands.
+namespace bloodwork
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let cols: u64 = 0u64
+    let i: u64 = 0u64
+    while i < out.len() {
+        let dec: std.text.Decoded = std.text.decode_char(out, i)
+        cols += 1u64
+        i += dec.len
+    }
+    while cols < width {
+        out.push_byte(' ')
+        cols += 1u64
+    }
+    out
+}
+
+priv fn render_draws_list(rows: [DrawSummaryRow], db_path: str) -> str {
+    if rows.is_empty() {
+        return "No blood draws stored in $db_path yet.\nRun 'bloodwork ingest <file>' to import CSV, JSON, text, or PDF lab results.\n"
+    }
+    let out: str = "Stored Draws (${rows.len()}) in $db_path:\n\nDate       | Lab            | Fasted | Markers | Source / Notes\n-----------+----------------+--------+---------+-------------------------\n"
+    for r in rows {
+        let fast_s: str = if r.fasted != 0i64 { "yes" } else { "no" }
+        let tail: str = if !r.notes.is_empty() && !r.source_file.is_empty() {
+            "${r.source_file} (${r.notes})"
+        } else if !r.notes.is_empty() {
+            r.notes.clone()
+        } else {
+            r.source_file.clone()
+        }
+        out.push("${pad_right(r.draw_date, 10u64)} | ${pad_right(r.lab_name, 14u64)} | ${pad_right(fast_s, 6u64)} | ${pad_right("${r.marker_count}", 7u64)} | $tail\n")
+    }
+    out
+}

@@ -1,0 +1,249 @@
+/// SQLite persistence layer for blood draws and normalized biomarker measurements.
+namespace bloodwork
+
+@derive(Eq, Show)
+pub struct AppError {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct NewMeasurement {
+    pub marker_id: str
+    pub display_name: str
+    pub panel: str
+    pub us_value: f64
+    pub us_unit: str
+    pub raw_value: f64
+    pub raw_unit: str
+    pub lab_ref_low: Option<f64>
+    pub lab_ref_high: Option<f64>
+    pub printed_flag: str = ""
+}
+
+@derive(Eq)
+pub struct NewDraw {
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: bool = true
+    pub notes: str = ""
+    pub source_file: str = ""
+    pub items: Vec<NewMeasurement>
+}
+
+@derive(sql.Row, Eq)
+pub struct DrawSummaryRow {
+    pub id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: i64
+    pub notes: str
+    pub source_file: str
+    pub marker_count: i64
+}
+
+@derive(sql.Row, Eq)
+pub struct StoredMeasurement {
+    pub id: i64
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: i64
+    pub marker_id: str
+    pub display_name: str
+    pub panel: str
+    pub us_value: f64
+    pub us_unit: str
+    pub raw_value: f64
+    pub raw_unit: str
+    pub lab_ref_low: Option<f64>
+    pub lab_ref_high: Option<f64>
+    pub printed_flag: str
+}
+
+priv fn sql_err(prefix: str, err: sql.Error) -> AppError {
+    AppError { message: "$prefix: ${std.text.show(err)}" }
+}
+
+priv fn init_db() needs { sql.Db } fails { AppError } {
+    let migrations: Vec<sql.Migration> = [
+        sql.Migration {
+            version: 1,
+            name: "create_bloodwork_tables",
+            up: "CREATE TABLE draws (
+                id INTEGER PRIMARY KEY,
+                draw_date TEXT NOT NULL,
+                lab_name TEXT NOT NULL,
+                fasted INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                source_file TEXT NOT NULL DEFAULT '',
+                UNIQUE(draw_date, lab_name)
+            );
+            CREATE TABLE measurements (
+                id INTEGER PRIMARY KEY,
+                draw_id INTEGER NOT NULL REFERENCES draws(id) ON DELETE CASCADE,
+                marker_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                panel TEXT NOT NULL,
+                us_value REAL NOT NULL,
+                us_unit TEXT NOT NULL,
+                raw_value REAL NOT NULL,
+                raw_unit TEXT NOT NULL,
+                lab_ref_low REAL,
+                lab_ref_high REAL,
+                printed_flag TEXT NOT NULL DEFAULT '',
+                UNIQUE(draw_id, marker_id)
+            );
+            CREATE INDEX idx_draws_date ON draws(draw_date);
+            CREATE INDEX idx_measurements_marker ON measurements(marker_id);
+            CREATE INDEX idx_measurements_draw ON measurements(draw_id);",
+        },
+    ]
+    try {
+        let _ = sql.migrate(migrations)?
+    } catch {
+        e => fail sql_err("database migration failed", e)
+    }
+}
+
+priv fn save_draw(draw: NewDraw) -> i64 needs { sql.Db } fails { AppError } {
+    if draw.items.is_empty() {
+        fail AppError { message: "cannot save draw on ${draw.draw_date} with zero measurements" }
+    }
+    let fasted_i64: i64 = if draw.fasted { 1i64 } else { 0i64 }
+    try {
+        sql.tx_write({ mut tx: sql.Tx =>
+            let _ = tx.exec(sql"INSERT INTO draws(draw_date, lab_name, fasted, notes, source_file)
+                VALUES(${draw.draw_date}, ${draw.lab_name}, $fasted_i64, ${draw.notes}, ${draw.source_file})
+                ON CONFLICT(draw_date, lab_name) DO UPDATE SET
+                    fasted = excluded.fasted,
+                    notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE draws.notes END,
+                    source_file = CASE WHEN excluded.source_file != '' THEN excluded.source_file ELSE draws.source_file END")?
+            let draw_id: i64 = tx.scalar<i64>(
+                sql"SELECT id FROM draws WHERE draw_date = ${draw.draw_date} AND lab_name = ${draw.lab_name}",
+            )?
+            for item in draw.items {
+                let _ = tx.exec(sql"INSERT INTO measurements(
+                        draw_id, marker_id, display_name, panel,
+                        us_value, us_unit, raw_value, raw_unit,
+                        lab_ref_low, lab_ref_high, printed_flag
+                    ) VALUES(
+                        $draw_id, ${item.marker_id}, ${item.display_name}, ${item.panel},
+                        ${item.us_value}, ${item.us_unit}, ${item.raw_value}, ${item.raw_unit},
+                        ${item.lab_ref_low}, ${item.lab_ref_high}, ${item.printed_flag}
+                    )
+                    ON CONFLICT(draw_id, marker_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        panel = excluded.panel,
+                        us_value = excluded.us_value,
+                        us_unit = excluded.us_unit,
+                        raw_value = excluded.raw_value,
+                        raw_unit = excluded.raw_unit,
+                        lab_ref_low = excluded.lab_ref_low,
+                        lab_ref_high = excluded.lab_ref_high,
+                        printed_flag = excluded.printed_flag")?
+            }
+            draw_id
+        })?
+    } catch {
+        e => fail sql_err("failed saving draw ${draw.draw_date}", e)
+    }
+}
+
+priv fn list_draws() -> Vec<DrawSummaryRow> needs { sql.Db } fails { AppError } {
+    try {
+        sql"SELECT d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file,
+                   COUNT(m.id) AS marker_count
+            FROM draws d
+            LEFT JOIN measurements m ON m.draw_id = d.id
+            GROUP BY d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file
+            ORDER BY d.draw_date ASC, d.id ASC".query_as<DrawSummaryRow>()?
+    } catch {
+        e => fail sql_err("failed listing draws", e)
+    }
+}
+
+priv fn load_measurements(since_date: Option<str>, last_draws: Option<u64>) -> Vec<StoredMeasurement> needs { sql.Db } fails { AppError } {
+    try {
+        let all_draws: Vec<DrawSummaryRow> = list_draws()?
+        if all_draws.is_empty() {
+            return []
+        }
+        let filtered_ids: Vec<i64> = []
+        for d in all_draws {
+            let keep: bool = match since_date {
+                .Some(min_date) => d.draw_date >= min_date
+                .None => true
+            }
+            if keep {
+                filtered_ids.push(d.id)
+            }
+        }
+        if filtered_ids.is_empty() {
+            return []
+        }
+        let selected_ids: Vec<i64> = match last_draws {
+            .Some(limit) if limit > 0u64 && filtered_ids.len() > limit => {
+                let start: u64 = filtered_ids.len() - limit
+                filtered_ids.slice(start, filtered_ids.len())
+            }
+            _ => filtered_ids
+        }
+        sql"SELECT m.id, m.draw_id, d.draw_date, d.lab_name, d.fasted,
+                   m.marker_id, m.display_name, m.panel,
+                   m.us_value, m.us_unit, m.raw_value, m.raw_unit,
+                   m.lab_ref_low, m.lab_ref_high, m.printed_flag
+            FROM measurements m
+            JOIN draws d ON d.id = m.draw_id
+            WHERE m.draw_id IN ${sql.list(selected_ids)}
+            ORDER BY d.draw_date ASC, d.id ASC, m.id ASC".query_as<StoredMeasurement>()?
+    } catch {
+        AppError { message } => fail AppError { message }
+        e => fail sql_err("failed loading measurements", e)
+    }
+}
+
+priv fn load_marker_history(marker_id: str) -> Vec<StoredMeasurement> needs { sql.Db } fails { AppError } {
+    try {
+        sql"SELECT m.id, m.draw_id, d.draw_date, d.lab_name, d.fasted,
+                   m.marker_id, m.display_name, m.panel,
+                   m.us_value, m.us_unit, m.raw_value, m.raw_unit,
+                   m.lab_ref_low, m.lab_ref_high, m.printed_flag
+            FROM measurements m
+            JOIN draws d ON d.id = m.draw_id
+            WHERE m.marker_id = $marker_id
+            ORDER BY d.draw_date ASC, d.id ASC".query_as<StoredMeasurement>()?
+    } catch {
+        e => fail sql_err("failed loading marker history for $marker_id", e)
+    }
+}
+
+priv fn resolve_db_path(explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(p) && !p.is_empty() {
+        return p.clone()
+    }
+    if std.sys.Env.var("BLOODWORK_DB") is .Some(env_p) && !env_p.is_empty() {
+        return env_p
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let share_dir: str = std.path.join(home, ".local/share/bloodwork")
+        return std.path.join(share_dir, "bloodwork.sqlite")
+    }
+    "bloodwork.sqlite"
+}
+
+priv fn ensure_db_parent_dir(db_path: str) needs { std.sys.Fs } fails { AppError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(db_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(dir) && !dir.is_empty() && dir != "." {
+        try {
+            if !std.sys.Fs.exists(dir)? {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        } catch {
+            e => fail AppError { message: "failed creating database directory '$dir': ${std.text.show(e)}" }
+        }
+    }
+}

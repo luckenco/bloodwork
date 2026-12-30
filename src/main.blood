@@ -1,0 +1,123 @@
+/// CLI entry point for `bloodwork`: local-first lab persistence and draw inspection.
+namespace bloodwork
+
+@derive(Eq)
+pub enum CliAction {
+    Help
+    Draws { db_path: str }
+}
+
+priv fn usage_text() -> str {
+    "bloodwork — local-first bloodwork SQLite store
+
+Usage:
+  bloodwork [--db-path <FILE>] <command> [options]
+
+Commands:
+  draws                List stored blood draws in SQLite
+
+Environment:
+  BLOODWORK_DB         Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
+"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe { return }
+            fail AppError { message: "stdout write failed ($path): ${std.text.show(kind)}" }
+        }
+    }
+}
+
+priv fn is_cli_flag_token(s: str) -> bool {
+    (s.starts_with("--") && s.len() > 2u64) ||
+    (s.len() == 2u64 && s.byte(0u64) == '-' && std.text.is_ascii_alpha(s.byte(1u64)))
+}
+
+priv fn require_flag_val(args: [str], idx: u64, flag: str) -> str fails { AppError } {
+    if idx + 1u64 >= args.len() {
+        fail AppError { message: "missing value after '$flag'" }
+    }
+    let val: str = args[idx + 1u64].clone()
+    if is_cli_flag_token(val) {
+        fail AppError { message: "missing value after '$flag' (got option '$val')" }
+    }
+    val
+}
+
+priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppError } {
+    let db_path_opt: Option<str> = .None
+    let cleaned_args: Vec<str> = []
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a: str = args[idx].clone()
+        if a == "--db-path" {
+            db_path_opt = .Some(require_flag_val(args, idx, a)?)
+            idx += 2u64
+        } else {
+            cleaned_args.push(a)
+            idx += 1u64
+        }
+    }
+
+    if cleaned_args.is_empty() { return .Help }
+    let subcmd: str = cleaned_args[0u64].clone()
+    if subcmd == "-h" || subcmd == "--help" || subcmd == "help" { return .Help }
+
+    let rest_vec: Vec<str> = cleaned_args.slice(1u64, cleaned_args.len())
+    let rest: [str] = rest_vec.view_of()
+    for r in rest {
+        if r == "-h" || r == "--help" { return .Help }
+    }
+    let db_path: str = resolve_db_path(db_path_opt)
+
+    if subcmd == "draws" {
+        if !rest.is_empty() { fail AppError { message: "unknown draws option '${rest[0u64]}'" } }
+        .Draws { db_path }
+    } else {
+        fail AppError { message: "unknown command '$subcmd'\n\n${usage_text()}" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        try {
+            let action: CliAction = parse_cli(args.view_of())?
+            let db_path: str = match action {
+                .Help => { write_stdout(usage_text())?; return 0u8 }
+                .Draws { db_path: p } => {
+                    if !((try std.sys.Fs.exists(p)).ok() ?? false) {
+                        write_stdout(render_draws_list([], p))?
+                        return 0u8
+                    }
+                    p.clone()
+                }
+            }
+            ensure_db_parent_dir(db_path)?
+            try {
+                provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+                    match action {
+                        .Draws { .. } => {
+                            init_db()?
+                            write_stdout(render_draws_list(list_draws()?.view_of(), db_path))?
+                        }
+                        _ => {}
+                    }
+                }
+            } catch {
+                AppError { message } => fail AppError { message }
+                e => fail sql_err("SQLite error on '$db_path'", e)
+            }
+            0u8
+        } catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("bloodwork: $message")
+                1u8
+            }
+        }
+    }
+}

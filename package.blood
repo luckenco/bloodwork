@@ -1,0 +1,17 @@
+/// Local-first bloodwork ingestion, unit conversion, longitudinal stats, and LLM context packer.
+Package {
+    name: "bloodwork"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "bloodwork.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

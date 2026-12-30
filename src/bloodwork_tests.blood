@@ -1,0 +1,133 @@
+/// SQLite persistence and CLI tests for `bloodwork`.
+namespace bloodwork
+
+priv fn assert_approx_abs(actual: f64, expected: f64, abs_tol: f64) {
+    assert (actual - expected).abs() <= abs_tol
+}
+
+test "SQLite store migrations, draw/measurement upserts, filtering, and draws CLI formatting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.SystemFs, sql.sqlite.Memory } {
+        init_db()?
+        assert list_draws()?.is_empty()
+        assert load_measurements(.None, .None)?.is_empty()
+        assert render_draws_list([], "test.sqlite").contains("No blood draws stored")
+
+        // Reject saving a draw with zero measurements
+        let empty_failed: bool = try {
+            let _ = save_draw(NewDraw { draw_date: "2025-06-10", lab_name: "Quest", items: [] })?
+            false
+        } catch {
+            AppError { .. } => true
+        }
+        assert empty_failed
+
+        let draw1_id: i64 = save_draw(NewDraw {
+            draw_date: "2025-06-10",
+            lab_name: "Quest",
+            fasted: true,
+            notes: "Baseline fasted",
+            source_file: "quest_june.csv",
+            items: [
+                NewMeasurement {
+                    marker_id: "apob",
+                    display_name: "ApoB",
+                    panel: "lipids",
+                    us_value: 96.0,
+                    us_unit: "mg/dL",
+                    raw_value: 96.0,
+                    raw_unit: "mg/dL",
+                    lab_ref_low: .None,
+                    lab_ref_high: .Some(90.0),
+                    printed_flag: "H",
+                },
+                NewMeasurement {
+                    marker_id: "glucose",
+                    display_name: "Glucose",
+                    panel: "metabolic",
+                    us_value: 85.0,
+                    us_unit: "mg/dL",
+                    raw_value: 85.0,
+                    raw_unit: "mg/dL",
+                    lab_ref_low: .Some(65.0),
+                    lab_ref_high: .Some(99.0),
+                },
+            ],
+        })?
+
+        // Upsert on same (draw_date, lab_name) updates existing measurement and preserves non-empty notes
+        let draw1_upsert_id: i64 = save_draw(NewDraw {
+            draw_date: "2025-06-10",
+            lab_name: "Quest",
+            fasted: true,
+            items: [
+                NewMeasurement {
+                    marker_id: "apob",
+                    display_name: "ApoB",
+                    panel: "lipids",
+                    us_value: 94.0,
+                    us_unit: "mg/dL",
+                    raw_value: 94.0,
+                    raw_unit: "mg/dL",
+                    lab_ref_low: .None,
+                    lab_ref_high: .Some(90.0),
+                    printed_flag: "H",
+                },
+            ],
+        })?
+        assert draw1_id == draw1_upsert_id
+
+        let _ = save_draw(NewDraw {
+            draw_date: "2026-06-18",
+            lab_name: "Labcorp",
+            fasted: false,
+            source_file: "labcorp.csv",
+            items: [
+                NewMeasurement {
+                    marker_id: "apob",
+                    display_name: "ApoB",
+                    panel: "lipids",
+                    us_value: 77.0,
+                    us_unit: "mg/dL",
+                    raw_value: 77.0,
+                    raw_unit: "mg/dL",
+                    lab_ref_low: .None,
+                    lab_ref_high: .Some(90.0),
+                },
+            ],
+        })?
+
+        let summaries: Vec<DrawSummaryRow> = list_draws()?
+        assert summaries.len() == 2u64
+        assert summaries[0u64].marker_count == 2i64 && summaries[0u64].notes == "Baseline fasted"
+        assert summaries[1u64].marker_count == 1i64 && summaries[1u64].fasted == 0i64
+
+        let table: str = render_draws_list(summaries.view_of(), "test.sqlite")
+        assert table.contains("2025-06-10") && table.contains("Labcorp") && table.contains("Baseline fasted")
+
+        let all_meas: Vec<StoredMeasurement> = load_measurements(.None, .None)?
+        assert all_meas.len() == 3u64
+        let since_2026: Vec<StoredMeasurement> = load_measurements(.Some("2026-01-01"), .None)?
+        assert since_2026.len() == 1u64 && since_2026[0u64].draw_date == "2026-06-18"
+        let last_1: Vec<StoredMeasurement> = load_measurements(.None, .Some(1u64))?
+        assert last_1.len() == 1u64 && last_1[0u64].lab_name == "Labcorp"
+
+        let apob_hist: Vec<StoredMeasurement> = load_marker_history("apob")?
+        assert apob_hist.len() == 2u64
+        assert_approx_abs(apob_hist[0u64].us_value, 94.0, 0.001)
+        assert_approx_abs(apob_hist[1u64].us_value, 77.0, 0.001)
+
+        assert resolve_db_path(.Some("/tmp/explicit.sqlite")) == "/tmp/explicit.sqlite"
+        assert resolve_db_path(.None) == "bloodwork.sqlite"
+        ensure_db_parent_dir("/tmp/bloodwork_test.sqlite")?
+
+        assert parse_cli(["--help"])? == .Help
+        assert parse_cli(["--db-path", "/tmp/custom.sqlite", "draws"])? == .Draws { db_path: "/tmp/custom.sqlite" }
+        let missing_flag_val: bool = try {
+            let _ = parse_cli(["--db-path", "--help"])?
+            false
+        } catch {
+            AppError { .. } => true
+        }
+        assert missing_flag_val
+    }
+}
