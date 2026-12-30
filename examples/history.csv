@@ -1,0 +1,53 @@
+date,lab,fasted,marker,value,unit,ref_range
+2025-06-10,Quest,true,ApoB,96,mg/dL,<90
+2025-06-10,Quest,true,ApoA1,142,mg/dL,110-205
+2025-06-10,Quest,true,Lp(a),24,nmol/L,<75
+2025-06-10,Quest,true,Total Cholesterol,208,mg/dL,125-200
+2025-06-10,Quest,true,LDL-C,126,mg/dL,<100
+2025-06-10,Quest,true,HDL-C,54,mg/dL,40-100
+2025-06-10,Quest,true,Triglycerides,138,mg/dL,<150
+2025-06-10,Quest,true,Glucose,85,mg/dL,65-99
+2025-06-10,Quest,true,HbA1c,5.3,%,4.0-5.6
+2025-06-10,Quest,true,Fasting Insulin,7.8,uIU/mL,2.0-19.6
+2025-06-10,Quest,true,hs-CRP,1.4,mg/L,<3.0
+2025-06-10,Quest,true,Creatinine,0.98,mg/dL,0.70-1.30
+2025-06-10,Quest,true,BUN,14,mg/dL,7-20
+2025-06-10,Quest,true,ALT,28,U/L,0-44
+2025-06-10,Quest,true,AST,24,U/L,0-40
+2025-06-10,Quest,true,Vitamin D (25-OH),31,ng/mL,30-100
+2025-06-10,Quest,true,Ferritin,118,ng/mL,30-400
+2025-06-10,Quest,true,TSH,1.85,uIU/mL,0.45-4.50
+2025-12-12,EuroLab,true,Apolipoprotein B,0.86,g/L,0.40-0.90
+2025-12-12,EuroLab,true,Apolipoprotein A1,1.49,g/L,1.10-2.05
+2025-12-12,EuroLab,true,Total Cholesterol,4.91,mmol/L,3.2-5.2
+2025-12-12,EuroLab,true,LDL Cholesterol,2.84,mmol/L,<2.6
+2025-12-12,EuroLab,true,HDL Cholesterol,1.55,mmol/L,1.0-2.6
+2025-12-12,EuroLab,true,Triglycerides,1.15,mmol/L,<1.7
+2025-12-12,EuroLab,true,Glucose,4.66,mmol/L,3.6-5.5
+2025-12-12,EuroLab,true,HbA1c,33.3,mmol/mol,20-38
+2025-12-12,EuroLab,true,Fasting Insulin,43.0,pmol/L,14-136
+2025-12-12,EuroLab,true,hs-CRP,0.95,mg/L,<3.0
+2025-12-12,EuroLab,true,Creatinine,84.9,umol/L,62-115
+2025-12-12,EuroLab,true,BUN,5.0,mmol/L,2.5-7.1
+2025-12-12,EuroLab,true,ALT,22,U/L,0-44
+2025-12-12,EuroLab,true,AST,20,U/L,0-40
+2025-12-12,EuroLab,true,25-Hydroxyvitamin D,104.8,nmol/L,75-250
+2025-12-12,EuroLab,true,Ferritin,110,ug/L,30-400
+2025-12-12,EuroLab,true,TSH,1.62,mIU/L,0.45-4.50
+2026-06-18,Labcorp,true,ApoB,77,mg/dL,<90
+2026-06-18,Labcorp,true,ApoA1,156,mg/dL,110-205
+2026-06-18,Labcorp,true,Total Cholesterol,176,mg/dL,125-200
+2026-06-18,Labcorp,true,LDL-C,96,mg/dL,<100
+2026-06-18,Labcorp,true,HDL-C,64,mg/dL,40-100
+2026-06-18,Labcorp,true,Triglycerides,78,mg/dL,<150
+2026-06-18,Labcorp,true,Glucose,84,mg/dL,65-99
+2026-06-18,Labcorp,true,HbA1c,5.1,%,4.0-5.6
+2026-06-18,Labcorp,true,Fasting Insulin,4.9,uIU/mL,2.0-19.6
+2026-06-18,Labcorp,true,hs-CRP,0.62,mg/L,<3.0
+2026-06-18,Labcorp,true,Creatinine,0.95,mg/dL,0.70-1.30
+2026-06-18,Labcorp,true,BUN,15,mg/dL,7-20
+2026-06-18,Labcorp,true,ALT,19,U/L,0-44
+2026-06-18,Labcorp,true,AST,19,U/L,0-40
+2026-06-18,Labcorp,true,Vitamin D (25-OH),52,ng/mL,30-100
+2026-06-18,Labcorp,true,Ferritin,105,ng/mL,30-400
+2026-06-18,Labcorp,true,TSH,1.48,uIU/mL,0.45-4.50

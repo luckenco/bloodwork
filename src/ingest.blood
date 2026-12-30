@@ -1,0 +1,1399 @@
+/// Multi-format bloodwork ingestion (CSV, TSV, JSON, lab text, and PDF via darkline/Vision/pdftotext/pdf)
+/// with physiological plausibility and flag-consistency guardrails.
+namespace bloodwork
+
+pub extern service MacPdfOcr {
+    @target(os: "macos")
+    fn extract_pdf(pdf_bytes: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "bw_mac_pdf_extract"
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputFormat {
+    Auto
+    Csv
+    Tsv
+    Json
+    Text
+    Pdf
+}
+
+@derive(Eq)
+pub struct IngestOptions {
+    pub default_date: Option<str> = .None
+    pub default_lab: str = "Lab"
+    pub fasted: bool = true
+    pub notes: str = ""
+    pub source_file: str = ""
+    pub format: InputFormat = .Auto
+    pub allow_suspect: bool = false
+}
+
+@derive(Eq)
+pub struct IngestResult {
+    pub draws: Vec<NewDraw>
+    pub warnings: Vec<str>
+    pub extractor_used: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct JsonMeasurementInput {
+    @std.Json(alias: "marker")
+    pub name: str
+    pub value: f64
+    pub unit: str = ""
+    pub ref_low: Option<f64>
+    pub ref_high: Option<f64>
+    pub ref_range: str = ""
+    pub flag: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct JsonDrawInput {
+    @std.Json(alias: "draw_date")
+    pub date: str = ""
+    @std.Json(alias: "lab_name")
+    pub lab: str = ""
+    pub fasted: Option<bool> = .None
+    pub notes: str = ""
+    @std.Json(alias: "items")
+    pub results: Vec<JsonMeasurementInput>
+}
+
+priv fn parse_format_name(s: str) -> InputFormat fails { AppError } {
+    let low: str = normalize_key(s)
+    if low == "auto" { .Auto }
+    else if low == "csv" { .Csv }
+    else if low == "tsv" { .Tsv }
+    else if low == "json" { .Json }
+    else if low == "text" || low == "txt" { .Text }
+    else if low == "pdf" { .Pdf }
+    else { fail AppError { message: "unknown format '$s' (expected auto, csv, tsv, json, text, or pdf)" } }
+}
+
+priv fn parse_digits(s: view str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn is_valid_ymd(yyyy: u64, mm: u64, dd: u64) -> bool {
+    if yyyy < 1900u64 || yyyy > 2199u64 || mm < 1u64 || mm > 12u64 || dd < 1u64 { return false }
+    let leap: bool = (yyyy % 4u64 == 0u64 && yyyy % 100u64 != 0u64) || (yyyy % 400u64 == 0u64)
+    let max_dd: u64 = if mm == 2u64 {
+        if leap { 29u64 } else { 28u64 }
+    } else if mm == 4u64 || mm == 6u64 || mm == 9u64 || mm == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+    dd <= max_dd
+}
+
+priv fn validate_iso_date(raw: str) -> str fails { AppError } {
+    let s: str = raw.trim()
+    if s.len() == 10u64 {
+        let parts: Option<(view str, view str, view str)> =
+            if (s.byte(4u64) == '-' || s.byte(4u64) == '/') && s.byte(7u64) == s.byte(4u64) {
+                .Some((s[0u64..4u64], s[5u64..7u64], s[8u64..10u64]))
+            } else if s.byte(2u64) == '/' && s.byte(5u64) == '/' {
+                .Some((s[6u64..10u64], s[0u64..2u64], s[3u64..5u64]))
+            } else if s.byte(2u64) == '.' && s.byte(5u64) == '.' {
+                .Some((s[6u64..10u64], s[3u64..5u64], s[0u64..2u64]))
+            } else {
+                .None
+            }
+        if parts is .Some((ys, ms, ds)) &&
+           parse_digits(ys) is .Some(yyyy) &&
+           parse_digits(ms) is .Some(mm) &&
+           parse_digits(ds) is .Some(dd) &&
+           is_valid_ymd(yyyy, mm, dd) {
+            return "$ys-$ms-$ds"
+        }
+    }
+    fail AppError { message: "invalid draw date '$raw' (expected YYYY-MM-DD, DD.MM.YYYY, or MM/DD/YYYY; pass --date YYYY-MM-DD)" }
+}
+
+priv fn detect_format(path: str, explicit: InputFormat, raw: [u8]) -> InputFormat {
+    if !(explicit is .Auto) { return explicit }
+    let low_path: str = normalize_unit(path)
+    if low_path.ends_with(".pdf") { return .Pdf }
+    if low_path.ends_with(".json") { return .Json }
+    if low_path.ends_with(".tsv") { return .Tsv }
+    if low_path.ends_with(".csv") { return .Csv }
+    if low_path.ends_with(".txt") || low_path.ends_with(".md") { return .Text }
+    if raw.len() >= 5u64 && raw[0u64] == '%' && raw[1u64] == 'P' && raw[2u64] == 'D' && raw[3u64] == 'F' && raw[4u64] == '-' {
+        return .Pdf
+    }
+
+    let start: u64 = if raw.len() >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+    let text: str = (std.text.from_utf8_slice(raw[start..raw.len()]) ?? "").trim()
+    if text.starts_with("{") { return .Json }
+    if text.starts_with("[") {
+        let rest: str = text[1u64..text.len()].trim()
+        if rest.starts_with("{") || rest.starts_with("]") { return .Json }
+    }
+
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let low: str = normalize_key(t)
+        let has_hdr: bool =
+            (low.contains("marker") || low.contains("test") || low.contains("analyte") || low.contains("biomarker") || low.contains("component") || low.contains("name")) &&
+            (low.contains("value") || low.contains("result") || low.contains("reading") || low.contains("numeric"))
+        if t.contains("\t") && has_hdr { return .Tsv }
+        if t.contains(",") && has_hdr { return .Csv }
+        break
+    }
+    .Text
+}
+
+priv fn is_valid_thousands_grouped(int_part: str, sep: str) -> bool {
+    let groups: Vec<str> = int_part.split(sep)
+    if groups.is_empty() || groups[0u64].is_empty() || groups[0u64].len() > 3u64 || groups[0u64].byte(0u64) == '0' {
+        return false
+    }
+    for idx in 1u64..groups.len() {
+        if groups[idx].len() != 3u64 { return false }
+    }
+    true
+}
+
+/// Parses US and European decimal/thousands numbers (`"0,40"`, `"0,048"`, `"250,000"`, `"1.024,5"`).
+priv fn parse_clinical_f64(raw: str) -> Option<f64> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    let sign: str = if s.byte(0u64) == '-' { "-" } else { "" }
+    let start: u64 = if s.byte(0u64) == '-' || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+
+    let body: str = s[start..s.len()].clone()
+    let dot_count: u64 = 0u64
+    let comma_count: u64 = 0u64
+    let last_dot: u64 = 0u64
+    let last_comma: u64 = 0u64
+    let digit_count: u64 = 0u64
+
+    for i in 0u64..body.len() {
+        let b: u8 = body.byte(i)
+        if std.text.is_ascii_digit(b) {
+            digit_count += 1u64
+        } else if b == '.' {
+            dot_count += 1u64
+            last_dot = i
+        } else if b == ',' {
+            comma_count += 1u64
+            last_comma = i
+        } else {
+            return .None
+        }
+    }
+    if digit_count == 0u64 { return .None }
+
+    let norm: str = if dot_count > 0u64 && comma_count > 0u64 {
+        let (dec_pos, dec_cnt, grp): (u64, u64, str) = if last_comma > last_dot {
+            (last_comma, comma_count, ".")
+        } else {
+            (last_dot, dot_count, ",")
+        }
+        if dec_cnt != 1u64 { return .None }
+        let int_part: str = body[0u64..dec_pos].clone()
+        let frac_part: view str = body[dec_pos + 1u64..body.len()]
+        if frac_part.is_empty() || !is_valid_thousands_grouped(int_part, grp) { return .None }
+        "$sign${int_part.replace(grp, "")}.$frac_part"
+    } else if comma_count > 1u64 {
+        if !is_valid_thousands_grouped(body, ",") { return .None }
+        "$sign${body.replace(",", "")}"
+    } else if comma_count == 1u64 {
+        let left: view str = body[0u64..last_comma]
+        let right: view str = body[last_comma + 1u64..body.len()]
+        if left.is_empty() || right.is_empty() { return .None }
+        let is_thousands: bool = right.len() == 3u64 && left.len() <= 3u64 && left.byte(0u64) != '0'
+        if is_thousands { "$sign$left$right" } else { "$sign$left.$right" }
+    } else if dot_count <= 1u64 {
+        "$sign$body"
+    } else {
+        return .None
+    }
+
+    match (try std.num.parse_f64(norm)).ok() {
+        .Some(v) if v.is_finite() => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn normalize_flag(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.contains("/") || t.contains("%") { return "" }
+    if t == "\u{25b2}" || t == "+" { return "H" }
+    if t == "\u{25bc}" { return "L" }
+    let k: str = normalize_key(t)
+    if k == "h" || k == "high" || k == "hi" || k == "hh" || k == "above high normal" { "H" }
+    else if k == "l" || k == "low" || k == "lo" || k == "ll" || k == "below low normal" { "L" }
+    else { "" }
+}
+
+priv fn is_ignorable_flag_marker(raw: str) -> bool {
+    let t: str = raw.trim()
+    if t == "*" || t == "**" || t == "***" || t == "!" { return true }
+    let k: str = normalize_key(t)
+    k == "normal" || k == "abnormal" || k == "abn"
+}
+
+priv fn is_ignorable_cell_meta(tok: str) -> bool {
+    let t: str = tok.trim()
+    if t.is_empty() || t == "-" || is_ignorable_flag_marker(t) { return true }
+    let k: str = normalize_key(t)
+    k == "n a" || k == "na" || k == "none" || k == "final" || k == "verified" ||
+    k == "desirable" || k == "optimal" || k == "target" || k == "healthy" ||
+    k == "adult" || k == "adults" || k == "reference" || k == "ref"
+}
+
+priv fn tokenize_single_spaces(s: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    for w in s.split(" ") {
+        let tw: str = w.trim()
+        if !tw.is_empty() { toks.push(tw) }
+    }
+    toks
+}
+
+priv fn starts_with_bare_digit_unit_prefix(s: str) -> bool {
+    s.starts_with("10^") || s.starts_with("10*") || s.starts_with("10e") || s.starts_with("10E") ||
+    s.starts_with("10\u{00b3}") || s.starts_with("10\u{2076}") ||
+    s.starts_with("10\u{2079}") || s.starts_with("10\u{00b9}\u{00b2}") ||
+    s.starts_with("1/")
+}
+
+/// Returns true if `tok` matches bare clinical unit syntax (excluding `<number><unit>` tokens like `"18nmol/L"` or `"103/uL"`).
+priv fn looks_like_unit_token(tok: str) -> bool {
+    let trimmed: str = tok.trim()
+    if trimmed.is_empty() ||
+       (trimmed.starts_with("(") && !trimmed.ends_with(")")) ||
+       (trimmed.starts_with("[") && !trimmed.ends_with("]")) {
+        return false
+    }
+    let inner: str = if trimmed.len() >= 2u64 &&
+                        ((trimmed.starts_with("(") && trimmed.ends_with(")")) ||
+                         (trimmed.starts_with("[") && trimmed.ends_with("]"))) {
+        trimmed[1u64..trimmed.len() - 1u64].trim()
+    } else {
+        trimmed
+    }
+    if inner.is_empty() || inner.contains(":") ||
+       inner.starts_with("\u{2264}") || inner.starts_with("\u{2265}") ||
+       inner.starts_with("\u{2212}") || inner.starts_with("\u{2013}") || inner.starts_with("\u{2014}") {
+        return false
+    }
+    let b0: u8 = inner.byte(0u64)
+    if b0 == '<' || b0 == '>' || b0 == '=' || b0 == '+' || b0 == '-' { return false }
+    if std.text.is_ascii_digit(b0) && !starts_with_bare_digit_unit_prefix(inner) { return false }
+    if is_known_unit_token(inner) { return true }
+
+    let u: str = normalize_unit(inner)
+    if u.is_empty() || u == "n/a" || u == "-" { return false }
+    if !starts_with_bare_digit_unit_prefix(inner) {
+        for idx in 0u64..inner.len() {
+            if std.text.is_ascii_digit(inner.byte(idx)) { return false }
+        }
+    }
+    if u.contains("%") { return true }
+    if u.contains("/") {
+        for i in 0u64..u.len() {
+            if std.text.is_ascii_alpha(u.byte(i)) { return true }
+        }
+    }
+    u == "pg" || u == "ng" || u == "ug" || u == "mcg" || u == "mg" || u == "g" ||
+    u == "fl" || u == "ul" || u == "ml" || u == "dl" || u == "nl" || u == "pl" || u == "l" ||
+    u == "iu" || u == "miu" || u == "uiu" || u == "u" || u == "ku" ||
+    u == "mol" || u == "mmol" || u == "umol" || u == "nmol" || u == "pmol" || u == "fmol" ||
+    u == "meq" || u == "ppm" || u == "ppb" || u == "mosm"
+}
+
+/// Rejoins whitespace-split slash units (`"ng / L"` -> `"ng/L"`, `"mL / min / 1.73 m²"` -> `"mL/min/1.73m²"`)
+/// and multi-word unit qualifiers (`"mg/L DDU"` -> `"mg/LDDU"`, `"mmol/mol Hb"` -> `"mmol/molHb"`).
+priv fn rejoin_split_slash_units(raw_toks: [str]) -> Vec<str> {
+    let pass1: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = raw_toks.len()
+    while i < n {
+        let cur: str = raw_toks[i].clone()
+        i += 1u64
+        if cur == "/" && i < n {
+            cur = "/${raw_toks[i]}"
+            i += 1u64
+        }
+        while i < n {
+            if raw_toks[i] == "/" && (i + 1u64) < n {
+                let cand: str = "$cur/${raw_toks[i + 1u64]}"
+                if parse_clinical_f64(cur).is_none() || is_known_unit_token(cand) {
+                    cur = cand
+                    i += 2u64
+                    continue
+                }
+            } else if cur.ends_with("/") && cur.len() > 1u64 {
+                let cand: str = "$cur${raw_toks[i]}"
+                if parse_clinical_f64(cur[0u64..cur.len() - 1u64]).is_none() || is_known_unit_token(cand) {
+                    cur = cand
+                    i += 1u64
+                    continue
+                }
+            } else if raw_toks[i].starts_with("/") && raw_toks[i].len() > 1u64 {
+                let cand: str = "$cur${raw_toks[i]}"
+                if is_known_unit_token(cand) ||
+                   (parse_clinical_f64(cur).is_none() && (looks_like_unit_token(cand) || cand.ends_with("/1.73") || cand.ends_with("/1,73"))) {
+                    cur = cand
+                    i += 1u64
+                    continue
+                }
+            }
+            break
+        }
+        pass1.push(cur)
+    }
+
+    let out: Vec<str> = []
+    let j: u64 = 0u64
+    let m: u64 = pass1.len()
+    while j < m {
+        let cur: str = pass1[j].clone()
+        let merged_span: u64 = if parse_clinical_f64(cur).is_none() {
+            for span in [4u64, 3u64, 2u64] {
+                if j + span <= m {
+                    let cand: str = std.text.join(pass1.slice(j, j + span), "")
+                    if is_known_unit_token(cand) {
+                        out.push(cand)
+                        break span
+                    }
+                }
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        if merged_span > 0u64 {
+            j += merged_span
+        } else {
+            out.push(cur)
+            j += 1u64
+        }
+    }
+    out
+}
+
+/// Parses a numeric token that may include leading `<`/`>`/arrow qualifiers, trailing units, or `H`/`L` flags.
+priv fn parse_value_unit_and_flag(raw: str) -> (f64, str, str) fails { AppError } {
+    let t0: str = raw.trim()
+    if t0.is_empty() { fail AppError { message: "empty numeric value" } }
+
+    let lead_flag: str = ""
+    let t1: str = if t0.starts_with("\u{25b2}") {
+        lead_flag = "H"
+        t0[3u64..t0.len()].trim()
+    } else if t0.starts_with("\u{25bc}") {
+        lead_flag = "L"
+        t0[3u64..t0.len()].trim()
+    } else if (t0.starts_with("A ") || t0.starts_with("+ ") || t0.starts_with("^ ")) && t0.len() > 2u64 && std.text.is_ascii_digit(t0.byte(2u64)) {
+        lead_flag = "H"
+        t0[2u64..t0.len()].trim()
+    } else if (t0.starts_with("V ") || t0.starts_with("v ")) && t0.len() > 2u64 && std.text.is_ascii_digit(t0.byte(2u64)) {
+        lead_flag = "L"
+        t0[2u64..t0.len()].trim()
+    } else {
+        t0
+    }
+
+    let cleaned: str = t1
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .replace("\u{2013}", "-")
+        .replace("\u{2014}", "-")
+
+    if looks_like_unit_token(cleaned) {
+        fail AppError { message: "unit token '$raw' is not a numeric value" }
+    }
+
+    let i: u64 = 0u64
+    let n: u64 = cleaned.len()
+    while i < n {
+        let b: u8 = cleaned.byte(i)
+        if b == '<' || b == '>' || b == '=' || b == ' ' || b == '\t' { i += 1u64 } else { break }
+    }
+
+    let num_start: u64 = i
+    let seen_digit: bool = false
+    while i < n {
+        let b: u8 = cleaned.byte(i)
+        if (b == '-' || b == '+') && i == num_start {
+            i += 1u64
+        } else if std.text.is_ascii_digit(b) || b == '.' || b == ',' {
+            if std.text.is_ascii_digit(b) { seen_digit = true }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { fail AppError { message: "invalid numeric value '$raw'" } }
+
+    let num_slice: view str = cleaned[num_start..i]
+    let rest_raw: view str = cleaned[i..n]
+    let has_space_before_tail: bool = !rest_raw.is_empty() && (rest_raw.byte(0u64) == ' ' || rest_raw.byte(0u64) == '\t')
+
+    if (!rest_raw.is_empty() && rest_raw.byte(0u64) == '^') ||
+       (rest_raw.len() >= 2u64 && rest_raw.byte(0u64) == '/' && std.text.is_ascii_digit(rest_raw.byte(1u64))) {
+        fail AppError { message: "invalid numeric value '$raw'" }
+    }
+
+    let tail_trim: str = rest_raw.trim()
+    if tail_trim.starts_with("-") {
+        let after_dash: str = tail_trim[1u64..tail_trim.len()].trim()
+        if !after_dash.is_empty() && std.text.is_ascii_digit(after_dash.byte(0u64)) {
+            fail AppError { message: "range or date '$raw' is not a single numeric value" }
+        }
+    }
+
+    let .Some(val) = parse_clinical_f64(num_slice) else {
+        fail AppError { message: "invalid numeric value '$raw'" }
+    }
+
+    let inline_unit: str = ""
+    let inline_flag: str = lead_flag
+    if !tail_trim.is_empty() {
+        let nf: str = normalize_flag(tail_trim)
+        if !nf.is_empty() {
+            inline_flag = nf
+        } else if !is_ignorable_flag_marker(tail_trim) {
+            for part in rejoin_split_slash_units(tokenize_single_spaces(tail_trim).view_of()) {
+                let clean_pt: str = if part.len() > 1u64 && part.ends_with("*") {
+                    part[0u64..part.len() - 1u64].trim()
+                } else {
+                    part
+                }
+                let pf: str = normalize_flag(clean_pt)
+                if !pf.is_empty() && inline_flag.is_empty() {
+                    inline_flag = pf
+                } else if !is_ignorable_flag_marker(clean_pt) {
+                    if !inline_unit.is_empty() { inline_unit.push_byte(' ') }
+                    inline_unit.push(clean_pt)
+                }
+            }
+            if !has_space_before_tail && !inline_unit.is_empty() && !looks_like_unit_token(inline_unit) {
+                fail AppError { message: "invalid numeric value '$raw'" }
+            }
+        }
+    }
+    (val, inline_unit, inline_flag)
+}
+
+priv fn parse_ref_bound_with_unit(raw_side: str, allow_leading_ineq: bool) -> Option<(f64, str)> {
+    let s: str = raw_side.trim()
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .trim()
+    if s.is_empty() { return .None }
+    if !allow_leading_ineq && (s.starts_with("<") || s.starts_with(">") || s.starts_with("=")) {
+        return .None
+    }
+    let toks: Vec<str> = rejoin_split_slash_units(tokenize_single_spaces(s).view_of())
+    let end: u64 = toks.len()
+    while end > 1u64 && is_ignorable_cell_meta(toks[end - 1u64]) {
+        end -= 1u64
+    }
+    let .Some(vuf) = (try parse_value_unit_and_flag(std.text.join(toks.slice(0u64, end), " "))).ok() else {
+        return .None
+    }
+    let (v, u, f): (f64, str, str) = vuf
+    if !f.is_empty() || (!u.is_empty() && !looks_like_unit_token(u) && !is_known_unit_token(u)) {
+        return .None
+    }
+    .Some((v, u))
+}
+
+/// Detects an unambiguous European decimal comma (`"0,450"` or non-3-digit fractional `"0,40"`, `"4,5"`)
+/// so sibling 3-decimal bounds like `"4,500"` in `"0,450-4,500"` are not misread as US thousands.
+priv fn has_eu_decimal_comma(s: str) -> bool {
+    if s.len() < 3u64 { return false }
+    for i in 1u64..(s.len() - 1u64) {
+        if s.byte(i) == ',' && std.text.is_ascii_digit(s.byte(i - 1u64)) && std.text.is_ascii_digit(s.byte(i + 1u64)) {
+            let l: u64 = i - 1u64
+            while l > 0u64 && std.text.is_ascii_digit(s.byte(l - 1u64)) { l -= 1u64 }
+            if l > 0u64 && s.byte(l - 1u64) == '.' { return true }
+            let r: u64 = i + 1u64
+            while r < s.len() && std.text.is_ascii_digit(s.byte(r)) { r += 1u64 }
+            if r < s.len() && (s.byte(r) == '.' || s.byte(r) == ',') { continue }
+            if s.byte(l) == '0' || (r - (i + 1u64)) != 3u64 { return true }
+        }
+    }
+    false
+}
+
+/// Parses reference range strings (`"65-99"`, `"0,40 - 0,90"`, `"0,450-4,500"`, `"<90"`, `"<= 5,6"`),
+/// returning `(low, high, low_unit, high_unit)`.
+priv fn parse_ref_range_with_units(raw: str) -> (Option<f64>, Option<f64>, str, str) {
+    let s0: str = raw.trim()
+        .replace("\u{2013}", "-")
+        .replace("\u{2014}", "-")
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .replace("(", "")
+        .replace(")", "")
+        .replace("Reference:", "")
+        .replace("reference:", "")
+        .replace("Ref:", "")
+        .replace("ref:", "")
+        .replace("Normal:", "")
+        .replace("normal:", "")
+        .trim()
+    if s0.is_empty() || s0 == "-" || normalize_key(s0) == "n a" {
+        return (.None, .None, "", "")
+    }
+
+    if s0.starts_with("<") {
+        let skip: u64 = if s0.starts_with("<=") { 2u64 } else { 1u64 }
+        return match parse_ref_bound_with_unit(s0[skip..s0.len()], false) {
+            .Some((v, u)) => (.None, .Some(v), "", u)
+            .None => (.None, .None, "", "")
+        }
+    }
+    if s0.starts_with(">") {
+        let skip: u64 = if s0.starts_with(">=") { 2u64 } else { 1u64 }
+        return match parse_ref_bound_with_unit(s0[skip..s0.len()], false) {
+            .Some((v, u)) => (.Some(v), .None, u, "")
+            .None => (.None, .None, "", "")
+        }
+    }
+
+    let sep: str = s0.replace(" to ", "-").replace(" bis ", "-")
+    let dash_opt: Option<u64> = try { .Some(sep.find_from("-", 1u64)?) } catch { NotFound { .. } => .None }
+    if dash_opt is .Some(idx) {
+        let left_raw: str = sep[0u64..idx].clone()
+        let right_raw: str = sep[idx + 1u64..sep.len()].clone()
+        let eu_comma: bool = has_eu_decimal_comma(sep)
+        let left_s: str = if eu_comma && !left_raw.contains(".") { left_raw.replace(",", ".") } else { left_raw }
+        let right_s: str = if eu_comma && !right_raw.contains(".") { right_raw.replace(",", ".") } else { right_raw }
+        if parse_ref_bound_with_unit(left_s, true) is .Some((lo, lu0)) &&
+           parse_ref_bound_with_unit(right_s, true) is .Some((hi, hu0)) &&
+           lo <= hi {
+            let lu: str = if lu0.is_empty() { hu0.clone() } else { lu0 }
+            let hu: str = if hu0.is_empty() { lu.clone() } else { hu0 }
+            return (.Some(lo), .Some(hi), lu, hu)
+        }
+    }
+    (.None, .None, "", "")
+}
+
+priv fn convert_ref_bound_to_us(
+    spec: MarkerSpec,
+    bound_opt: Option<f64>,
+    bound_unit: str,
+    effective_raw_unit: str,
+) -> Option<f64> fails { AppError } {
+    let .Some(v) = bound_opt else { return .None }
+    let u: str = if !bound_unit.trim().is_empty() { bound_unit.trim() } else { effective_raw_unit }
+    if !(spec.panel is .Custom) {
+        return .Some(convert_to_us(spec, v, u)?)
+    }
+    .Some(convert_custom_compatible(v, u, effective_raw_unit) ?? v)
+}
+
+/// Validates and converts one raw measurement into a canonical US-unit `NewMeasurement`.
+priv fn build_validated_measurement(
+    raw_name: str,
+    raw_value: f64,
+    raw_unit: str,
+    raw_ref_low: Option<f64>,
+    raw_ref_high: Option<f64>,
+    ref_low_unit: str,
+    ref_high_unit: str,
+    printed_flag: str,
+    allow_suspect: bool,
+    mut warnings: Vec<str>,
+) -> NewMeasurement fails { AppError } {
+    let spec: MarkerSpec = resolve_marker(raw_name) ?? make_custom_spec(raw_name, raw_unit)
+    if !raw_value.is_finite() {
+        fail AppError { message: "non-finite value for '${spec.name}'" }
+    }
+
+    let effective_raw_unit: str = if raw_unit.trim().is_empty() {
+        if (spec.id == "neutrophils" || spec.id == "lymphocytes") &&
+           raw_value >= 100.0 && raw_value <= 50000.0 &&
+           (raw_ref_high is .Some(rh) && rh >= 100.0) {
+            "/uL"
+        } else if spec.id == "albumin" &&
+                  raw_value >= 1000.0 && raw_value <= 8000.0 &&
+                  (raw_ref_high is .Some(rh2) && rh2 >= 1000.0) {
+            "mg/dL"
+        } else {
+            spec.us_unit.clone()
+        }
+    } else {
+        raw_unit.trim()
+    }
+
+    let us_val: f64 = if spec.panel is .Custom {
+        raw_value
+    } else {
+        convert_to_us(spec, raw_value, effective_raw_unit)?
+    }
+
+    let raw_lo_us: Option<f64> = convert_ref_bound_to_us(spec, raw_ref_low, ref_low_unit, effective_raw_unit)?
+    let raw_hi_us: Option<f64> = convert_ref_bound_to_us(spec, raw_ref_high, ref_high_unit, effective_raw_unit)?
+    let (ref_low_us, ref_high_us): (Option<f64>, Option<f64>) = match (raw_lo_us, raw_hi_us) {
+        (.Some(lo), .Some(hi)) if lo > hi => {
+            warnings.push("INVALID_REF_RANGE: ${spec.name} reference low (${format_num(lo, spec.decimals)}) exceeds high (${format_num(hi, spec.decimals)}); ignoring inverted bounds")
+            (.None, .None)
+        }
+        pair => pair
+    }
+
+    if !(spec.panel is .Custom) && (us_val < spec.sanity_min_us || us_val > spec.sanity_max_us) {
+        let msg: str = "${spec.name} value ${format_num(us_val, spec.decimals)} ${spec.us_unit} is outside physiological sanity bounds (${format_num(spec.sanity_min_us, spec.decimals)}..${format_num(spec.sanity_max_us, spec.decimals)}) — possible OCR/decimal error"
+        if !allow_suspect {
+            fail AppError { message: "$msg (re-run with --allow-suspect to force)" }
+        }
+        warnings.push("SUSPECT: $msg")
+    }
+
+    let norm_flag: str = normalize_flag(printed_flag)
+    if norm_flag == "H" && ref_high_us is .Some(hi) && (us_val + 0.000000001) < hi {
+        warnings.push("FLAG_MISMATCH: ${spec.name} (${format_num(us_val, spec.decimals)} ${spec.us_unit}) marked 'H' but below ref high ${format_num(hi, spec.decimals)}")
+    } else if norm_flag == "L" && ref_low_us is .Some(lo) && (us_val - 0.000000001) > lo {
+        warnings.push("FLAG_MISMATCH: ${spec.name} (${format_num(us_val, spec.decimals)} ${spec.us_unit}) marked 'L' but above ref low ${format_num(lo, spec.decimals)}")
+    }
+
+    NewMeasurement {
+        marker_id: spec.id,
+        display_name: spec.name,
+        panel: panel_key(spec.panel),
+        us_value: us_val,
+        us_unit: if spec.panel is .Custom { effective_raw_unit.clone() } else { spec.us_unit },
+        raw_value,
+        raw_unit: effective_raw_unit,
+        lab_ref_low: ref_low_us,
+        lab_ref_high: ref_high_us,
+        printed_flag: norm_flag,
+    }
+}
+
+priv fn set_or_check_unit(spec_name: str, current: str, cand: str) -> str fails { AppError } {
+    if current.is_empty() { return cand.clone() }
+    if normalize_unit(current) != normalize_unit(cand) {
+        fail AppError { message: "conflicting units for '$spec_name': '$current' vs '$cand'" }
+    }
+    current.clone()
+}
+
+priv fn parse_bool_cell(s: str, default_val: bool) -> bool {
+    let k: str = normalize_key(s)
+    if k == "0" || k == "false" || k == "no" || k == "n" || k == "unfasted" ||
+       k == "non fasted" || k == "nonfasted" || k == "non fasting" || k == "nonfasting" ||
+       k == "not fasted" || k == "not fasting" || k == "random" {
+        false
+    } else if k == "1" || k == "true" || k == "yes" || k == "y" || k == "fasted" || k == "fasting" {
+        true
+    } else {
+        default_val
+    }
+}
+
+priv fn record_cell(rec: csv.OwnedRecord, col_opt: Option<u64>) -> str {
+    let .Some(idx) = col_opt else { return "" }
+    if idx >= rec.len() { return "" }
+    (std.text.from_utf8_slice(rec.field(idx)) ?? "").trim()
+}
+
+priv fn parse_delimited_draws(data: [u8], is_tsv: bool, opts: IngestOptions) -> IngestResult fails { AppError } {
+    let csv_opts: csv.Options = if is_tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cur: csv.Cursor = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+
+    loop {
+        let next_row: Option<csv.Row> = try { cur.next_record(data, csv_opts, mut rec)? } catch {
+            e => fail AppError { message: "CSV parse error: ${std.text.show(e)}" }
+        }
+        let .Some(row) = next_row else { fail AppError { message: "CSV input is empty" } }
+        if row.fields > 0u64 {
+            let first_cell: str = (std.text.from_utf8_slice(rec.field(0u64)) ?? "").trim()
+            if !first_cell.starts_with("#") && !(row.fields == 1u64 && first_cell.is_empty()) { break }
+        }
+    }
+
+    let name_col: Option<u64> = .None
+    let val_col: Option<u64> = .None
+    let unit_col: Option<u64> = .None
+    let date_col: Option<u64> = .None
+    let lab_col: Option<u64> = .None
+    let ref_low_col: Option<u64> = .None
+    let ref_high_col: Option<u64> = .None
+    let ref_range_col: Option<u64> = .None
+    let flag_col: Option<u64> = .None
+    let status_col: Option<u64> = .None
+    let fasted_col: Option<u64> = .None
+
+    for c in 0u64..rec.len() {
+        let h: str = normalize_key(std.text.from_utf8_slice(rec.field(c)) ?? "").replace(" ", "_")
+        if (h == "marker" || h == "biomarker" || h == "test" || h == "test_name" || h == "analyte" || h == "component" || h == "name") && name_col.is_none() {
+            name_col = .Some(c)
+        } else if (h == "value" || h == "result" || h == "reading" || h == "numeric_value") && val_col.is_none() {
+            val_col = .Some(c)
+        } else if (h == "unit" || h == "units") && unit_col.is_none() {
+            unit_col = .Some(c)
+        } else if (h == "date" || h == "draw_date" || h == "collection_date" || h == "observed_at") && date_col.is_none() {
+            date_col = .Some(c)
+        } else if (h == "lab" || h == "lab_name" || h == "vendor" || h == "source") && lab_col.is_none() {
+            lab_col = .Some(c)
+        } else if (h == "ref_low" || h == "min" || h == "low" || h == "reference_low") && ref_low_col.is_none() {
+            ref_low_col = .Some(c)
+        } else if (h == "ref_high" || h == "max" || h == "high" || h == "reference_high") && ref_high_col.is_none() {
+            ref_high_col = .Some(c)
+        } else if (h == "ref_range" || h == "reference_range" || h == "range" || h == "reference" || h == "normal_range") && ref_range_col.is_none() {
+            ref_range_col = .Some(c)
+        } else if (h == "flag" || h == "abnormal_flag") && flag_col.is_none() {
+            flag_col = .Some(c)
+        } else if h == "status" && status_col.is_none() {
+            status_col = .Some(c)
+        } else if (h == "fasted" || h == "fasting") && fasted_col.is_none() {
+            fasted_col = .Some(c)
+        }
+    }
+
+    if name_col.is_none() || val_col.is_none() {
+        fail AppError { message: "CSV header must contain biomarker name ('marker'/'test'/'name') and value ('value'/'result') columns" }
+    }
+
+    let draws_by_key: Map<str, NewDraw> = Map.new()
+    let draw_keys: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    loop {
+        let next_row: Option<csv.Row> = try { cur.next_record(data, csv_opts, mut rec)? } catch {
+            e => fail AppError { message: "CSV parse error: ${std.text.show(e)}" }
+        }
+        let .Some(row) = next_row else { break }
+        if row.fields == 0u64 { continue }
+
+        let marker_raw: str = record_cell(rec, name_col)
+        let val_raw: str = record_cell(rec, val_col)
+        if marker_raw.is_empty() || marker_raw.starts_with("#") || val_raw.is_empty() { continue }
+
+        let row_date_raw: str = record_cell(rec, date_col)
+        let draw_date: str = if !row_date_raw.is_empty() {
+            validate_iso_date(row_date_raw)?
+        } else if opts.default_date is .Some(dd) {
+            validate_iso_date(dd)?
+        } else {
+            fail AppError { message: "missing draw date for '$marker_raw' (add a 'date' column or pass --date YYYY-MM-DD)" }
+        }
+
+        let row_lab: str = record_cell(rec, lab_col)
+        let lab_name: str = if !row_lab.is_empty() { row_lab } else { opts.default_lab.clone() }
+        let fasted: bool = parse_bool_cell(record_cell(rec, fasted_col), opts.fasted)
+
+        let (num_val, inline_unit, inline_flag): (f64, str, str) = parse_value_unit_and_flag(val_raw)?
+        let unit_cell: str = record_cell(rec, unit_col)
+        let unit_raw: str = if !unit_cell.is_empty() {
+            set_or_check_unit(marker_raw, inline_unit, unit_cell)?
+        } else {
+            inline_unit
+        }
+        let explicit_flag: str = normalize_flag(record_cell(rec, flag_col))
+        let status_flag: str = normalize_flag(record_cell(rec, status_col))
+        let flag_str: str = if !explicit_flag.is_empty() {
+            explicit_flag
+        } else if !status_flag.is_empty() {
+            status_flag
+        } else {
+            inline_flag
+        }
+
+        let (range_lo, range_hi, range_lo_u, range_hi_u): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(record_cell(rec, ref_range_col))
+        let lo_cell_raw: str = record_cell(rec, ref_low_col)
+        let hi_cell_raw: str = record_cell(rec, ref_high_col)
+        let eu_cell_comma: bool = has_eu_decimal_comma("$lo_cell_raw $hi_cell_raw")
+        let lo_norm: str = if eu_cell_comma && !lo_cell_raw.contains(".") { lo_cell_raw.replace(",", ".") } else { lo_cell_raw }
+        let hi_norm: str = if eu_cell_comma && !hi_cell_raw.contains(".") { hi_cell_raw.replace(",", ".") } else { hi_cell_raw }
+        let (ref_low, ref_low_unit): (Option<f64>, str) = match parse_ref_bound_with_unit(lo_norm, true) {
+            .Some((v, u)) => (.Some(v), u)
+            .None => (range_lo, range_lo_u)
+        }
+        let (ref_high, ref_high_unit): (Option<f64>, str) = match parse_ref_bound_with_unit(hi_norm, true) {
+            .Some((v, u)) => (.Some(v), u)
+            .None => (range_hi, range_hi_u)
+        }
+
+        let meas: NewMeasurement = build_validated_measurement(
+            marker_raw, num_val, unit_raw, ref_low, ref_high, ref_low_unit, ref_high_unit, flag_str, opts.allow_suspect, mut warnings,
+        )?
+
+        let key: str = "$draw_date|$lab_name"
+        match draws_by_key.lookup(key) {
+            .None => {
+                draw_keys.push(key.clone())
+                draws_by_key.insert(key, NewDraw {
+                    draw_date,
+                    lab_name,
+                    fasted,
+                    notes: opts.notes.clone(),
+                    source_file: opts.source_file.clone(),
+                    items: [meas],
+                })
+            }
+            .Some(existing) => {
+                let updated: NewDraw = existing
+                if !fasted { updated.fasted = false }
+                updated.items.push(meas)
+                draws_by_key.insert(key, updated)
+            }
+        }
+    }
+
+    let draws: Vec<NewDraw> = []
+    for k in draw_keys {
+        if draws_by_key.lookup(k) is .Some(d) { draws.push(d) }
+    }
+    if draws.is_empty() {
+        fail AppError { message: "no valid biomarker measurements found in delimited input" }
+    }
+    IngestResult { draws, warnings, extractor_used: if is_tsv { "tsv" } else { "csv" } }
+}
+
+priv fn parse_json_draws(text: str, opts: IngestOptions) -> IngestResult fails { AppError } {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() { fail AppError { message: "JSON input is empty" } }
+    let raw_draws: Vec<JsonDrawInput> = try {
+        if trimmed.starts_with("[") {
+            std.json.decode<Vec<JsonDrawInput>>(trimmed)?
+        } else {
+            [std.json.decode<JsonDrawInput>(trimmed)?]
+        }
+    } catch {
+        e => fail AppError { message: "JSON decode error: ${std.text.show(e)}" }
+    }
+
+    let draws: Vec<NewDraw> = []
+    let warnings: Vec<str> = []
+
+    for jd in raw_draws {
+        let draw_date: str = if !jd.date.trim().is_empty() {
+            validate_iso_date(jd.date)?
+        } else if opts.default_date is .Some(dd) {
+            validate_iso_date(dd)?
+        } else {
+            fail AppError { message: "JSON draw is missing 'date' field (and --date was not specified)" }
+        }
+        let lab_name: str = if !jd.lab.trim().is_empty() { jd.lab.trim() } else { opts.default_lab.clone() }
+        let notes: str = if !jd.notes.trim().is_empty() { jd.notes.trim() } else { opts.notes.clone() }
+
+        let items: Vec<NewMeasurement> = []
+        for jm in jd.results {
+            let (r_lo, r_hi, r_lu, r_hu): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(jm.ref_range)
+            let (lo, lo_u): (Option<f64>, str) = match jm.ref_low { .Some(v) => (.Some(v), ""), .None => (r_lo, r_lu) }
+            let (hi, hi_u): (Option<f64>, str) = match jm.ref_high { .Some(v) => (.Some(v), ""), .None => (r_hi, r_hu) }
+            items.push(build_validated_measurement(
+                jm.name, jm.value, jm.unit, lo, hi, lo_u, hi_u, jm.flag, opts.allow_suspect, mut warnings,
+            )?)
+        }
+        if !items.is_empty() {
+            draws.push(NewDraw {
+                draw_date,
+                lab_name,
+                fasted: jd.fasted ?? opts.fasted,
+                notes,
+                source_file: opts.source_file.clone(),
+                items,
+            })
+        }
+    }
+
+    if draws.is_empty() {
+        fail AppError { message: "no biomarker measurements found in JSON input" }
+    }
+    IngestResult { draws, warnings, extractor_used: "json" }
+}
+
+/// Splits a whitespace-aligned lab report line into columns separated by 2+ spaces or tabs.
+priv fn split_columns(line: str) -> Vec<str> {
+    let cols: Vec<str> = []
+    for part in line.replace("\t", "  ").split("  ") {
+        let t: str = part.trim()
+        if !t.is_empty() { cols.push(t) }
+    }
+    cols
+}
+
+priv fn extract_date_in_range(line: str, start_idx: u64, end_idx: u64) -> Option<str> {
+    let limit: u64 = if end_idx < line.len() { end_idx } else { line.len() }
+    let i: u64 = start_idx
+    while i + 10u64 <= limit {
+        if line.is_char_boundary(i) && line.is_char_boundary(i + 10u64) {
+            let prev_digit: bool = i > 0u64 && std.text.is_ascii_digit(line.byte(i - 1u64))
+            let next_digit: bool = i + 10u64 < line.len() && std.text.is_ascii_digit(line.byte(i + 10u64))
+            if !prev_digit && !next_digit {
+                if (try validate_iso_date(line[i..i + 10u64])).ok() is .Some(iso) {
+                    return .Some(iso)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn earliest_kw_offset(ascii_low: str, kws: [str]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for kw in kws {
+        let found: Option<u64> = try { .Some(ascii_low.find(kw)?) } catch { NotFound { .. } => .None }
+        if found is .Some(pos) {
+            best = match best { .Some(cur) if cur <= pos => .Some(cur), _ => .Some(pos) }
+        }
+    }
+    best
+}
+
+/// Scans report header lines for specimen collection date while ignoring patient DOB clauses/lines.
+priv fn scan_header_date(text: str) -> Option<str> {
+    let fallback: Option<str> = .None
+    let coll_kws: Vec<str> = ["date collected", "collection", "collected", "draw date", "date drawn", "drawn", "entnahme", "abnahme"]
+    let dob_kws: Vec<str> = ["birth", "dob", "geburt", "geb.", "geb:", " geb "]
+
+    for line in text.lines() {
+        let ascii_low: str = ""
+        for i in 0u64..line.len() {
+            let b: u8 = line.byte(i)
+            ascii_low.push_byte(if b < 128u8 { std.text.ascii_lower(b) } else { ' ' })
+        }
+        let dob_off: Option<u64> = if ascii_low.starts_with("geb ") {
+            .Some(0u64)
+        } else {
+            earliest_kw_offset(ascii_low, dob_kws.view_of())
+        }
+        if earliest_kw_offset(ascii_low, coll_kws.view_of()) is .Some(kw_off) {
+            let search_end: u64 = match dob_off { .Some(d) if d > kw_off => d, _ => line.len() }
+            if extract_date_in_range(line, kw_off, search_end) is .Some(iso) { return .Some(iso) }
+            if dob_off.is_none() {
+                if extract_date_in_range(line, 0u64, line.len()) is .Some(iso2) { return .Some(iso2) }
+            }
+        } else if fallback.is_none() && dob_off.is_none() &&
+                  (ascii_low.contains("date") || ascii_low.contains("eingang") || ascii_low.contains("datum") || ascii_low.contains("specimen")) {
+            fallback = extract_date_in_range(line, 0u64, line.len())
+        }
+    }
+    fallback
+}
+
+/// Validates that `name_toks` do not swallow unit/flag/numeric tokens into a prefix-matched marker name,
+/// returning the shortest prefix token length that resolves to `spec`.
+priv fn clean_marker_base_len(spec: MarkerSpec, cand_name: str, name_toks: [str]) -> Option<u64> {
+    let mlen: u64 = name_toks.len()
+    if mlen == 0u64 { return .None }
+    let key: str = normalize_key(cand_name)
+    let is_exact: bool = !key.is_empty() && (
+        normalize_key(spec.id) == key || normalize_key(spec.name) == key ||
+        for alias in spec.aliases { if normalize_key(alias) == key { break true } } else { false }
+    )
+    let base_len: u64 = for p_len in 1u64..mlen {
+        let sub_parts: Vec<str> = []
+        for s_idx in 0u64..p_len { sub_parts.push(name_toks[s_idx].clone()) }
+        if resolve_marker(std.text.join(sub_parts, " ")) is .Some(sub) && sub.id == spec.id {
+            break p_len
+        }
+    } else {
+        mlen
+    }
+    if !is_exact {
+        for u_idx in 1u64..mlen {
+            if looks_like_unit_token(name_toks[u_idx]) { return .None }
+        }
+        for t_idx in base_len..mlen {
+            let tok: str = name_toks[t_idx].clone()
+            let (rlo, rhi, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(tok)
+            if !normalize_flag(tok).is_empty() || (try parse_value_unit_and_flag(tok)).is_ok() || rlo.is_some() || rhi.is_some() {
+                return .None
+            }
+        }
+    }
+    .Some(base_len)
+}
+
+priv fn try_parse_layout2_tail(
+    spec: MarkerSpec,
+    tail_tokens: [str],
+    allow_suspect: bool,
+    mut warnings: Vec<str>,
+) -> Option<NewMeasurement> fails { AppError } {
+    if tail_tokens.is_empty() { return .None }
+    let pre_flag: str = ""
+    let val_pos: u64 = 0u64
+    let cand_pf: str = normalize_flag(tail_tokens[0u64])
+    if !cand_pf.is_empty() && tail_tokens.len() >= 2u64 &&
+       (try parse_value_unit_and_flag(tail_tokens[0u64])).is_err() &&
+       (try parse_value_unit_and_flag(tail_tokens[1u64])).is_ok() {
+        pre_flag = cand_pf
+        val_pos = 1u64
+    }
+
+    let .Some(vuf) = (try parse_value_unit_and_flag(tail_tokens[val_pos])).ok() else { return .None }
+    let (val, unit0, flag0): (f64, str, str) = vuf
+    let post_val_start: u64 = val_pos + 1u64
+
+    // Reject bare reference-range legend lines (e.g. "Ferritin 30 - 400 ng/mL")
+    if (post_val_start + 1u64) < tail_tokens.len() {
+        let conn: str = tail_tokens[post_val_start].trim()
+        let ck: str = normalize_key(conn)
+        if (conn == "-" || conn == "\u{2013}" || conn == "\u{2014}" || ck == "to" || ck == "bis") &&
+           parse_ref_bound_with_unit(tail_tokens[post_val_start + 1u64], true).is_some() {
+            return .None
+        }
+    }
+
+    let raw_after_val: Vec<str> = []
+    if !unit0.is_empty() { raw_after_val.push(unit0) }
+    for r_idx in post_val_start..tail_tokens.len() { raw_after_val.push(tail_tokens[r_idx].clone()) }
+
+    let unit_str: str = ""
+    let flag_str: str = if !pre_flag.is_empty() { pre_flag } else { flag0 }
+    let rest_parts: Vec<str> = []
+    for tok in rejoin_split_slash_units(raw_after_val.view_of()) {
+        let tf: str = normalize_flag(tok)
+        if !tf.is_empty() && flag_str.is_empty() {
+            flag_str = tf
+        } else if is_ignorable_flag_marker(tok) {
+            continue
+        } else if is_known_unit_token(tok) || looks_like_unit_token(tok) {
+            unit_str = set_or_check_unit(spec.name, unit_str, tok)?
+        } else {
+            rest_parts.push(tok.clone())
+        }
+    }
+
+    while !rest_parts.is_empty() && is_ignorable_cell_meta(rest_parts[rest_parts.len() - 1u64]) {
+        rest_parts = rest_parts.slice(0u64, rest_parts.len() - 1u64)
+    }
+
+    let r_lo: Option<f64> = .None
+    let r_hi: Option<f64> = .None
+    let r_lo_u: str = ""
+    let r_hi_u: str = ""
+
+    if !rest_parts.is_empty() {
+        let (lo0, hi0, lu0, hu0): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(std.text.join(rest_parts, " "))
+        if lo0.is_some() || hi0.is_some() {
+            r_lo = lo0; r_hi = hi0; r_lo_u = lu0; r_hi_u = hu0
+        } else if rest_parts.len() == 1u64 && unit_str.is_empty() && parse_clinical_f64(rest_parts[0u64]).is_none() {
+            unit_str = rest_parts[0u64].clone()
+        } else if rest_parts.len() >= 2u64 && unit_str.is_empty() {
+            let (lo1, hi1, lu1, hu1): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(std.text.join(rest_parts.slice(1u64, rest_parts.len()), " "))
+            let last_tok: str = rest_parts[rest_parts.len() - 1u64].clone()
+            let (lo2, hi2, lu2, hu2): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(std.text.join(rest_parts.slice(0u64, rest_parts.len() - 1u64), " "))
+            if (lo1.is_some() || hi1.is_some()) && parse_clinical_f64(rest_parts[0u64]).is_none() {
+                unit_str = rest_parts[0u64].clone(); r_lo = lo1; r_hi = hi1; r_lo_u = lu1; r_hi_u = hu1
+            } else if (lo2.is_some() || hi2.is_some()) && parse_clinical_f64(last_tok).is_none() {
+                unit_str = last_tok; r_lo = lo2; r_hi = hi2; r_lo_u = lu2; r_hi_u = hu2
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+
+    .Some(build_validated_measurement(
+        spec.name, val, unit_str, r_lo, r_hi, r_lo_u, r_hi_u, flag_str, allow_suspect, mut warnings,
+    )?)
+}
+
+/// Parses free-form lab report text (from `darkline`, `macos-vision-ocr`, `pdftotext -layout`, or pasted portal output).
+priv fn parse_text_draws(text: str, opts: IngestOptions, extractor_tag: str) -> IngestResult fails { AppError } {
+    let draw_date: str = if opts.default_date is .Some(dd) {
+        validate_iso_date(dd)?
+    } else if scan_header_date(text) is .Some(found_date) {
+        found_date
+    } else {
+        fail AppError { message: "could not detect collection date in text/PDF report (pass --date YYYY-MM-DD)" }
+    }
+
+    let items: Vec<NewMeasurement> = []
+    let seen_markers: Set<str> = Set.new()
+    let warnings: Vec<str> = []
+
+    for raw_line in text.lines() {
+        let line: str = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+
+        // Layout 1: multi-space or tab-aligned lab table columns
+        let cols: Vec<str> = split_columns(line)
+        if cols.len() >= 2u64 {
+            if resolve_marker(cols[0u64]) is .Some(spec) &&
+               clean_marker_base_len(spec, cols[0u64], tokenize_single_spaces(cols[0u64]).view_of()).is_some() {
+                let val_col_idx: u64 = 1u64
+                let pre_flag: str = ""
+                let c1_flag: str = normalize_flag(cols[1u64])
+                if (!c1_flag.is_empty() || cols[1u64] == "A" || cols[1u64] == "V") && cols.len() >= 3u64 {
+                    pre_flag = if cols[1u64] == "A" { "H" } else if cols[1u64] == "V" { "L" } else { c1_flag }
+                    val_col_idx = 2u64
+                }
+
+                let parsed_val_col: Option<(f64, str, str)> = (try parse_value_unit_and_flag(cols[val_col_idx])).ok()
+                let unit_first: bool = parsed_val_col.is_none() &&
+                    (val_col_idx + 1u64) < cols.len() &&
+                    looks_like_unit_token(cols[val_col_idx])
+                let vuf_opt: Option<(f64, str, str)> = if unit_first {
+                    (try parse_value_unit_and_flag(cols[val_col_idx + 1u64])).ok()
+                } else {
+                    parsed_val_col
+                }
+
+                if vuf_opt is .Some((val, unit0, flag0)) {
+                    let unit_str: str = if unit_first {
+                        set_or_check_unit(spec.name, cols[val_col_idx], if unit0.is_empty() { cols[val_col_idx].clone() } else { unit0 })?
+                    } else {
+                        unit0
+                    }
+                    let flag_str: str = if !pre_flag.is_empty() { pre_flag } else { flag0 }
+                    let ref_lo: Option<f64> = .None
+                    let ref_hi: Option<f64> = .None
+                    let ref_lo_u: str = ""
+                    let ref_hi_u: str = ""
+                    let unclaimed_unit_cand: str = ""
+                    let next_col: u64 = if unit_first { val_col_idx + 2u64 } else { val_col_idx + 1u64 }
+
+                    for c_idx in next_col..cols.len() {
+                        let cell: str = cols[c_idx].clone()
+                        if is_ignorable_cell_meta(cell) { continue }
+                        let cell_toks: Vec<str> = rejoin_split_slash_units(tokenize_single_spaces(cell).view_of())
+                        let all_unit_or_flag: bool = !cell_toks.is_empty() && for ct in cell_toks {
+                            if normalize_flag(ct).is_empty() && !is_ignorable_flag_marker(ct) &&
+                               !is_known_unit_token(ct) && !looks_like_unit_token(ct) &&
+                               (unit_str.is_empty() || !is_known_unit_token("$unit_str$ct")) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_unit_or_flag {
+                            for ct in cell_toks {
+                                let cf: str = normalize_flag(ct)
+                                if !cf.is_empty() {
+                                    if flag_str.is_empty() { flag_str = cf }
+                                } else if is_ignorable_flag_marker(ct) {
+                                    continue
+                                } else if !unit_str.is_empty() && is_known_unit_token("$unit_str$ct") {
+                                    unit_str = "$unit_str$ct"
+                                } else {
+                                    unit_str = set_or_check_unit(spec.name, unit_str, ct)?
+                                }
+                            }
+                        } else if ref_lo.is_none() && ref_hi.is_none() {
+                            let (lo, hi, lu, hu): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_units(cell)
+                            if lo.is_some() || hi.is_some() {
+                                ref_lo = lo; ref_hi = hi; ref_lo_u = lu; ref_hi_u = hu
+                            } else if unit_str.is_empty() && unclaimed_unit_cand.is_empty() && parse_clinical_f64(cell).is_none() {
+                                unclaimed_unit_cand = cell
+                            }
+                        } else if unit_str.is_empty() && unclaimed_unit_cand.is_empty() && parse_clinical_f64(cell).is_none() {
+                            unclaimed_unit_cand = cell
+                        }
+                    }
+
+                    if unit_str.is_empty() && !unclaimed_unit_cand.is_empty() {
+                        unit_str = unclaimed_unit_cand
+                    }
+                    if !seen_markers.contains(spec.id) {
+                        let meas: NewMeasurement = build_validated_measurement(
+                            spec.name, val, unit_str, ref_lo, ref_hi, ref_lo_u, ref_hi_u, flag_str, opts.allow_suspect, mut warnings,
+                        )?
+                        seen_markers.insert(meas.marker_id.clone())
+                        items.push(meas)
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Layout 2a: explicit colon boundary (`Apolipoprotein B 100: <60 mg/dL` or `HbA1c: 5.1 % (4.0-5.6)`)
+        let colon_pos_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_pos_opt is .Some(cpos) && cpos > 0u64 {
+            let is_ratio_colon: bool = std.text.is_ascii_alpha(line.byte(cpos - 1u64)) &&
+                (cpos + 1u64) < line.len() && std.text.is_ascii_alpha(line.byte(cpos + 1u64))
+            if !is_ratio_colon {
+                let before_colon: str = line[0u64..cpos].trim()
+                let after_colon: str = line[cpos + 1u64..line.len()].trim()
+                if resolve_marker(before_colon) is .Some(cspec) && !seen_markers.contains(cspec.id) &&
+                   clean_marker_base_len(cspec, before_colon, tokenize_single_spaces(before_colon).view_of()).is_some() {
+                    if try_parse_layout2_tail(cspec, tokenize_single_spaces(after_colon).view_of(), opts.allow_suspect, mut warnings)? is .Some(meas) {
+                        seen_markers.insert(meas.marker_id.clone())
+                        items.push(meas)
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Layout 2b: single-space lines (`ApoB 78 mg/dL <90`, `Glucose H 90 mg/dL 65-99`)
+        let tokens: Vec<str> = tokenize_single_spaces(line)
+        let matched_len: u64 = if tokens.len() > 7u64 { 6u64 } else if tokens.len() >= 2u64 { tokens.len() - 1u64 } else { 0u64 }
+        while matched_len >= 1u64 {
+            let cand_parts: Vec<str> = tokens.slice(0u64, matched_len)
+            let cand_name: str = std.text.join(cand_parts, " ")
+            if resolve_marker(cand_name) is .Some(spec) && !seen_markers.contains(spec.id) {
+                if clean_marker_base_len(spec, cand_name, cand_parts.view_of()) is .Some(base_len) {
+                    let next_t: str = tokens[matched_len].trim()
+                    let next_ineq: bool = next_t.starts_with("<") || next_t.starts_with(">") || next_t.starts_with("=") ||
+                        next_t.starts_with("\u{2264}") || next_t.starts_with("\u{2265}")
+                    if !(base_len < matched_len && parse_clinical_f64(tokens[matched_len - 1u64]).is_some() && next_ineq) {
+                        if try_parse_layout2_tail(spec, tokens.slice(matched_len, tokens.len()).view_of(), opts.allow_suspect, mut warnings)? is .Some(meas) {
+                            seen_markers.insert(meas.marker_id.clone())
+                            items.push(meas)
+                            break
+                        }
+                    }
+                }
+            }
+            matched_len -= 1u64
+        }
+    }
+
+    if items.is_empty() {
+        fail AppError {
+            message: "no recognizable biomarkers found in text output (ensure biomarker names and values appear on the same line, or use CSV/JSON)",
+        }
+    }
+
+    IngestResult {
+        draws: [NewDraw {
+            draw_date,
+            lab_name: opts.default_lab.clone(),
+            fasted: opts.fasted,
+            notes: opts.notes.clone(),
+            source_file: opts.source_file.clone(),
+            items,
+        }],
+        warnings,
+        extractor_used: extractor_tag.clone(),
+    }
+}
+
+priv fn try_external_extractor(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return .None }
+    if out.status is .Code { code } && code == 0u8 && !out.stdout.trim().is_empty() {
+        .Some(out.stdout)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_pdf_pure_blood(data: [u8]) -> Option<str> {
+    let res: Option<str> = (try {
+        let doc: pdf.Doc = pdf.parse_doc(data)?
+        let pages: Vec<pdf.PageInfo> = pdf.collect_pages(data, mut doc)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        pdf.extract_all_text(data, mut doc, pages.view_of(), mut buf)?
+        buf.to_str()?
+    }).ok()
+    match res {
+        .Some(s) => if !s.trim().is_empty() { .Some(s) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn extract_pdf_macos_vision(raw_bytes: [u8]) -> Option<str> needs { MacPdfOcr } {
+    if !(std.os.target() is .MacOs) { return .None }
+    provide { std.mem.Arena } {
+        let cap0: u64 = 262144u64
+        let buf0: [u8] = std.slice.new<u8>(cap0, 0u8)
+        let needed: u64 = 0u64
+        let rc0: i32 = MacPdfOcr.extract_pdf(raw_bytes, mut buf0, mut needed)
+        if rc0 == 0i32 && needed > 0u64 && needed <= cap0 {
+            let txt: str = std.text.from_utf8_slice(buf0[0u64..needed]) ?? ""
+            if !txt.trim().is_empty() { return .Some(txt) }
+        } else if rc0 == 1i32 && needed > cap0 && needed <= 33554432u64 {
+            let buf1: [u8] = std.slice.new<u8>(needed, 0u8)
+            let needed2: u64 = 0u64
+            if MacPdfOcr.extract_pdf(raw_bytes, mut buf1, mut needed2) == 0i32 && needed2 > 0u64 && needed2 <= needed {
+                let txt: str = std.text.from_utf8_slice(buf1[0u64..needed2]) ?? ""
+                if !txt.trim().is_empty() { return .Some(txt) }
+            }
+        }
+        .None
+    }
+}
+
+/// Collects candidate PDF text extractions across all available extractors in priority order.
+priv fn collect_pdf_text_candidates(path: str, raw_bytes: [u8]) -> Vec<(str, str)> needs { MacPdfOcr, std.sys.Env, std.sys.Process } {
+    let candidates: Vec<(str, str)> = []
+    if !path.is_empty() && path != "-" {
+        if std.sys.Env.var("BLOODWORK_PDF_CMD") is .Some(custom_prog) && !custom_prog.trim().is_empty() {
+            if try_external_extractor(custom_prog.trim(), [path.clone()]) is .Some(txt) {
+                candidates.push((txt, custom_prog.trim()))
+            }
+        }
+        if try_external_extractor("darkline", ["extract", path.clone()]) is .Some(txt) {
+            candidates.push((txt, "darkline"))
+        } else if try_external_extractor("darkline", ["text", path.clone()]) is .Some(txt) {
+            candidates.push((txt, "darkline"))
+        }
+    }
+    if extract_pdf_macos_vision(raw_bytes) is .Some(txt) {
+        candidates.push((txt, "macos-vision-ocr"))
+    }
+    if !path.is_empty() && path != "-" {
+        if try_external_extractor("pdftotext", ["-layout", path.clone(), "-"]) is .Some(txt) {
+            candidates.push((txt, "pdftotext"))
+        }
+    }
+    if extract_pdf_pure_blood(raw_bytes) is .Some(txt) {
+        candidates.push((txt, "blood-pdf"))
+    }
+    candidates
+}
+
+priv fn extract_pdf_text(path: str, raw_bytes: [u8]) -> (str, str) needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    let candidates: Vec<(str, str)> = collect_pdf_text_candidates(path, raw_bytes)
+    if !candidates.is_empty() {
+        return candidates[0u64].clone()
+    }
+    fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
+}
+
+priv fn ingest_bytes(path: str, raw: [u8], opts: IngestOptions) -> IngestResult needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    match detect_format(path, opts.format, raw) {
+        .Csv => parse_delimited_draws(raw, false, opts)?
+        .Tsv => parse_delimited_draws(raw, true, opts)?
+        .Json => {
+            let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail AppError { message: "JSON input is not valid UTF-8" } }
+            parse_json_draws(text, opts)?
+        }
+        .Text => {
+            let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail AppError { message: "text input is not valid UTF-8" } }
+            parse_text_draws(text, opts, "text")?
+        }
+        .Pdf => {
+            let candidates: Vec<(str, str)> = collect_pdf_text_candidates(path, raw)
+            if candidates.is_empty() {
+                fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
+            }
+            let last_err: str = ""
+            for idx in 0u64..candidates.len() {
+                let (pdf_text, extractor): (str, str) = candidates[idx].clone()
+                match try parse_text_draws(pdf_text, opts, extractor) {
+                    .Ok(res) => return res
+                    .Err(AppError { message }) => {
+                        let can_retry: bool = idx + 1u64 < candidates.len() &&
+                            (message.contains("no recognizable biomarkers") || message.contains("could not detect collection date"))
+                        if !can_retry { fail AppError { message } }
+                        last_err = message
+                    }
+                }
+            }
+            fail AppError { message: last_err }
+        }
+        .Auto => fail AppError { message: "internal format detection error" }
+    }
+}

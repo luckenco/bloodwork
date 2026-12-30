@@ -1,4 +1,4 @@
-/// Terminal formatters for `draws`, `markers`, and `convert` CLI commands.
+/// Terminal formatters for `draws`, `markers`, `convert`, and `ingest --dry-run`.
 namespace bloodwork
 
 priv fn format_range_bounds(low: Option<f64>, high: Option<f64>, decimals: u64) -> str {
@@ -10,11 +10,29 @@ priv fn format_range_bounds(low: Option<f64>, high: Option<f64>, decimals: u64) 
     }
 }
 
+priv fn convert_custom_compatible(val: f64, from_unit: str, to_unit: str) -> Option<f64> {
+    let u1: str = normalize_unit(from_unit)
+    let u2: str = normalize_unit(to_unit)
+    if u1 == u2 { return .Some(val) }
+    if mass_conc_g_per_l(u1) is .Some(a) && mass_conc_g_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    if molar_conc_mol_per_l(u1) is .Some(a) && molar_conc_mol_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    if iu_conc_per_l(u1) is .Some(a) && iu_conc_per_l(u2) is .Some(b) { return .Some(val * (a / b)) }
+    .None
+}
+
 priv fn scale_bound(spec: MarkerSpec, bound_us: Option<f64>, units: UnitSystem) -> Option<f64> {
     match bound_us {
         .Some(v) => .Some(value_in_units(spec, v, units))
         .None => .None
     }
+}
+
+priv fn format_raw_num(val: f64) -> str {
+    if !val.is_finite() { return "NaN" }
+    let a: f64 = val.abs()
+    if a == 0.0 || a >= 0.1 { format_num(val, 2u64) }
+    else if a >= 0.0001 { format_num(val, 4u64) }
+    else { std.text.show(val) }
 }
 
 priv fn pad_right(s: str, width: u64) -> str {
@@ -60,6 +78,26 @@ priv fn render_markers_catalog(panel_filter: Option<Panel>) -> str {
         let ref_s: str = format_range_bounds(s.ref_low_us, s.ref_high_us, s.decimals)
         let opt_s: str = format_range_bounds(s.opt_low_us, s.opt_high_us, s.decimals)
         out.push("${pad_right(s.id, 18u64)} | ${pad_right(s.name, 22u64)} | ${pad_right(panel_key(s.panel), 12u64)} | ${pad_right(s.us_unit, 13u64)} | ${pad_right(s.si_unit, 13u64)} | ${pad_right(ref_s, 11u64)} | $opt_s\n")
+    }
+    out
+}
+
+priv fn render_dry_run_preview(res: IngestResult) -> str {
+    let out: str = "Dry-run preview (extractor: ${res.extractor_used}, ${res.draws.len()} draw(s)):\n"
+    for d in res.draws {
+        let fast_s: str = if d.fasted { "fasted" } else { "unfasted" }
+        out.push("\nDraw ${d.draw_date} — Lab: ${d.lab_name} ($fast_s, ${d.items.len()} biomarkers)\n")
+        out.push("ID                 | Biomarker              | Canonical (US)     | SI Equivalent      | Lab Ref (US) | Raw Input\n")
+        out.push("-------------------+------------------------+--------------------+--------------------+--------------+-------------------\n")
+        for item in d.items {
+            let (us_dec, si_str): (u64, str) = match find_marker_by_id(item.marker_id) {
+                .Some(spec) => (spec.decimals, "${format_num(us_to_si(spec, item.us_value), decimals_for_units(spec, .Si))} ${spec.si_unit}")
+                .None => (2u64, "-")
+            }
+            let us_str: str = "${format_num(item.us_value, us_dec)} ${item.us_unit}"
+            let ref_str: str = format_range_bounds(item.lab_ref_low, item.lab_ref_high, us_dec)
+            out.push("${pad_right(item.marker_id, 18u64)} | ${pad_right(item.display_name, 22u64)} | ${pad_right(us_str, 18u64)} | ${pad_right(si_str, 18u64)} | ${pad_right(ref_str, 12u64)} | ${format_raw_num(item.raw_value)} ${item.raw_unit}\n")
+        }
     }
     out
 }

@@ -5,9 +5,19 @@ Package {
     toolchain: "0.0.28"
     entry: "bloodwork.main"
     src: "src"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random]
+    ffi: Ffi {
+        symbols: ["bw_mac_*"]
+        macos: Link {
+            c_sources: ["native/pdf_mac.m"]
+            c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["CoreGraphics", "Foundation", "PDFKit", "Vision"]
+        }
+    }
     deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

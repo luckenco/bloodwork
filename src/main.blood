@@ -1,4 +1,4 @@
-/// CLI entry point for `bloodwork`: local-first lab persistence, biomarker catalog, and US <-> SI unit conversions.
+/// CLI entry point for `bloodwork`: local-first lab ingestion, PDF OCR extraction, and US <-> SI unit conversions.
 namespace bloodwork
 
 @derive(Eq)
@@ -6,25 +6,40 @@ pub enum CliAction {
     Help
     Convert { args: Vec<str> }
     Markers { panel_filter: Option<Panel> }
+    Text { file_path: str }
+    Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
     Draws { db_path: str }
 }
 
 priv fn usage_text() -> str {
-    "bloodwork — local-first bloodwork SQLite store & US <-> SI unit converter
+    "bloodwork — local-first bloodwork ingestion & US <-> SI unit converter
 
 Usage:
   bloodwork [--db-path <FILE>] <command> [options]
 
 Commands:
+  ingest <FILE|->      Ingest lab results from CSV, TSV, JSON, plain text, or PDF
+  text <FILE>          Extract row-aligned text from a PDF (via darkline, macOS Vision OCR, or poppler)
   draws                List stored blood draws in SQLite
   convert <M> <V> [U]  Convert biomarker M value V from unit U between US Conventional and SI
   markers              List built-in canonical biomarkers, units, and reference/optimal ranges
 
+Ingest options:
+  -d, --date <YYYY-MM-DD>   Collection date (optional if present in CSV/JSON/report header)
+  -l, --lab <NAME>          Lab/vendor name (default: Lab)
+  -f, --format <FMT>        auto | csv | tsv | json | text | pdf (default: auto)
+      --fasted              Mark draw as fasted (default)
+      --unfasted            Mark draw as non-fasted
+      --notes <TEXT>        Attach note to draw
+      --dry-run             Parse, validate, and preview conversions without writing to SQLite
+      --allow-suspect       Allow values outside physiological sanity bounds
+
 Markers options:
-  -p, --panel <NAME>   Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
+  -p, --panel <NAME>        Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
 
 Environment:
-  BLOODWORK_DB         Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
+  BLOODWORK_DB              Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
+  BLOODWORK_PDF_CMD         Optional custom PDF-to-text executable before darkline / pdftotext / blood-pdf
 "
 }
 
@@ -37,79 +52,6 @@ priv fn parse_panel_flag(s: str) -> Panel fails { AppError } {
     p
 }
 
-priv fn is_valid_thousands_grouped(int_part: str, sep: str) -> bool {
-    let groups: Vec<str> = int_part.split(sep)
-    if groups.is_empty() || groups[0u64].is_empty() || groups[0u64].len() > 3u64 || groups[0u64].byte(0u64) == '0' {
-        return false
-    }
-    for idx in 1u64..groups.len() {
-        if groups[idx].len() != 3u64 { return false }
-    }
-    true
-}
-
-priv fn parse_clinical_f64(raw: str) -> Option<f64> {
-    let s: str = raw.trim()
-    if s.is_empty() { return .None }
-    let sign: str = if s.byte(0u64) == '-' { "-" } else { "" }
-    let start: u64 = if s.byte(0u64) == '-' || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
-    if start >= s.len() { return .None }
-
-    let body: str = s[start..s.len()].clone()
-    let dot_count: u64 = 0u64
-    let comma_count: u64 = 0u64
-    let last_dot: u64 = 0u64
-    let last_comma: u64 = 0u64
-    let digit_count: u64 = 0u64
-
-    for i in 0u64..body.len() {
-        let b: u8 = body.byte(i)
-        if std.text.is_ascii_digit(b) {
-            digit_count += 1u64
-        } else if b == '.' {
-            dot_count += 1u64
-            last_dot = i
-        } else if b == ',' {
-            comma_count += 1u64
-            last_comma = i
-        } else {
-            return .None
-        }
-    }
-    if digit_count == 0u64 { return .None }
-
-    let norm: str = if dot_count > 0u64 && comma_count > 0u64 {
-        let (dec_pos, dec_cnt, grp): (u64, u64, str) = if last_comma > last_dot {
-            (last_comma, comma_count, ".")
-        } else {
-            (last_dot, dot_count, ",")
-        }
-        if dec_cnt != 1u64 { return .None }
-        let int_part: str = body[0u64..dec_pos].clone()
-        let frac_part: view str = body[dec_pos + 1u64..body.len()]
-        if frac_part.is_empty() || !is_valid_thousands_grouped(int_part, grp) { return .None }
-        "$sign${int_part.replace(grp, "")}.$frac_part"
-    } else if comma_count > 1u64 {
-        if !is_valid_thousands_grouped(body, ",") { return .None }
-        "$sign${body.replace(",", "")}"
-    } else if comma_count == 1u64 {
-        let left: view str = body[0u64..last_comma]
-        let right: view str = body[last_comma + 1u64..body.len()]
-        if left.is_empty() || right.is_empty() { return .None }
-        let is_thousands: bool = right.len() == 3u64 && left.len() <= 3u64 && left.byte(0u64) != '0'
-        if is_thousands { "$sign$left$right" } else { "$sign$left.$right" }
-    } else if dot_count <= 1u64 {
-        "$sign$body"
-    } else {
-        return .None
-    }
-
-    match (try std.num.parse_f64(norm)).ok() {
-        .Some(v) if v.is_finite() => .Some(v)
-        _ => .None
-    }
-}
-
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
     try {
         std.sys.Stdio.write_out(text)?
@@ -118,6 +60,23 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
             if kind is .BrokenPipe { return }
             fail AppError { message: "stdout write failed ($path): ${std.text.show(kind)}" }
         }
+    }
+}
+
+priv fn read_input_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if path == "-" {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        try {
+            while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+        } catch {
+            e => fail AppError { message: "failed reading stdin: ${std.text.show(e)}" }
+        }
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail AppError { message: "failed reading '$path': ${std.text.show(e)}" }
     }
 }
 
@@ -135,6 +94,36 @@ priv fn require_flag_val(args: [str], idx: u64, flag: str) -> str fails { AppErr
         fail AppError { message: "missing value after '$flag' (got option '$val')" }
     }
     val
+}
+
+priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppError } {
+    let target_path: Option<str> = .None
+    let opts: IngestOptions = IngestOptions {}
+    let dry_run: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" { return .Help }
+        else if a == "-d" || a == "--date" { opts.default_date = .Some(require_flag_val(args, i, a)?); i += 1u64 }
+        else if a == "-l" || a == "--lab" { opts.default_lab = require_flag_val(args, i, a)?; i += 1u64 }
+        else if a == "-f" || a == "--format" { opts.format = parse_format_name(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "--fasted" { opts.fasted = true }
+        else if a == "--unfasted" { opts.fasted = false }
+        else if a == "--notes" { opts.notes = require_flag_val(args, i, a)?; i += 1u64 }
+        else if a == "--dry-run" { dry_run = true }
+        else if a == "--allow-suspect" { opts.allow_suspect = true }
+        else if a.starts_with("-") && a != "-" { fail AppError { message: "unknown ingest option '$a'" } }
+        else if target_path.is_none() { target_path = .Some(a) }
+        else { fail AppError { message: "unexpected extra argument '$a'" } }
+        i += 1u64
+    }
+
+    let .Some(file_path) = target_path else {
+        fail AppError { message: "missing input file (usage: bloodwork ingest <FILE|-> [--date YYYY-MM-DD])" }
+    }
+    opts.source_file = if file_path == "-" { "stdin" } else { file_path.clone() }
+    .Ingest { file_path, opts, dry_run, db_path: db_path.clone() }
 }
 
 priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppError } {
@@ -163,7 +152,9 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
     }
     let db_path: str = resolve_db_path(db_path_opt)
 
-    if subcmd == "draws" {
+    if subcmd == "ingest" {
+        parse_ingest_action(rest, db_path)?
+    } else if subcmd == "draws" {
         if !rest.is_empty() { fail AppError { message: "unknown draws option '${rest[0u64]}'" } }
         .Draws { db_path }
     } else if subcmd == "convert" {
@@ -171,6 +162,10 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
             if is_cli_flag_token(r) { fail AppError { message: "unknown convert option '$r'" } }
         }
         .Convert { args: rest_vec }
+    } else if subcmd == "text" {
+        if rest.is_empty() { return .Help }
+        if rest.len() > 1u64 { fail AppError { message: "unexpected extra argument '${rest[1u64]}' for 'text'" } }
+        .Text { file_path: rest[0u64].clone() }
     } else if subcmd == "markers" {
         let panel_filter: Option<Panel> = .None
         let i: u64 = 0u64
@@ -231,14 +226,34 @@ priv fn exec_convert(args: [str]) needs { std.sys.Stdio } fails { AppError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, MacPdfOcr } {
         let args: Vec<str> = std.os.args()
         try {
             let action: CliAction = parse_cli(args.view_of())?
+            let ingested_opt: Option<IngestResult> = .None
             let db_path: str = match action {
                 .Help => { write_stdout(usage_text())?; return 0u8 }
                 .Convert { args: c_args } => { exec_convert(c_args.view_of())?; return 0u8 }
                 .Markers { panel_filter } => { write_stdout(render_markers_catalog(panel_filter))?; return 0u8 }
+                .Text { file_path } => {
+                    let raw: Vec<u8> = read_input_bytes(file_path)?
+                    let (txt, extractor): (str, str) = extract_pdf_text(file_path, raw.view_of())?
+                    std.sys.Stdio.eprintln("# extracted via $extractor")
+                    write_stdout(txt)?
+                    return 0u8
+                }
+                .Ingest { file_path, opts, dry_run, db_path: p } => {
+                    let raw: Vec<u8> = read_input_bytes(file_path)?
+                    let res: IngestResult = ingest_bytes(file_path, raw.view_of(), opts)?
+                    for w in res.warnings { std.sys.Stdio.eprintln("warning: $w") }
+                    if dry_run {
+                        write_stdout(render_dry_run_preview(res))?
+                        return 0u8
+                    }
+                    ensure_db_parent_dir(p)?
+                    ingested_opt = .Some(res)
+                    p.clone()
+                }
                 .Draws { db_path: p } => {
                     if !((try std.sys.Fs.exists(p)).ok() ?? false) {
                         write_stdout(render_draws_list([], p))?
@@ -247,10 +262,20 @@ pub fn main() -> u8 {
                     p.clone()
                 }
             }
-            ensure_db_parent_dir(db_path)?
             try {
                 provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
                     match action {
+                        .Ingest { .. } => {
+                            if ingested_opt is .Some(res) {
+                                init_db()?
+                                let total_markers: u64 = 0u64
+                                for d in res.draws {
+                                    total_markers += d.items.len()
+                                    let _ = save_draw(d)?
+                                }
+                                write_stdout("Ingested ${res.draws.len()} draw(s), $total_markers biomarker measurement(s) [via ${res.extractor_used}] -> $db_path\n")?
+                            }
+                        }
                         .Draws { .. } => {
                             init_db()?
                             write_stdout(render_draws_list(list_draws()?.view_of(), db_path))?

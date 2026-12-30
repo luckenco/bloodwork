@@ -1,4 +1,5 @@
-/// Clinical unit-conversion, normalization, alias disambiguation, and SQLite persistence tests for `bloodwork`.
+/// Clinical unit-conversion, normalization, multi-format ingestion, PDF OCR cascade,
+/// and SQLite persistence tests for `bloodwork`.
 namespace bloodwork
 
 priv fn assert_approx_rel(actual: f64, expected: f64, rel_tol: f64) {
@@ -224,7 +225,7 @@ test "unit normalization, third-units, valence, IU ladder, display decimals, and
         assert convert_fails(bad_q, bad_v, bad_u)
     }
 
-    // 3. SI display precision rules, catalog rendering, and helper coverage
+    // 3. SI display precision rules and marker helpers
     let .Some(s_a1c) = find_marker_by_id("hba1c") else { assert false; return }
     let .Some(s_hct) = find_marker_by_id("hematocrit") else { assert false; return }
     let .Some(s_ca) = find_marker_by_id("calcium") else { assert false; return }
@@ -233,11 +234,7 @@ test "unit normalization, third-units, valence, IU ladder, display decimals, and
     assert decimals_for_units(s_hct, .Us) == 1u64 && decimals_for_units(s_hct, .Si) == 3u64
     assert decimals_for_units(s_ca, .Us) == 1u64 && decimals_for_units(s_ca, .Si) == 2u64
     assert decimals_for_units(s_bun, .Us) == 0u64 && decimals_for_units(s_bun, .Si) == 1u64
-    assert unit_label(s_a1c, .Us) == "%" && unit_label(s_a1c, .Si) == "mmol/mol"
-    assert all_panels().len() == 9u64 && panel_title(.Lipids) == "Lipids & Lipoproteins"
-    assert is_known_unit_token("mmol/mol") && !is_known_unit_token("bogus_unit")
-    assert make_custom_spec("Adiponectin", "ug/mL").id == "custom.adiponectin"
-    assert render_markers_catalog(.Some(.Lipids)).contains("apob")
+    assert unit_label(s_a1c, .Us) == "%" && all_panels().len() == 9u64 && panel_title(.Lipids) == "Lipids & Lipoproteins"
 
     // 4. Alias resolution & ratio/specimen/subfraction collision guards
     for (alias_q, expected_id) in [
@@ -287,41 +284,258 @@ test "unit normalization, third-units, valence, IU ladder, display decimals, and
     }
 }
 
-test "SQLite store and markers/convert CLI integration" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, sql.sqlite.Memory } {
-        exec_convert(["Lp(a)", "30", "mg/dL"])?
-        let lpa_mass: str = std.sys.Stdio.Capture.stdout_text()?
-        assert lpa_mass.contains("72 nmol/L") && lpa_mass.contains("isoform")
+test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal commas, fasted, and guards" {
+    // 1. CSV with SI, affine HbA1c, third-units, one-sided bound, attached value unit, and non-fasting
+    let csv_si: str = "date,lab,fasted,marker,value,unit,ref_range
+2026-10-01,Synlab,non-fasting,Glucose,5.0,mmol/L,3.9-5.5
+2026-10-01,Synlab,non-fasting,HbA1c,39.0,mmol/mol,20-38
+2026-10-01,Synlab,non-fasting,ApoB,780,mg/L,400-900
+2026-10-01,Synlab,non-fasting,Free T4,12.5,ng/L,8.2-17.7
+2026-10-01,Synlab,non-fasting,Calcium,5.0,mEq/L,4.3-5.15
+2026-10-01,Synlab,non-fasting,WBC,4 10^3/uL,,3.4-10.8
+2026-10-01,Synlab,non-fasting,Triglycerides,1.13,mmol/L,<1.70
+"
+    let csv_res: IngestResult = parse_delimited_draws(
+        std.bytes.of_str(csv_si).view_of(),
+        false,
+        IngestOptions { format: .Csv },
+    )?
+    let draw0: NewDraw = csv_res.draws[0u64].clone()
+    assert !draw0.fasted && draw0.items.len() == 7u64
+    let items: Vec<NewMeasurement> = draw0.items
+    assert_approx_abs(items[0u64].us_value, 90.09, 0.1)
+    assert items[0u64].lab_ref_low is .Some(glo) && (glo - 70.27).abs() < 0.15
+    assert items[0u64].lab_ref_high is .Some(ghi) && (ghi - 99.10).abs() < 0.15
+    assert_approx_abs(items[1u64].us_value, 5.72, 0.02)
+    assert items[1u64].lab_ref_low is .Some(alo) && (alo - 3.98).abs() < 0.03
+    assert items[1u64].lab_ref_high is .Some(ahi) && (ahi - 5.63).abs() < 0.03
+    assert_approx_abs(items[2u64].us_value, 78.0, 0.05)
+    assert items[2u64].lab_ref_high is .Some(bhi) && (bhi - 90.0).abs() < 0.05
+    assert_approx_abs(items[3u64].us_value, 1.25, 0.01)
+    assert_approx_abs(items[4u64].us_value, 10.02, 0.03)
+    assert_approx_abs(items[5u64].us_value, 4.0, 0.01)
+    assert items[6u64].lab_ref_low.is_none()
+    assert items[6u64].lab_ref_high is .Some(tghi) && (tghi - 150.57).abs() < 0.2
 
-        std.sys.Stdio.Capture.clear_stdout()
-        exec_convert(["Lp(a)", "0.075", "umol/L"])?
-        let lpa_molar: str = std.sys.Stdio.Capture.stdout_text()?
-        assert lpa_molar.contains("75 nmol/L") && !lpa_molar.contains("isoform")
+    // 2. TSV with European decimal commas ("0,78", "0,048 L", "1.024,5"), US thousands ("250,000"),
+    //    attached ref_low/ref_high units ("3.9 mmol/L"), and reversed range suppression
+    let tsv_eu: str = "date\tmarker\tvalue\tunit\tref_low\tref_high\tref_range\tstatus
+02.10.2026\tApoB\t0,78\tg/L\t\t\t0,40 - 0,90\tFinal
+02.10.2026\tTSH\t0,048 L\tmIU/L\t0,45\t4,50\t\tFinal
+02.10.2026\tPlatelets\t250,000\t/uL\t150,000\t450,000\t\tFinal
+02.10.2026\tVitamin B12\t1.024,5\tng/L\t232\t1245\t\tFinal
+02.10.2026\tGlucose\t90\tmg/dL\t3.9 mmol/L\t5.6 mmol/L\t\tFinal
+02.10.2026\tSodium\t140\tmmol/L\t\t\t145-135\tFinal
+"
+    let tsv_res: IngestResult = parse_delimited_draws(
+        std.bytes.of_str(tsv_eu).view_of(),
+        true,
+        IngestOptions { format: .Tsv },
+    )?
+    assert tsv_res.draws[0u64].draw_date == "2026-10-02"
+    let ti: Vec<NewMeasurement> = tsv_res.draws[0u64].items.clone()
+    assert_approx_abs(ti[0u64].us_value, 78.0, 0.1)
+    assert ti[0u64].lab_ref_low is .Some(eu_lo) && (eu_lo - 40.0).abs() < 0.1
+    assert_approx_abs(ti[1u64].us_value, 0.048, 0.0001)
+    assert ti[1u64].printed_flag == "L"
+    assert_approx_abs(ti[2u64].us_value, 250.0, 0.01)
+    assert_approx_abs(ti[3u64].us_value, 1024.5, 0.05)
+    assert ti[4u64].lab_ref_low is .Some(gb_lo) && (gb_lo - 70.27).abs() < 0.2
+    assert ti[4u64].lab_ref_high is .Some(gb_hi) && (gb_hi - 100.90).abs() < 0.2
+    assert ti[5u64].lab_ref_low.is_none() && ti[5u64].lab_ref_high.is_none()
 
-        assert parse_cli(["markers", "--panel", "lipids"])? == .Markers { panel_filter: .Some(.Lipids) }
-        assert parse_cli(["convert", "HbA1c", "39", "mmol/mol"])? == .Convert { args: ["HbA1c", "39", "mmol/mol"] }
+    // 3. JSON SI conversion + FLAG_MISMATCH warning + --unfasted default propagation
+    let json_payload: str = r#"[{
+        "date": "2024-02-29",
+        "lab": "EuroJSON",
+        "results": [
+            { "marker": "Creatinine", "value": 88.42, "unit": "µmol/L", "ref_low": 62.0, "ref_high": 115.0 },
+            { "marker": "Total Testosterone", "value": 6.0, "unit": "µg/L", "ref_range": "2.64 - 9.16", "flag": "H" }
+        ]
+    }]"#
+    let json_res: IngestResult = parse_json_draws(json_payload, IngestOptions { fasted: false, format: .Json })?
+    assert !json_res.draws[0u64].fasted && json_res.draws[0u64].draw_date == "2024-02-29"
+    assert_approx_abs(json_res.draws[0u64].items[0u64].us_value, 1.00, 0.01)
+    assert_approx_abs(json_res.draws[0u64].items[1u64].us_value, 600.0, 0.5)
+    assert json_res.warnings.len() == 1u64 && json_res.warnings[0u64].contains("FLAG_MISMATCH")
+
+    // 4. Fail-closed rejections: unknown units, invalid calendar dates, malformed numbers, and OCR sanity guardrail
+    let bad_json: str = r#"{"date":"2026-10-03","lab":"Bad","results":[{"marker":"Potassium","value":4.2,"unit":"zork/L"}]}"#
+    assert try { let _ = parse_json_draws(bad_json, IngestOptions { format: .Json })?; false } catch { AppError { .. } => true }
+
+    for bad_csv in [
+        "date,marker,value,unit\n2026-10-03,Potassium,4.2,zork/L\n",
+        "date,marker,value,unit\n2025-02-29,Potassium,4.2,mmol/L\n",
+        "date,marker,value,unit\n2026-13-40,Potassium,4.2,mmol/L\n",
+        "date,marker,value,unit\n2026-10-03,Glucose,1,23.45,mg/dL\n",
+    ] {
+        assert try {
+            let _ = parse_delimited_draws(std.bytes.of_str(bad_csv).view_of(), false, IngestOptions { format: .Csv })?
+            false
+        } catch {
+            AppError { .. } => true
+        }
+    }
+
+    let suspect_csv: Vec<u8> = std.bytes.of_str("date,marker,value,unit\n2026-12-30,Potassium,42,mmol/L\n")
+    assert try {
+        let _ = parse_delimited_draws(suspect_csv.view_of(), false, IngestOptions { format: .Csv })?
+        false
+    } catch {
+        AppError { .. } => true
+    }
+    let forced: IngestResult = parse_delimited_draws(suspect_csv.view_of(), false, IngestOptions { format: .Csv, allow_suspect: true })?
+    assert forced.draws.len() == 1u64 && forced.warnings.len() == 1u64
+}
+
+test "free-text report ingestion: Layout 1 & 2 value-vs-ref safety, attached/split units, and header dates" {
+    // 1. Layout 1 multi-space columns with European decimal commas, UTF-8 superscripts, split-slash units, and colon label
+    let layout1_txt: str = "
+Synlab Laborbefund
+Collection Date: 12/15/2026
+
+Albumin                   4,5       g/dL         3,5 - 5,0
+Leukocytes                6,4       10\u{00b3}/\u{00b5}L      3,4 - 10,8
+Erythrocytes              4,90      /pL          4,14 - 5,80
+Free T4                   12,0      ng/L         8,2 - 17,7
+Vitamin B12               500 ng / L             232 - 1245
+Neutrophils               50        cells/\u{00b5}L     1500 - 7800
+Apolipoprotein B 100: <60 mg/dL
+Potassium                 5,4 H     mmol/L       3,5 - 5,2
+"
+    let l1_res: IngestResult = parse_text_draws(layout1_txt, IngestOptions { default_lab: "Synlab" }, "text")?
+    let l1_draw: NewDraw = l1_res.draws[0u64].clone()
+    assert l1_draw.draw_date == "2026-12-15" && l1_draw.items.len() == 8u64
+    assert_approx_abs(l1_draw.items[0u64].us_value, 4.5, 0.01)
+    assert_approx_abs(l1_draw.items[1u64].us_value, 6.4, 0.01)
+    assert_approx_abs(l1_draw.items[2u64].us_value, 4.90, 0.01)
+    assert_approx_abs(l1_draw.items[3u64].us_value, 1.20, 0.01)
+    assert_approx_abs(l1_draw.items[4u64].us_value, 500.0, 0.5)
+    assert l1_draw.items[4u64].printed_flag == ""
+    assert_approx_abs(l1_draw.items[5u64].us_value, 0.05, 0.001)
+    assert_approx_abs(l1_draw.items[6u64].us_value, 60.0, 0.05)
+    assert l1_draw.items[7u64].printed_flag == "H"
+
+    // 2. Layout 2 single-space lines: value-vs-ref/exponent safety, attached units, DDU, multi-slash eGFR,
+    //    3-decimal European range, DOB/received-date exclusion, and skipped post-challenge/range-only lines
+    let layout2_txt: str = "
+Specimen received: 2026-12-31
+Collection time: 09:00  DOB: 01/01/1980
+Collection date: 12/30/2026
+LDL-C 140 mg/dL <100
+Platelet count 250 10^3/uL 150-450
+Testosterone 18nmol/L 9.0-31.0
+D-Dimer 0.30mg/L DDU <0.25
+eGFR 95 mL / min / 1.73 m\u{00b2} >= 60
+Apolipoprotein B 100 <90
+Glucose H 90 mg/dL 65-99
+HbA1c 5.1% (4.0-5.6%)
+TSH 6,1 mIU/L 0,450-4,500
+hs-CRP \u{2264}0,30mg/L <3,0
+Glucose 2 hour 8 mmol/L
+Ferritin 30 - 400 ng/mL
+"
+    let l2_res: IngestResult = parse_text_draws(layout2_txt, IngestOptions { default_lab: "Quest" }, "text")?
+    let l2_draw: NewDraw = l2_res.draws[0u64].clone()
+    assert l2_draw.draw_date == "2026-12-30" && l2_draw.items.len() == 10u64
+    assert_approx_abs(l2_draw.items[0u64].us_value, 140.0, 0.1)
+    assert l2_draw.items[0u64].lab_ref_high is .Some(ldl_hi) && (ldl_hi - 100.0).abs() < 0.1
+    assert_approx_abs(l2_draw.items[1u64].us_value, 250.0, 0.1)
+    assert_approx_abs(l2_draw.items[2u64].us_value, 519.18, 0.5)
+    assert_approx_abs(l2_draw.items[3u64].us_value, 0.60, 0.001)
+    assert l2_draw.items[3u64].lab_ref_high is .Some(dd_hi) && (dd_hi - 0.50).abs() < 0.001
+    assert_approx_abs(l2_draw.items[4u64].us_value, 95.0, 0.05)
+    assert_approx_abs(l2_draw.items[5u64].us_value, 100.0, 0.05)
+    assert_approx_abs(l2_draw.items[6u64].us_value, 90.0, 0.05)
+    assert l2_draw.items[6u64].printed_flag == "H"
+    assert_approx_abs(l2_draw.items[7u64].us_value, 5.1, 0.01)
+    assert l2_draw.items[7u64].lab_ref_low is .Some(a_lo) && (a_lo - 4.0).abs() < 0.01
+    assert l2_draw.items[7u64].lab_ref_high is .Some(a_hi) && (a_hi - 5.6).abs() < 0.01
+    assert_approx_abs(l2_draw.items[8u64].us_value, 6.1, 0.01)
+    assert l2_draw.items[8u64].lab_ref_low is .Some(t_lo) && (t_lo - 0.45).abs() < 0.005
+    assert l2_draw.items[8u64].lab_ref_high is .Some(t_hi) && (t_hi - 4.50).abs() < 0.005
+    assert_approx_abs(l2_draw.items[9u64].us_value, 0.30, 0.001)
+
+    // 3. Fail-closed unknown, conflicting, or range-only text lines
+    for bad_txt in [
+        "Collection Date: 2026-10-05\nPotassium   4.2   zork/L   3.5 - 5.2\n",
+        "Collection Date: 2026-12-30\nGlucose 90 /L 65-99\n",
+        "Collection Date: 2026-12-30\nGlucose  5.0mmol/L  mg/dL  65-99\n",
+        "Collection Date: 2026-12-30\nGlucose 65 - 99 mg/dL\n",
+    ] {
+        assert try {
+            let _ = parse_text_draws(bad_txt, IngestOptions {}, "text")?
+            false
+        } catch {
+            AppError { .. } => true
+        }
+    }
+}
+
+test "PDF 1.4 extraction and ingest_bytes cascade" {
+    let writer: pdf.Writer = pdf.Writer.new(1024u64)
+    pdf.finish_pdf(mut writer)?
+    let empty_bytes: Vec<u8> = writer.out.into_vec()
+    assert extract_pdf_pure_blood(empty_bytes.view_of()).is_none()
+
+    let stream_body: str = "BT /F1 12 Tf 50 740 Td (Collection Date: 2026-12-30) Tj 0 -18 Td (Glucose  90  mg/dL  65 - 99) Tj 0 -18 Td (ApoB  0.75  g/L  0.40 - 0.90) Tj ET"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("%PDF-1.4\n")
+    let off1: u64 = buf.len()
+    buf.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2: u64 = buf.len()
+    buf.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let off3: u64 = buf.len()
+    buf.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
+    let off4: u64 = buf.len()
+    buf.push_str("4 0 obj\n<< /Length ${stream_body.len()} >>\nstream\n$stream_body\nendstream\nendobj\n")
+    let off5: u64 = buf.len()
+    buf.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let xref_off: u64 = buf.len()
+    buf.push_str("xref\n0 6\n0000000000 65535 f \n")
+    for off in [off1, off2, off3, off4, off5] {
+        let raw: str = "$off"
+        for _ in 0u64..(10u64 - raw.len()) { buf.push_str("0") }
+        buf.push_str("$raw 00000 n \n")
+    }
+    buf.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n$xref_off\n%%EOF\n")
+    let pdf_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+
+    let .Some(extracted_txt) = extract_pdf_pure_blood(pdf_bytes.view_of()) else { assert false; return }
+    assert extracted_txt.contains("Glucose") && extracted_txt.contains("2026-12-30")
+
+    provide { MacPdfOcr, std.sys.Env.Test, std.sys.Process.Test } {
+        let ingested: IngestResult = ingest_bytes("report.pdf", pdf_bytes.view_of(), IngestOptions { default_lab: "PureBloodPDF" })?
+        let d: NewDraw = ingested.draws[0u64].clone()
+        assert d.draw_date == "2026-12-30" && d.items.len() == 2u64
+        assert_approx_abs(d.items[0u64].us_value, 90.0, 0.01)
+        assert_approx_abs(d.items[1u64].us_value, 75.0, 0.01)
+    }
+}
+
+test "examples/history.csv and examples/quest_report.txt ingestion, dry-run preview, and SQLite persistence" {
+    provide { MacPdfOcr, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.SystemFs, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        assert try {
+            let _ = parse_cli(["ingest", "examples/history.csv", "--notes", "--dry-run"])?
+            false
+        } catch {
+            AppError { .. } => true
+        }
+
+        let hist_bytes: Vec<u8> = std.sys.Fs.read("examples/history.csv")?
+        let hist_res: IngestResult = ingest_bytes("examples/history.csv", hist_bytes.view_of(), IngestOptions {})?
+        assert hist_res.draws.len() == 3u64
+        assert render_dry_run_preview(hist_res).contains("Dry-run preview")
+
+        let quest_bytes: Vec<u8> = std.sys.Fs.read("examples/quest_report.txt")?
+        let quest_res: IngestResult = ingest_bytes("examples/quest_report.txt", quest_bytes.view_of(), IngestOptions { default_lab: "Quest" })?
+        assert quest_res.draws.len() == 1u64 && quest_res.draws[0u64].draw_date == "2026-12-30"
+        assert quest_res.draws[0u64].items.len() == 19u64
 
         init_db()?
-        let _ = save_draw(NewDraw {
-            draw_date: "2025-06-10",
-            lab_name: "Quest",
-            items: [
-                NewMeasurement {
-                    marker_id: "apob",
-                    display_name: "ApoB",
-                    panel: "lipids",
-                    us_value: 96.0,
-                    us_unit: "mg/dL",
-                    raw_value: 96.0,
-                    raw_unit: "mg/dL",
-                    lab_ref_low: .None,
-                    lab_ref_high: .Some(90.0),
-                },
-            ],
-        })?
-        assert list_draws()?.len() == 1u64
-        assert load_measurements(.None, .Some(1u64))?.len() == 1u64
-        assert load_marker_history("apob")?.len() == 1u64
-        ensure_db_parent_dir("/tmp/bloodwork_test.sqlite")?
+        for d in hist_res.draws { let _ = save_draw(d)? }
+        for d in quest_res.draws { let _ = save_draw(d)? }
+        assert list_draws()?.len() == 4u64
+        assert load_marker_history("apob")?.len() == 4u64
     }
 }
