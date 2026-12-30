@@ -1,24 +1,113 @@
-/// CLI entry point for `bloodwork`: local-first lab persistence and draw inspection.
+/// CLI entry point for `bloodwork`: local-first lab persistence, biomarker catalog, and US <-> SI unit conversions.
 namespace bloodwork
 
 @derive(Eq)
 pub enum CliAction {
     Help
+    Convert { args: Vec<str> }
+    Markers { panel_filter: Option<Panel> }
     Draws { db_path: str }
 }
 
 priv fn usage_text() -> str {
-    "bloodwork — local-first bloodwork SQLite store
+    "bloodwork — local-first bloodwork SQLite store & US <-> SI unit converter
 
 Usage:
   bloodwork [--db-path <FILE>] <command> [options]
 
 Commands:
   draws                List stored blood draws in SQLite
+  convert <M> <V> [U]  Convert biomarker M value V from unit U between US Conventional and SI
+  markers              List built-in canonical biomarkers, units, and reference/optimal ranges
+
+Markers options:
+  -p, --panel <NAME>   Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
 
 Environment:
   BLOODWORK_DB         Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
 "
+}
+
+priv fn parse_panel_flag(s: str) -> Panel fails { AppError } {
+    if normalize_key(s) == "custom" { return .Custom }
+    let p: Panel = panel_from_key(s)
+    if p is .Custom {
+        fail AppError { message: "unknown panel '$s' (expected lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)" }
+    }
+    p
+}
+
+priv fn is_valid_thousands_grouped(int_part: str, sep: str) -> bool {
+    let groups: Vec<str> = int_part.split(sep)
+    if groups.is_empty() || groups[0u64].is_empty() || groups[0u64].len() > 3u64 || groups[0u64].byte(0u64) == '0' {
+        return false
+    }
+    for idx in 1u64..groups.len() {
+        if groups[idx].len() != 3u64 { return false }
+    }
+    true
+}
+
+priv fn parse_clinical_f64(raw: str) -> Option<f64> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    let sign: str = if s.byte(0u64) == '-' { "-" } else { "" }
+    let start: u64 = if s.byte(0u64) == '-' || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+
+    let body: str = s[start..s.len()].clone()
+    let dot_count: u64 = 0u64
+    let comma_count: u64 = 0u64
+    let last_dot: u64 = 0u64
+    let last_comma: u64 = 0u64
+    let digit_count: u64 = 0u64
+
+    for i in 0u64..body.len() {
+        let b: u8 = body.byte(i)
+        if std.text.is_ascii_digit(b) {
+            digit_count += 1u64
+        } else if b == '.' {
+            dot_count += 1u64
+            last_dot = i
+        } else if b == ',' {
+            comma_count += 1u64
+            last_comma = i
+        } else {
+            return .None
+        }
+    }
+    if digit_count == 0u64 { return .None }
+
+    let norm: str = if dot_count > 0u64 && comma_count > 0u64 {
+        let (dec_pos, dec_cnt, grp): (u64, u64, str) = if last_comma > last_dot {
+            (last_comma, comma_count, ".")
+        } else {
+            (last_dot, dot_count, ",")
+        }
+        if dec_cnt != 1u64 { return .None }
+        let int_part: str = body[0u64..dec_pos].clone()
+        let frac_part: view str = body[dec_pos + 1u64..body.len()]
+        if frac_part.is_empty() || !is_valid_thousands_grouped(int_part, grp) { return .None }
+        "$sign${int_part.replace(grp, "")}.$frac_part"
+    } else if comma_count > 1u64 {
+        if !is_valid_thousands_grouped(body, ",") { return .None }
+        "$sign${body.replace(",", "")}"
+    } else if comma_count == 1u64 {
+        let left: view str = body[0u64..last_comma]
+        let right: view str = body[last_comma + 1u64..body.len()]
+        if left.is_empty() || right.is_empty() { return .None }
+        let is_thousands: bool = right.len() == 3u64 && left.len() <= 3u64 && left.byte(0u64) != '0'
+        if is_thousands { "$sign$left$right" } else { "$sign$left.$right" }
+    } else if dot_count <= 1u64 {
+        "$sign$body"
+    } else {
+        return .None
+    }
+
+    match (try std.num.parse_f64(norm)).ok() {
+        .Some(v) if v.is_finite() => .Some(v)
+        _ => .None
+    }
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { AppError } {
@@ -77,8 +166,67 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
     if subcmd == "draws" {
         if !rest.is_empty() { fail AppError { message: "unknown draws option '${rest[0u64]}'" } }
         .Draws { db_path }
+    } else if subcmd == "convert" {
+        for r in rest {
+            if is_cli_flag_token(r) { fail AppError { message: "unknown convert option '$r'" } }
+        }
+        .Convert { args: rest_vec }
+    } else if subcmd == "markers" {
+        let panel_filter: Option<Panel> = .None
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "-p" || a == "--panel" {
+                panel_filter = .Some(parse_panel_flag(require_flag_val(rest, i, a)?)?)
+                i += 2u64
+            } else {
+                fail AppError { message: "unknown markers option '$a'" }
+            }
+        }
+        .Markers { panel_filter }
     } else {
         fail AppError { message: "unknown command '$subcmd'\n\n${usage_text()}" }
+    }
+}
+
+priv fn exec_convert(args: [str]) needs { std.sys.Stdio } fails { AppError } {
+    if args.len() < 2u64 || args.len() > 3u64 {
+        fail AppError { message: "usage: bloodwork convert <MARKER> <VALUE> [FROM_UNIT]" }
+    }
+    let val_s: str = args[1u64].clone()
+    let from_unit: str = if args.len() == 3u64 { args[2u64].clone() } else { "" }
+    let .Some(val) = parse_clinical_f64(val_s) else {
+        fail AppError { message: "invalid or non-finite numeric value '$val_s'" }
+    }
+    if val < 0.0 {
+        fail AppError { message: "biomarker value cannot be negative ('$val_s')" }
+    }
+    let pair: ConvertedPair = convert_marker_pair(args[0u64], val, from_unit)?
+    let .Some(spec) = find_marker_by_id(pair.marker_id) else {
+        fail AppError { message: "internal marker lookup failure" }
+    }
+    let us_dec: u64 = decimals_for_units(spec, .Us)
+    let si_dec: u64 = decimals_for_units(spec, .Si)
+    let ref_us: str = format_range_bounds(spec.ref_low_us, spec.ref_high_us, us_dec)
+    let opt_us: str = format_range_bounds(spec.opt_low_us, spec.opt_high_us, us_dec)
+    let ref_si: str = format_range_bounds(scale_bound(spec, spec.ref_low_us, .Si), scale_bound(spec, spec.ref_high_us, .Si), si_dec)
+    let opt_si: str = format_range_bounds(scale_bound(spec, spec.opt_low_us, .Si), scale_bound(spec, spec.opt_high_us, .Si), si_dec)
+
+    let assumed_note: str = if from_unit.trim().is_empty() && spec.us_unit != spec.si_unit {
+        " [input assumed ${spec.us_unit}]"
+    } else {
+        ""
+    }
+    write_stdout("${pair.display_name} (${pair.marker_id})$assumed_note:\n")?
+    write_stdout("  US Conventional: ${format_num(pair.us_value, us_dec)} ${pair.us_unit}  (Ref: $ref_us, Optimal: $opt_us)\n")?
+    write_stdout("  SI Equivalent:   ${format_num(pair.si_value, si_dec)} ${pair.si_unit}  (Ref: $ref_si, Optimal: $opt_si)\n")?
+
+    if pair.marker_id == "lp_a" && mass_conc_g_per_l(normalize_unit(from_unit)).is_some() {
+        write_stdout("  Note: Lp(a) mass-to-molar conversion (~2.4 nmol/L per mg/dL) is an isoform-dependent approximation; prefer direct molar nmol/L assays (EAS/NLA).\n")?
+    }
+    if from_unit.trim().is_empty() && spec.us_unit != spec.si_unit &&
+       (pair.us_value < spec.sanity_min_us || pair.us_value > spec.sanity_max_us) {
+        std.sys.Stdio.eprintln("note: ${format_num(pair.us_value, us_dec)} ${spec.us_unit} is outside physiological bounds (${format_num(spec.sanity_min_us, us_dec)}..${format_num(spec.sanity_max_us, us_dec)} ${spec.us_unit}); if your reading is in ${spec.si_unit}, pass '${spec.si_unit}' as FROM_UNIT")
     }
 }
 
@@ -89,6 +237,8 @@ pub fn main() -> u8 {
             let action: CliAction = parse_cli(args.view_of())?
             let db_path: str = match action {
                 .Help => { write_stdout(usage_text())?; return 0u8 }
+                .Convert { args: c_args } => { exec_convert(c_args.view_of())?; return 0u8 }
+                .Markers { panel_filter } => { write_stdout(render_markers_catalog(panel_filter))?; return 0u8 }
                 .Draws { db_path: p } => {
                     if !((try std.sys.Fs.exists(p)).ok() ?? false) {
                         write_stdout(render_draws_list([], p))?

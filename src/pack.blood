@@ -1,5 +1,21 @@
-/// Terminal formatters for `bloodwork` CLI commands.
+/// Terminal formatters for `draws`, `markers`, and `convert` CLI commands.
 namespace bloodwork
+
+priv fn format_range_bounds(low: Option<f64>, high: Option<f64>, decimals: u64) -> str {
+    match (low, high) {
+        (.Some(lo), .Some(hi)) => "${format_num(lo, decimals)}-${format_num(hi, decimals)}"
+        (.None, .Some(hi)) => "<=${format_num(hi, decimals)}"
+        (.Some(lo), .None) => ">=${format_num(lo, decimals)}"
+        (.None, .None) => "-"
+    }
+}
+
+priv fn scale_bound(spec: MarkerSpec, bound_us: Option<f64>, units: UnitSystem) -> Option<f64> {
+    match bound_us {
+        .Some(v) => .Some(value_in_units(spec, v, units))
+        .None => .None
+    }
+}
 
 priv fn pad_right(s: str, width: u64) -> str {
     let out: str = s.clone()
@@ -32,6 +48,18 @@ priv fn render_draws_list(rows: [DrawSummaryRow], db_path: str) -> str {
             r.source_file.clone()
         }
         out.push("${pad_right(r.draw_date, 10u64)} | ${pad_right(r.lab_name, 14u64)} | ${pad_right(fast_s, 6u64)} | ${pad_right("${r.marker_count}", 7u64)} | $tail\n")
+    }
+    out
+}
+
+priv fn render_markers_catalog(panel_filter: Option<Panel>) -> str {
+    let catalog: Vec<MarkerSpec> = builtin_markers()
+    let out: str = "Canonical Biomarker Registry (${catalog.len()} built-in; unknown markers auto-ingest as custom.<slug>):\n\nID                 | Name                   | Panel        | US Unit       | SI Unit       | US Ref      | US Optimal\n-------------------+------------------------+--------------+---------------+---------------+-------------+-------------\n"
+    for s in catalog {
+        if panel_filter is .Some(pf) && s.panel != pf { continue }
+        let ref_s: str = format_range_bounds(s.ref_low_us, s.ref_high_us, s.decimals)
+        let opt_s: str = format_range_bounds(s.opt_low_us, s.opt_high_us, s.decimals)
+        out.push("${pad_right(s.id, 18u64)} | ${pad_right(s.name, 22u64)} | ${pad_right(panel_key(s.panel), 12u64)} | ${pad_right(s.us_unit, 13u64)} | ${pad_right(s.si_unit, 13u64)} | ${pad_right(ref_s, 11u64)} | $opt_s\n")
     }
     out
 }

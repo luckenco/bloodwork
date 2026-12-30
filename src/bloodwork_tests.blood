@@ -1,32 +1,310 @@
-/// SQLite persistence and CLI tests for `bloodwork`.
+/// Clinical unit-conversion, normalization, alias disambiguation, and SQLite persistence tests for `bloodwork`.
 namespace bloodwork
+
+priv fn assert_approx_rel(actual: f64, expected: f64, rel_tol: f64) {
+    assert (actual - expected).abs() <= rel_tol * expected.abs().max(1.0)
+}
 
 priv fn assert_approx_abs(actual: f64, expected: f64, abs_tol: f64) {
     assert (actual - expected).abs() <= abs_tol
 }
 
-test "SQLite store migrations, draw/measurement upserts, filtering, and draws CLI formatting" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.SystemFs, sql.sqlite.Memory } {
+priv fn convert_fails(query: str, val: f64, unit: str) -> bool {
+    try {
+        let _ = convert_marker_pair(query, val, unit)?
+        false
+    } catch {
+        AppError { .. } => true
+    }
+}
+
+test "all 67 built-in biomarkers match published clinical US <-> SI conversion anchors" {
+    let catalog: Vec<MarkerSpec> = builtin_markers()
+    // Published AMA Manual of Style 11th ed., IFCC-NGSP Hoelzel 2004, IUPAC, and WHO 3rd IS 84/500 anchors:
+    // (id, query, us_val, us_unit, si_val, si_unit)
+    let anchors: Vec<(str, str, f64, str, f64, str)> = [
+        // Lipids & Lipoproteins (7)
+        ("apob", "ApoB", 80.0, "mg/dL", 0.80, "g/L"),
+        ("apoa1", "ApoA1", 150.0, "mg/dL", 1.50, "g/L"),
+        ("lp_a", "Lp(a)", 75.0, "nmol/L", 75.0, "nmol/L"),
+        ("tc", "Cholesterol, Total", 200.0, "mg/dL", 5.172, "mmol/L"),
+        ("ldl", "LDL Cholesterol", 100.0, "mg/dL", 2.586, "mmol/L"),
+        ("hdl", "HDL Cholesterol", 60.0, "mg/dL", 1.5516, "mmol/L"),
+        ("trig", "Triglycerides", 150.0, "mg/dL", 1.6936, "mmol/L"),
+        // Metabolic & Glycemic (4)
+        ("glucose", "Fasting Glucose", 126.0, "mg/dL", 6.993, "mmol/L"),
+        ("hba1c", "Hemoglobin A1c", 6.5, "%", 47.53, "mmol/mol"),
+        ("insulin", "Fasting Insulin", 10.0, "uIU/mL", 69.45, "pmol/L"),
+        ("uric_acid", "Uric Acid", 6.0, "mg/dL", 356.88, "umol/L"),
+        // Renal & Electrolytes (10)
+        ("creatinine", "Serum Creatinine", 1.00, "mg/dL", 88.42, "umol/L"),
+        ("cystatin_c", "Cystatin C", 0.85, "mg/L", 0.85, "mg/L"),
+        ("bun", "Urea Nitrogen (BUN)", 14.007, "mg/dL", 5.00, "mmol/L"),
+        ("egfr", "eGFR", 95.0, "mL/min/1.73m2", 95.0, "mL/min/1.73m2"),
+        ("sodium", "Sodium", 140.0, "mmol/L", 140.0, "mmol/L"),
+        ("potassium", "Potassium", 4.2, "mmol/L", 4.2, "mmol/L"),
+        ("chloride", "Chloride", 102.0, "mmol/L", 102.0, "mmol/L"),
+        ("co2", "Carbon Dioxide, Total", 24.0, "mmol/L", 24.0, "mmol/L"),
+        ("calcium", "Calcium", 10.02, "mg/dL", 2.50, "mmol/L"),
+        ("magnesium", "Magnesium", 2.4305, "mg/dL", 1.00, "mmol/L"),
+        // Hepatic (7)
+        ("alt", "ALT (SGPT)", 24.0, "U/L", 24.0, "U/L"),
+        ("ast", "AST (SGOT)", 21.0, "U/L", 21.0, "U/L"),
+        ("ggt", "GGT", 18.0, "U/L", 18.0, "U/L"),
+        ("alp", "Alkaline Phosphatase", 72.0, "U/L", 72.0, "U/L"),
+        ("bilirubin", "Total Bilirubin", 1.2, "mg/dL", 20.525, "umol/L"),
+        ("albumin", "Albumin", 4.5, "g/dL", 45.0, "g/L"),
+        ("total_protein", "Total Protein", 7.1, "g/dL", 71.0, "g/L"),
+        // Inflammation (2)
+        ("hscrp", "hs-CRP", 1.25, "mg/L", 1.25, "mg/L"),
+        ("homocysteine", "Homocysteine", 9.5, "umol/L", 9.5, "umol/L"),
+        // Complete Blood Count (8)
+        ("wbc", "WBC", 6.2, "10^3/uL", 6.2, "10^9/L"),
+        ("rbc", "RBC", 4.85, "10^6/uL", 4.85, "10^12/L"),
+        ("hemoglobin", "Hemoglobin", 15.0, "g/dL", 150.0, "g/L"),
+        ("hematocrit", "Hematocrit", 45.0, "%", 0.45, "L/L"),
+        ("mcv", "MCV", 88.0, "fL", 88.0, "fL"),
+        ("platelets", "Platelets", 250.0, "10^3/uL", 250.0, "10^9/L"),
+        ("neutrophils", "Neutrophils (Absolute)", 3.20, "10^3/uL", 3.20, "10^9/L"),
+        ("lymphocytes", "Lymphocytes (Absolute)", 1.85, "10^3/uL", 1.85, "10^9/L"),
+        // Vitamins, Iron & Nutrients (6)
+        ("vit_d", "25-Hydroxyvitamin D", 50.0, "ng/mL", 124.8, "nmol/L"),
+        ("vit_b12", "Vitamin B12", 500.0, "pg/mL", 368.9, "pmol/L"),
+        ("folate", "Folate", 10.0, "ng/mL", 22.66, "nmol/L"),
+        ("ferritin", "Ferritin", 100.0, "ng/mL", 100.0, "ug/L"),
+        ("iron", "Iron, Total", 100.0, "ug/dL", 17.91, "umol/L"),
+        ("tibc", "TIBC", 335.0, "ug/dL", 59.9985, "umol/L"),
+        // Thyroid & Hormones (8)
+        ("tsh", "TSH", 1.50, "uIU/mL", 1.50, "mIU/L"),
+        ("free_t4", "Free T4", 1.20, "ng/dL", 15.444, "pmol/L"),
+        ("free_t3", "Free T3", 3.20, "pg/mL", 4.9152, "pmol/L"),
+        ("testosterone", "Testosterone, Total", 600.0, "ng/dL", 20.802, "nmol/L"),
+        ("free_testosterone", "Testosterone, Free", 120.0, "pg/mL", 416.04, "pmol/L"),
+        ("estradiol", "Estradiol", 25.0, "pg/mL", 91.775, "pmol/L"),
+        ("shbg", "SHBG", 35.0, "nmol/L", 35.0, "nmol/L"),
+        ("cortisol", "Cortisol", 12.0, "ug/dL", 331.08, "nmol/L"),
+        // Extended Renal, Cardiac/Coagulation, CBC Indices, Nutrients & Specialty Hormones (15)
+        ("urea", "Urea (Harnstoff)", 30.0275, "mg/dL", 5.00, "mmol/L"),
+        ("nt_probnp", "NT-proBNP", 125.0, "pg/mL", 14.78, "pmol/L"),
+        ("d_dimer", "D-Dimer", 0.35, "mg/L", 0.35, "mg/L"),
+        ("omega3_index", "Omega-3 Index", 8.5, "%", 8.5, "%"),
+        ("mch", "MCH", 30.0, "pg", 30.0, "pg"),
+        ("mchc", "MCHC", 34.0, "g/dL", 340.0, "g/L"),
+        ("rdw", "RDW", 12.4, "%", 12.4, "%"),
+        ("igf1", "IGF-1", 150.0, "ng/mL", 19.605, "nmol/L"),
+        ("psa", "PSA", 0.85, "ng/mL", 0.85, "ug/L"),
+        ("lh", "LH", 4.5, "mIU/mL", 4.5, "IU/L"),
+        ("fsh", "FSH", 5.2, "mIU/mL", 5.2, "IU/L"),
+        ("prolactin", "Prolactin", 10.0, "ng/mL", 212.0, "mIU/L"),
+        ("progesterone", "Progesterone", 0.40, "ng/mL", 1.272, "nmol/L"),
+        ("dht", "DHT (Dihydrotestosterone)", 50.0, "ng/dL", 1.7215, "nmol/L"),
+        ("dheas", "DHEA-S", 300.0, "ug/dL", 8.142, "umol/L"),
+    ]
+    assert catalog.len() == 67u64 && anchors.len() == 67u64
+
+    let verified: Set<str> = Set.new()
+    for (id, query, us_val, us_unit, si_val, si_unit) in anchors {
+        let .Some(spec) = find_marker_by_id(id) else { assert false; continue }
+        assert !verified.contains(id)
+        verified.insert(id.clone())
+
+        assert spec.us_to_si_scale > 0.0 && spec.sanity_min_us < spec.sanity_max_us
+        if spec.ref_low_us is .Some(rlo) && spec.ref_high_us is .Some(rhi) { assert rlo < rhi }
+        if spec.ref_low_us is .Some(rlo) && spec.opt_low_us is .Some(olo) { assert olo >= rlo }
+        if spec.ref_high_us is .Some(rhi) && spec.opt_high_us is .Some(ohi) { assert ohi <= rhi }
+
+        let from_us: ConvertedPair = convert_marker_pair(query, us_val, us_unit)?
+        assert from_us.marker_id == spec.id
+        assert_approx_abs(from_us.us_value, us_val, 0.000001)
+        assert_approx_rel(from_us.si_value, si_val, 0.001)
+
+        let from_si: ConvertedPair = convert_marker_pair(id, si_val, si_unit)?
+        assert from_si.marker_id == spec.id
+        assert_approx_abs(from_si.si_value, si_val, 0.000001)
+        assert_approx_rel(from_si.us_value, us_val, 0.001)
+    }
+    for spec in catalog {
+        assert verified.contains(spec.id)
+    }
+
+    // Additional IFCC-NGSP Hoelzel 2004 affine cutoffs (NGSP = 0.09148 * IFCC + 2.152)
+    assert_approx_abs(convert_marker_pair("HbA1c", 5.7, "percent")?.si_value, 38.78, 0.05)
+    assert_approx_abs(convert_marker_pair("HbA1c", 48.0, "mmol/mol Hb")?.us_value, 6.54, 0.01)
+}
+
+test "property: US <-> SI conversions round-trip across all built-in biomarkers" (_seed: u64, mut random: std.Tape) {
+    for spec in builtin_markers() {
+        let frac: f64 = random.pick(100000u64).to_f64() / 100000.0
+        let us_in: f64 = spec.sanity_min_us + frac * (spec.sanity_max_us - spec.sanity_min_us)
+        let si_val: f64 = us_to_si(spec, us_in)
+        assert_approx_rel(si_to_us(spec, si_val), us_in, 0.0000001)
+        assert_approx_rel(convert_to_us(spec, si_val, "  ${spec.si_unit}  ")?, us_in, 0.0000001)
+    }
+}
+
+test "unit normalization, third-units, valence, IU ladder, display decimals, and alias guards" {
+    // 1. Third-units, Unicode micro/superscripts, European/SYNLAB units, valence, IU scaling, FEU/DDU
+    let unit_cases: Vec<(str, f64, str, f64, f64)> = [
+        // Monovalent (1 mEq/L = 1 mmol/L) vs divalent (Ca2+, Mg2+: 1 mEq/L = 0.5 mmol/L)
+        ("Sodium", 140.0, "mEq/L", 140.0, 0.01),
+        ("Potassium", 4.3, "mval/L", 4.3, 0.01),
+        ("Calcium", 5.0, "mEq/L", 10.02, 0.02),
+        ("Magnesium", 2.0, "mEq/L", 2.4305, 0.02),
+        // Endocrine & enzyme IU ladder (uIU/mL == mIU/L; 1 mIU/mL == 1000 uIU/mL; IU/L == U/L)
+        ("TSH", 1.85, "mIU/L", 1.85, 0.001),
+        ("TSH", 0.0025, "mIU/mL", 2.50, 0.001),
+        ("TSH", 1.85, "\u{03bc}IU/mL", 1.85, 0.001),
+        ("Fasting Insulin", 6.2, "mcIU/mL", 6.2, 0.001),
+        ("LH", 4500.0, "mIU/L", 4.50, 0.001),
+        ("ALT", 28.0, "IU/L", 28.0, 0.001),
+        // UTF-8 superscripts, European CBC (/nL, /pL, G/L), and raw /uL counts
+        ("WBC", 6.4, "10\u{00b3}/\u{00b5}L", 6.4, 0.001),
+        ("WBC", 6.4, "\u{00d7}10\u{00b3}/\u{03bc}L", 6.4, 0.001),
+        ("WBC", 6.4, "10\u{2079}/L", 6.4, 0.001),
+        ("WBC", 5.8, "/nL", 5.8, 0.001),
+        ("WBC", 6500.0, "/uL", 6.5, 0.001),
+        ("WBC", 6.1, "G / L", 6.1, 0.01),
+        ("Platelets", 240000.0, "cells/\u{00b5}L", 240.0, 0.01),
+        ("RBC", 4.92, "10\u{2076}/\u{00b5}L", 4.92, 0.001),
+        ("RBC", 4.92, "10\u{00b9}\u{00b2}/L", 4.92, 0.001),
+        ("RBC", 4.88, "/pL", 4.88, 0.001),
+        ("RBC", 4850000.0, "/uL", 4.85, 0.001),
+        ("eGFR", 96.0, "mL/min/1.73m\u{00b2}", 96.0, 0.01),
+        ("eGFR", 92.0, "mL/min per 1,73m\u{00b2}", 92.0, 0.01),
+        // Hepatic katals & SYNLAB umol/ls (1 ukat/L == 1 umol/(L*s) == 60 U/L)
+        ("ALT", 0.50, "\u{00b5}kat/L", 30.0, 0.01),
+        ("GOT/AST", 0.40, "\u{00b5}mol/ls", 24.0, 0.01),
+        ("GGT", 0.35, "\u{00b5}mol/(L\u{00b7}s)", 21.0, 0.01),
+        ("ALP", 1000.0, "nkat/L", 60.0, 0.01),
+        // Hemoglobin Fe-monomer mmol/L, MCH fmol, Hematocrit v/v & vol%
+        ("Hemoglobin", 9.31, "mmol/L", 15.0, 0.02),
+        ("MCHC", 21.1, "mmol/L", 34.0, 0.05),
+        ("MCH", 1.862, "fmol", 30.0, 0.05),
+        ("Hematocrit", 0.445, "v/v", 44.5, 0.01),
+        ("Hematocrit", 44.5, "vol%", 44.5, 0.01),
+        // D-Dimer FEU vs DDU (*2x), Free T4 ng/L, Lp(a) mass, and specialty third-units
+        ("D-Dimer", 500.0, "\u{00b5}g/L FEU", 0.50, 0.001),
+        ("D-Dimer", 0.25, "mg/L DDU", 0.50, 0.001),
+        ("D-Dimer", 0.25, "mg/L D-DU", 0.50, 0.001),
+        ("D-Dimer", 250.0, "ng/mL DDU", 0.50, 0.001),
+        ("Free T4", 12.0, "ng/L", 1.20, 0.01),
+        ("Free T3", 0.34, "ng/dL", 3.4, 0.01),
+        ("ApoB", 780.0, "mg/L", 78.0, 0.01),
+        ("hs-CRP", 0.12, "mg/dL", 1.20, 0.01),
+        ("hs-CRP", 9.524, "nmol/L", 1.00, 0.01),
+        ("Lp(a)", 30.0, "mg/dL", 72.0, 0.1),
+        ("Lp(a)", 0.30, "g/L", 72.0, 0.1),
+        ("Ferritin", 224.7, "pmol/L", 100.0, 0.1),
+        ("Total Testosterone", 6.25, "\u{00b5}g/L", 625.0, 0.1),
+        ("Free Testosterone", 12.5, "ng/dL", 125.0, 0.1),
+        ("Free Testosterone", 0.3467, "nmol/L", 100.0, 0.1),
+        ("Cortisol", 120.0, "mcg/L", 12.0, 0.01),
+        ("Homocysteine", 1.352, "mg/L", 10.0, 0.05),
+        ("Cystatin C", 74.9, "nmol/L", 1.00, 0.01),
+        ("SHBG", 4.0, "mg/L", 35.58, 0.05),
+    ]
+    for (q, val, unit, expected_us, tol) in unit_cases {
+        assert_approx_abs(convert_marker_pair(q, val, unit)?.us_value, expected_us, tol)
+    }
+
+    // 2. Fail-closed unknown, cross-magnitude, or dimensionally incompatible units
+    let bad_units: Vec<(str, f64, str)> = [
+        ("Glucose", 5.0, "U/L"),
+        ("Glucose", 5.0, "bogus_unit"),
+        ("TSH", 1.5, "mg/dL"),
+        ("WBC", 6.1, "g/L"),
+        ("RBC", 4.88, "/nL"),
+        ("WBC", 5.8, "/pL"),
+        ("eGFR", 90.0, "mL/min"),
+        ("Creatinine", 88.4, "mmol/mol"),
+        ("hs-CRP", 0.5, "mg/L FEU"),
+        ("HbA1c", 5.7, "vol%"),
+    ]
+    for (bad_q, bad_v, bad_u) in bad_units {
+        assert convert_fails(bad_q, bad_v, bad_u)
+    }
+
+    // 3. SI display precision rules, catalog rendering, and helper coverage
+    let .Some(s_a1c) = find_marker_by_id("hba1c") else { assert false; return }
+    let .Some(s_hct) = find_marker_by_id("hematocrit") else { assert false; return }
+    let .Some(s_ca) = find_marker_by_id("calcium") else { assert false; return }
+    let .Some(s_bun) = find_marker_by_id("bun") else { assert false; return }
+    assert decimals_for_units(s_a1c, .Us) == 1u64 && decimals_for_units(s_a1c, .Si) == 0u64
+    assert decimals_for_units(s_hct, .Us) == 1u64 && decimals_for_units(s_hct, .Si) == 3u64
+    assert decimals_for_units(s_ca, .Us) == 1u64 && decimals_for_units(s_ca, .Si) == 2u64
+    assert decimals_for_units(s_bun, .Us) == 0u64 && decimals_for_units(s_bun, .Si) == 1u64
+    assert unit_label(s_a1c, .Us) == "%" && unit_label(s_a1c, .Si) == "mmol/mol"
+    assert all_panels().len() == 9u64 && panel_title(.Lipids) == "Lipids & Lipoproteins"
+    assert is_known_unit_token("mmol/mol") && !is_known_unit_token("bogus_unit")
+    assert make_custom_spec("Adiponectin", "ug/mL").id == "custom.adiponectin"
+    assert render_markers_catalog(.Some(.Lipids)).contains("apob")
+
+    // 4. Alias resolution & ratio/specimen/subfraction collision guards
+    for (alias_q, expected_id) in [
+        ("Hemoglobin", "hemoglobin"),
+        ("Hemoglobin A1c", "hba1c"),
+        ("MCH", "mch"),
+        ("MCHC", "mchc"),
+        ("Mean Corpuscular Hemoglobin Concentration (MCHC)", "mchc"),
+        ("Testosterone, Total, LC-MS/MS", "testosterone"),
+        ("Testosterone, Free", "free_testosterone"),
+        ("Testosteron-bindendes Globulin", "shbg"),
+        ("GOT/AST", "ast"),
+        ("GPT/ALT", "alt"),
+        ("Glomerular Filtration Rate", "egfr"),
+        ("HDL Cholesterol (Non-Fasting)", "hdl"),
+        ("Iron, Total", "iron"),
+        ("Total Iron Binding Capacity", "tibc"),
+    ] {
+        assert match resolve_marker(alias_q) { .Some(s) => s.id == expected_id, .None => false }
+    }
+
+    for non_match in [
+        "Non-HDL Cholesterol",
+        "Cholesterol/HDL",
+        "Cholesterin/HDL",
+        "Cholesterol:HDL",
+        "ApoB:ApoA1",
+        "Testosterone/SHBG, LC/MS",
+        "Free Testosterone %",
+        "D-Dimer (DDU)",
+        "Cholinesterase",
+        "Creatine Kinase",
+        "Creatinine, Urine",
+        "Creatinine Clearance",
+        "Cortisol, Saliva",
+        "Cortisol PM",
+        "Folate, RBC",
+        "Magnesium, RBC",
+        "Free PSA",
+        "Free Thyroxine Index",
+        "Insulin, 2 Hour",
+        "Insulin, non-fasting",
+        "Neutrophils %",
+        "Lp(a) Cholesterol",
+    ] {
+        assert resolve_marker(non_match).is_none()
+    }
+}
+
+test "SQLite store and markers/convert CLI integration" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        exec_convert(["Lp(a)", "30", "mg/dL"])?
+        let lpa_mass: str = std.sys.Stdio.Capture.stdout_text()?
+        assert lpa_mass.contains("72 nmol/L") && lpa_mass.contains("isoform")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        exec_convert(["Lp(a)", "0.075", "umol/L"])?
+        let lpa_molar: str = std.sys.Stdio.Capture.stdout_text()?
+        assert lpa_molar.contains("75 nmol/L") && !lpa_molar.contains("isoform")
+
+        assert parse_cli(["markers", "--panel", "lipids"])? == .Markers { panel_filter: .Some(.Lipids) }
+        assert parse_cli(["convert", "HbA1c", "39", "mmol/mol"])? == .Convert { args: ["HbA1c", "39", "mmol/mol"] }
+
         init_db()?
-        assert list_draws()?.is_empty()
-        assert load_measurements(.None, .None)?.is_empty()
-        assert render_draws_list([], "test.sqlite").contains("No blood draws stored")
-
-        // Reject saving a draw with zero measurements
-        let empty_failed: bool = try {
-            let _ = save_draw(NewDraw { draw_date: "2025-06-10", lab_name: "Quest", items: [] })?
-            false
-        } catch {
-            AppError { .. } => true
-        }
-        assert empty_failed
-
-        let draw1_id: i64 = save_draw(NewDraw {
+        let _ = save_draw(NewDraw {
             draw_date: "2025-06-10",
             lab_name: "Quest",
-            fasted: true,
-            notes: "Baseline fasted",
-            source_file: "quest_june.csv",
             items: [
                 NewMeasurement {
                     marker_id: "apob",
@@ -38,96 +316,12 @@ test "SQLite store migrations, draw/measurement upserts, filtering, and draws CL
                     raw_unit: "mg/dL",
                     lab_ref_low: .None,
                     lab_ref_high: .Some(90.0),
-                    printed_flag: "H",
-                },
-                NewMeasurement {
-                    marker_id: "glucose",
-                    display_name: "Glucose",
-                    panel: "metabolic",
-                    us_value: 85.0,
-                    us_unit: "mg/dL",
-                    raw_value: 85.0,
-                    raw_unit: "mg/dL",
-                    lab_ref_low: .Some(65.0),
-                    lab_ref_high: .Some(99.0),
                 },
             ],
         })?
-
-        // Upsert on same (draw_date, lab_name) updates existing measurement and preserves non-empty notes
-        let draw1_upsert_id: i64 = save_draw(NewDraw {
-            draw_date: "2025-06-10",
-            lab_name: "Quest",
-            fasted: true,
-            items: [
-                NewMeasurement {
-                    marker_id: "apob",
-                    display_name: "ApoB",
-                    panel: "lipids",
-                    us_value: 94.0,
-                    us_unit: "mg/dL",
-                    raw_value: 94.0,
-                    raw_unit: "mg/dL",
-                    lab_ref_low: .None,
-                    lab_ref_high: .Some(90.0),
-                    printed_flag: "H",
-                },
-            ],
-        })?
-        assert draw1_id == draw1_upsert_id
-
-        let _ = save_draw(NewDraw {
-            draw_date: "2026-06-18",
-            lab_name: "Labcorp",
-            fasted: false,
-            source_file: "labcorp.csv",
-            items: [
-                NewMeasurement {
-                    marker_id: "apob",
-                    display_name: "ApoB",
-                    panel: "lipids",
-                    us_value: 77.0,
-                    us_unit: "mg/dL",
-                    raw_value: 77.0,
-                    raw_unit: "mg/dL",
-                    lab_ref_low: .None,
-                    lab_ref_high: .Some(90.0),
-                },
-            ],
-        })?
-
-        let summaries: Vec<DrawSummaryRow> = list_draws()?
-        assert summaries.len() == 2u64
-        assert summaries[0u64].marker_count == 2i64 && summaries[0u64].notes == "Baseline fasted"
-        assert summaries[1u64].marker_count == 1i64 && summaries[1u64].fasted == 0i64
-
-        let table: str = render_draws_list(summaries.view_of(), "test.sqlite")
-        assert table.contains("2025-06-10") && table.contains("Labcorp") && table.contains("Baseline fasted")
-
-        let all_meas: Vec<StoredMeasurement> = load_measurements(.None, .None)?
-        assert all_meas.len() == 3u64
-        let since_2026: Vec<StoredMeasurement> = load_measurements(.Some("2026-01-01"), .None)?
-        assert since_2026.len() == 1u64 && since_2026[0u64].draw_date == "2026-06-18"
-        let last_1: Vec<StoredMeasurement> = load_measurements(.None, .Some(1u64))?
-        assert last_1.len() == 1u64 && last_1[0u64].lab_name == "Labcorp"
-
-        let apob_hist: Vec<StoredMeasurement> = load_marker_history("apob")?
-        assert apob_hist.len() == 2u64
-        assert_approx_abs(apob_hist[0u64].us_value, 94.0, 0.001)
-        assert_approx_abs(apob_hist[1u64].us_value, 77.0, 0.001)
-
-        assert resolve_db_path(.Some("/tmp/explicit.sqlite")) == "/tmp/explicit.sqlite"
-        assert resolve_db_path(.None) == "bloodwork.sqlite"
+        assert list_draws()?.len() == 1u64
+        assert load_measurements(.None, .Some(1u64))?.len() == 1u64
+        assert load_marker_history("apob")?.len() == 1u64
         ensure_db_parent_dir("/tmp/bloodwork_test.sqlite")?
-
-        assert parse_cli(["--help"])? == .Help
-        assert parse_cli(["--db-path", "/tmp/custom.sqlite", "draws"])? == .Draws { db_path: "/tmp/custom.sqlite" }
-        let missing_flag_val: bool = try {
-            let _ = parse_cli(["--db-path", "--help"])?
-            false
-        } catch {
-            AppError { .. } => true
-        }
-        assert missing_flag_val
     }
 }

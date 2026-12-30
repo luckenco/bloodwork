@@ -1,0 +1,993 @@
+/// Canonical biomarker registry, alias normalization, and US <-> SI unit conversions.
+namespace bloodwork
+
+@derive(Copy, Eq, Show)
+pub enum UnitSystem {
+    Us
+    Si
+}
+
+@derive(Copy, Eq, Show)
+pub enum Panel {
+    Lipids
+    Metabolic
+    Renal
+    Hepatic
+    Inflammation
+    Cbc
+    Nutrients
+    Hormones
+    Custom
+}
+
+@derive(Eq)
+pub struct MarkerSpec {
+    pub id: str
+    pub name: str
+    pub panel: Panel
+    pub us_unit: str
+    pub si_unit: str
+    /// `si = us * us_to_si_scale + us_to_si_offset`
+    pub us_to_si_scale: f64 = 1.0
+    pub us_to_si_offset: f64 = 0.0
+    pub ref_low_us: Option<f64> = .None
+    pub ref_high_us: Option<f64> = .None
+    pub opt_low_us: Option<f64> = .None
+    pub opt_high_us: Option<f64> = .None
+    pub sanity_min_us: f64
+    pub sanity_max_us: f64
+    pub decimals: u64 = 1u64
+    pub aliases: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct ConvertedPair {
+    pub marker_id: str
+    pub display_name: str
+    pub us_value: f64
+    pub us_unit: str
+    pub si_value: f64
+    pub si_unit: str
+    pub decimals: u64
+}
+
+priv fn panel_key(p: Panel) -> str {
+    match p {
+        .Lipids => "lipids"
+        .Metabolic => "metabolic"
+        .Renal => "renal"
+        .Hepatic => "hepatic"
+        .Inflammation => "inflammation"
+        .Cbc => "cbc"
+        .Nutrients => "nutrients"
+        .Hormones => "hormones"
+        .Custom => "custom"
+    }
+}
+
+priv fn panel_title(p: Panel) -> str {
+    match p {
+        .Lipids => "Lipids & Lipoproteins"
+        .Metabolic => "Metabolic & Glycemic"
+        .Renal => "Renal & Electrolytes"
+        .Hepatic => "Hepatic (Liver)"
+        .Inflammation => "Inflammation & CV Risk"
+        .Cbc => "Complete Blood Count (CBC)"
+        .Nutrients => "Vitamins, Iron & Nutrients"
+        .Hormones => "Thyroid & Hormones"
+        .Custom => "Other / Specialty Biomarkers"
+    }
+}
+
+priv fn panel_from_key(k: str) -> Panel {
+    match normalize_key(k) {
+        "lipids" => .Lipids
+        "metabolic" => .Metabolic
+        "renal" => .Renal
+        "hepatic" | "liver" => .Hepatic
+        "inflammation" => .Inflammation
+        "cbc" => .Cbc
+        "nutrients" | "vitamins" => .Nutrients
+        "hormones" | "thyroid" => .Hormones
+        _ => .Custom
+    }
+}
+
+priv fn all_panels() -> Vec<Panel> {
+    [.Lipids, .Metabolic, .Renal, .Hepatic, .Inflammation, .Cbc, .Nutrients, .Hormones, .Custom]
+}
+
+/// Formats `val` to `decimals` places while normalizing `-0.0` to `0.0`.
+priv fn format_num(val: f64, decimals: u64) -> str {
+    let clean = if val.abs() < 0.000000001 { 0.0 } else { val }
+    std.text.fmt_f64_fixed(clean, decimals)
+}
+
+/// Normalizes a biomarker name or alias to lowercase alphanumeric space-separated words
+/// (folding German umlauts/eszett and common Greek letters).
+priv fn normalize_key(raw: str) -> str {
+    let out = ""
+    let prev_space = true
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        let folded = match cp {
+            0x00e4 | 0x00c4 => "ae"
+            0x00f6 | 0x00d6 => "oe"
+            0x00fc | 0x00dc => "ue"
+            0x00df => "ss"
+            0x03b1 | 0x0391 => "alpha"
+            0x03b2 | 0x0392 => "beta"
+            0x03b3 | 0x0393 => "gamma"
+            _ => ""
+        }
+        if !folded.is_empty() {
+            out.push(folded)
+            prev_space = false
+        } else if cp < 128 && std.text.is_ascii_alnum(cp.to_u8()) {
+            out.push_byte(std.text.ascii_lower(cp.to_u8()))
+            prev_space = false
+        } else if !prev_space {
+            out.push_byte(' ')
+            prev_space = true
+        }
+    }
+    out.trim()
+}
+
+/// Slugifies an unknown biomarker name into `custom.<slug>`.
+priv fn slugify_custom_id(raw: str) -> str {
+    let key = normalize_key(raw)
+    if key.is_empty() { "custom.unknown" } else { "custom.${key.replace(" ", "_")}" }
+}
+
+/// Canonicalizes clinical unit strings (folding Greek micro signs, UTF-8 superscripts, spacing, case, OCR typos, and synonyms).
+/// Idempotent and valence-preserving (`mEq/L` stays `"meq/l"` so divalent Ca2+/Mg2+ never collide with `mmol/L`).
+priv fn normalize_unit(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let starts_upper_g = trimmed.byte(0) == 'G'
+    let u = ""
+    let in_sup = false
+    for ch in trimmed.chars() {
+        let cp: u32 = ch
+        if cp == 0x20 || cp == 0x09 || cp == 0x0d || cp == 0x0a || cp == 0x00a0 ||
+           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff {
+            in_sup = false
+            continue
+        }
+        let sup: u8 = match cp {
+            0x2070 => '0'
+            0x00b9 => '1'
+            0x00b2 => '2'
+            0x00b3 => '3'
+            0x2074 => '4'
+            0x2075 => '5'
+            0x2076 => '6'
+            0x2077 => '7'
+            0x2078 => '8'
+            0x2079 => '9'
+            0x207b => '-'
+            0x207a => '+'
+            _ => 0u8
+        }
+        if sup != 0u8 {
+            if !in_sup {
+                if !u.is_empty() && u.byte(u.len() - 1) != '^' {
+                    u.push_byte('^')
+                }
+                in_sup = true
+            }
+            if sup != '+' {
+                u.push_byte(sup)
+            }
+            continue
+        }
+        in_sup = false
+        if cp < 128 {
+            u.push_byte(std.text.ascii_lower(cp.to_u8()))
+        } else {
+            match cp {
+                0x00b5 | 0x03bc | 0x039c => u.push_byte('u')
+                0x00d7 | 0x2715 => u.push_byte('x')
+                0x00b7 | 0x22c5 | 0x2022 => u.push_byte('*')
+                0x2044 | 0x2215 => u.push_byte('/')
+                0x2212 | 0x2013 | 0x2014 => u.push_byte('-')
+                0x03ba | 0x039a => u.push_byte('k')
+                0x2113 => u.push_byte('l')
+                _ => u.push_scalar(cp)
+            }
+        }
+    }
+    if u.is_empty() {
+        return ""
+    }
+
+    // Fold SI dot-inverse exponents (e.g. mmol·L⁻¹ -> mmol/l, 10⁹·L⁻¹ -> 10^9/l) and ASCII micro spellings
+    if u.contains("^-1") {
+        for d in ["l", "ul", "nl", "pl", "dl", "ml", "mol", "min"] {
+            u = u.replace("*$d^-1", "/$d").replace(".$d^-1", "/$d")
+        }
+    }
+    if u.contains("mc") {
+        u = u.replace("mcg/", "ug/").replace("mcmol/", "umol/").replace("mciu/", "uiu/")
+             .replace("mcu/", "uu/").replace("mckat/", "ukat/").replace("/mcl", "/ul")
+    }
+
+    // Recover common Vision/PDF OCR confusions of trailing 'l'/'L' as '1' or 'i'
+    let n = u.len()
+    if n >= 3 && (u.byte(n - 1) == '1' || u.byte(n - 1) == 'i') {
+        let prev = u.byte(n - 2)
+        if prev == '/' || (u.byte(n - 3) == '/' && (prev == 'd' || prev == 'm' || prev == 'u' || prev == 'n' || prev == 'p')) {
+            u = "${u[0..n - 1]}l"
+        }
+    }
+
+    // Strip leading multiplication prefix before 10^ / 10e / 10* (e.g. x10^3/ul, ×10³/µL, *10^9/l)
+    if (u.starts_with("x10") || u.starts_with("*10")) && u.len() > 3 &&
+       (u.byte(3) == '^' || u.byte(3) == 'e' || u.byte(3) == '*') {
+        u = u[1..u.len()].clone()
+    }
+
+    // Renal eGFR BSA-indexed filtration units (do NOT fold bare non-indexed "ml/min" Cockcroft-Gault CrCl)
+    if u.starts_with("ml/min") {
+        let egfr = u.replace("ml/minper", "ml/min/").replace("1,73", "1.73")
+        if egfr == "ml/min/1.73" || egfr == "ml/min/1.73m2" || egfr == "ml/min/1.73m^2" ||
+           egfr == "ml/min/1.73qm" || egfr == "ml/min/1.73sqm" {
+            return "ml/min/1.73m2"
+        }
+    }
+
+    let canon = match u {
+        // D-Dimer Fibrinogen Equivalent Unit (FEU) and D-Dimer Unit (DDU / LOINC D-DU, ~2x FEU)
+        "mg/lfeu" | "ug/mlfeu" | "mg/lf-eu" | "ug/mlf-eu" => "mg/lfeu"
+        "ug/lfeu" | "ng/mlfeu" | "ug/lf-eu" | "ng/mlf-eu" => "ng/mlfeu"
+        "mg/dlfeu" | "mg/dlf-eu" => "mg/dlfeu"
+        "mg/lddu" | "ug/mlddu" | "mg/ld-du" | "ug/mld-du" => "mg/lddu"
+        "ug/lddu" | "ng/mlddu" | "ug/ld-du" | "ng/mld-du" => "ng/mlddu"
+        "ng/dlddu" | "ng/dld-du" => "ng/dlddu"
+        // German SYNLAB catalytic enzyme units: 1 umol/(L*s) == 1 ukat/L == 60 U/L
+        "umol/ls" | "umol/(l*s)" | "umol/(l.s)" | "umol/(ls)" | "umol/l*s" | "umol/l.s" | "umol/s*l" | "umol/(s*l)" | "umol/l/s" | "umol/s/l" => "ukat/l"
+        "nmol/ls" | "nmol/(l*s)" | "nmol/(l.s)" | "nmol/(ls)" | "nmol/l*s" | "nmol/l.s" | "nmol/s*l" | "nmol/(s*l)" | "nmol/l/s" | "nmol/s/l" => "nkat/l"
+        // CBC cell count scales (10^3/uL, 10^9/L == 1/nL, 10^6/uL, 10^12/L == 1/pL, raw /uL)
+        "10^3/ul" | "k/ul" | "10e3/ul" | "10*3/ul" | "10**3/ul" | "thou/ul" | "thous/ul" | "thousand/ul" | "thousands/ul" |
+        "10^3/mm3" | "10^3/mm^3" | "10e3/mm3" | "10e3/mm^3" | "k/mm3" | "k/mm^3" | "tsd/ul" | "tsd./ul" |
+        "103/ul" | "x103/ul" | "x103/gl" | "x103/ijl" => "10^3/ul"
+        "10^9/l" | "10e9/l" | "10*9/l" | "10**9/l" | "giga/l" | "gpt/l" | "/nl" | "1/nl" | "nl^-1" => "10^9/l"
+        "10^6/ul" | "m/ul" | "10e6/ul" | "10*6/ul" | "10**6/ul" | "mill/ul" | "million/ul" | "millions/ul" |
+        "10^6/mm3" | "10^6/mm^3" | "10e6/mm3" | "10e6/mm^3" | "m/mm3" | "m/mm^3" | "mio/ul" | "mio./ul" |
+        "106/ul" | "x106/ul" | "x106/gl" | "x106/ijl" => "10^6/ul"
+        "10^12/l" | "10e12/l" | "10*12/l" | "10**12/l" | "tera/l" | "tpt/l" | "t/l" | "/pl" | "1/pl" | "pl^-1" => "10^12/l"
+        "/ul" | "1/ul" | "ul^-1" | "cells/ul" | "cell/ul" | "/mm3" | "/mm^3" | "cells/mm3" | "cells/mm^3" |
+        "/gl" | "/ijl" | "fpl" | "lul" => "/ul"
+        // Bioactivity & catalytic activity (1 IU/L == 1 U/L == 1 mIU/mL == 1000 mIU/L == 1000 uIU/mL)
+        "iu/l" | "u/l" | "miu/ml" | "mu/ml" | "mlu/ml" => "u/l"
+        "iu/ml" | "u/ml" => "iu/ml"
+        "uiu/ml" | "uu/ml" => "uiu/ml"
+        "miu/l" | "mu/l" | "mlu/l" | "m/u/" | "m/u/l" => "miu/l"
+        // Electrolyte equivalents, HbA1c IFCC, exact metric mass identities, and percentages
+        "meq/l" | "mval/l" => "meq/l"
+        "mmol/mol" | "mmol/molhb" | "mmol/molhba" => "mmol/mol"
+        "mg%" | "mg/100ml" => "mg/dl"
+        "g%" | "g/100ml" => "g/dl"
+        "ug/ml" => "mg/l"
+        "ug/l" => "ng/ml"
+        "ng/l" => "pg/ml"
+        "vol%" | "vol.%" | "vol-%" => "vol%"
+        "percent" | "pct" => "%"
+        _ => u
+    }
+    // Preserve leading uppercase 'G' on "G/l" ("G/L", "G / L", "G·L⁻¹") so CBC Giga/L and mass g/L stay distinguishable
+    if canon == "g/l" && starts_upper_g { "G/l" } else { canon }
+}
+
+/// Returns grams per liter (`g/L`) for any canonical metric mass-per-volume unit.
+priv fn mass_conc_g_per_l(norm_unit: str) -> Option<f64> {
+    match norm_unit {
+        "g/dl" => .Some(10.0)
+        "g/l" | "G/l" => .Some(1.0)
+        "mg/dl" => .Some(0.01)
+        "mg/l" => .Some(0.001)
+        "ug/dl" => .Some(0.00001)
+        "ng/ml" => .Some(0.000001)
+        "ng/dl" => .Some(0.00000001)
+        "pg/ml" => .Some(0.000000001)
+        "pg/dl" => .Some(0.00000000001)
+        _ => .None
+    }
+}
+
+/// Returns moles per liter (`mol/L`) for any canonical SI molar-per-volume unit.
+priv fn molar_conc_mol_per_l(norm_unit: str) -> Option<f64> {
+    match norm_unit {
+        "mol/l" => .Some(1.0)
+        "mmol/l" => .Some(0.001)
+        "umol/l" => .Some(0.000001)
+        "nmol/l" => .Some(0.000000001)
+        "pmol/l" => .Some(0.000000000001)
+        _ => .None
+    }
+}
+
+/// Returns `IU/L` (`U/L`) equivalent for bioactivity/enzyme concentration units.
+priv fn iu_conc_per_l(norm_unit: str) -> Option<f64> {
+    match norm_unit {
+        "uiu/ml" | "miu/l" => .Some(0.001)
+        "u/l" => .Some(1.0)
+        "iu/ml" => .Some(1000.0)
+        _ => .None
+    }
+}
+
+/// Returns true if `tok` normalizes to a recognized clinical laboratory unit token.
+priv fn is_known_unit_token(tok: str) -> bool {
+    let u = normalize_unit(tok)
+    mass_conc_g_per_l(u).is_some() || molar_conc_mol_per_l(u).is_some() || iu_conc_per_l(u).is_some() ||
+    match u {
+        "meq/l" | "ukat/l" | "nkat/l" |
+        "mg/lfeu" | "ng/mlfeu" | "mg/dlfeu" | "mg/lddu" | "ng/mlddu" | "ng/dlddu" |
+        "10^3/ul" | "10^6/ul" | "10^9/l" | "10^12/l" | "/ul" |
+        "%" | "vol%" | "l/l" | "v/v" | "fraction" |
+        "fl" | "pg" | "fmol" | "mmol/mol" | "ml/min/1.73m2" => true
+        _ => false
+    }
+}
+
+priv fn us_to_si(spec: MarkerSpec, us_val: f64) -> f64 {
+    us_val * spec.us_to_si_scale + spec.us_to_si_offset
+}
+
+priv fn si_to_us(spec: MarkerSpec, si_val: f64) -> f64 {
+    (si_val - spec.us_to_si_offset) / spec.us_to_si_scale
+}
+
+priv fn value_in_units(spec: MarkerSpec, us_val: f64, units: UnitSystem) -> f64 {
+    match units {
+        .Us => us_val
+        .Si => us_to_si(spec, us_val)
+    }
+}
+
+priv fn unit_label(spec: MarkerSpec, units: UnitSystem) -> str {
+    match units {
+        .Us => spec.us_unit.clone()
+        .Si => spec.si_unit.clone()
+    }
+}
+
+priv fn decimals_for_units(spec: MarkerSpec, units: UnitSystem) -> u64 {
+    match units {
+        .Us => spec.decimals
+        .Si => {
+            if spec.id == "hba1c" { 0u64 }
+            else if spec.us_to_si_scale < 0.1 { spec.decimals + 2u64 }
+            else if spec.us_to_si_scale < 0.5 { spec.decimals + 1u64 }
+            else if spec.us_to_si_scale > 10.0 && spec.decimals > 1u64 { 1u64 }
+            else { spec.decimals }
+        }
+    }
+}
+
+/// Converts a value reported in `raw_unit` into `spec`'s canonical US Conventional unit.
+priv fn convert_to_us(spec: MarkerSpec, val: f64, raw_unit: str) -> f64 fails { AppError } {
+    if raw_unit.trim().is_empty() {
+        return val
+    }
+    let norm = normalize_unit(raw_unit)
+    let us_norm = normalize_unit(spec.us_unit)
+    let si_norm = normalize_unit(spec.si_unit)
+    if !norm.is_empty() {
+        if norm == us_norm { return val }
+        if norm == si_norm { return si_to_us(spec, val) }
+    }
+
+    // Analyte-specific third-units: electrolyte valence (monovalent vs divalent Ca2+/Mg2+),
+    // Fe-monomer Hb/MCHC/MCH, D-Dimer FEU vs DDU (~2x), and single-dimension mass<->molar bridges
+    let specific: Option<f64> = match spec.id {
+        "sodium" | "potassium" | "chloride" | "co2" if norm == "meq/l" => .Some(val)
+        "calcium" | "magnesium" if norm == "meq/l" => .Some(si_to_us(spec, val * 0.5))
+        "hematocrit" => match norm {
+            "vol%" => .Some(val)
+            "v/v" | "fraction" => .Some(val * 100.0)
+            _ => .None
+        }
+        "hemoglobin" | "mchc" if norm == "mmol/l" => .Some(val * 1.6113)
+        "mch" if norm == "fmol" => .Some(val * 16.113)
+        "lp_a" => match mass_conc_g_per_l(norm) { .Some(g) => .Some(val * g * 240.0), .None => .None }
+        "homocysteine" => match mass_conc_g_per_l(norm) { .Some(g) => .Some(val * g * 7397.0), .None => .None }
+        "shbg" => match mass_conc_g_per_l(norm) { .Some(g) => .Some(val * g * 8896.0), .None => .None }
+        "ferritin" => match norm {
+            "pmol/l" => .Some(val / 2.247)
+            "nmol/l" => .Some((val * 1000.0) / 2.247)
+            _ => .None
+        }
+        "cystatin_c" if norm == "nmol/l" => .Some(val / 74.9)
+        "hscrp" if norm == "nmol/l" => .Some(val / 9.524)
+        "d_dimer" => match norm {
+            "mg/lfeu" => .Some(val)
+            "ng/mlfeu" => .Some(val * 0.001)
+            "mg/dlfeu" => .Some(val * 10.0)
+            "mg/lddu" => .Some(val * 2.0)
+            "ng/mlddu" => .Some(val * 0.002)
+            "ng/dlddu" => .Some(val * 0.00002)
+            _ => .None
+        }
+        _ => .None
+    }
+    if specific is .Some(v) {
+        return v
+    }
+
+    // CBC cell counts (including uppercase G/L Giga/L vs lowercase g/L) and hepatic katals (1 ukat/L = 60 U/L)
+    if us_norm == "10^3/ul" {
+        if norm == "10^9/l" || norm == "G/l" { return val }
+        if norm == "/ul" { return val / 1000.0 }
+    } else if us_norm == "10^6/ul" {
+        if norm == "10^12/l" { return val }
+        if norm == "/ul" { return val / 1000000.0 }
+    } else if spec.panel is .Hepatic && us_norm == "u/l" {
+        if norm == "ukat/l" { return val * 60.0 }
+        if norm == "nkat/l" { return val * 0.06 }
+    }
+
+    // Universal IU, metric mass, and SI molar prefix ladders
+    if iu_conc_per_l(norm) is .Some(in_iu) {
+        if iu_conc_per_l(us_norm) is .Some(us_iu) { return val * (in_iu / us_iu) }
+        if iu_conc_per_l(si_norm) is .Some(si_iu) { return si_to_us(spec, val * (in_iu / si_iu)) }
+    }
+    if mass_conc_g_per_l(norm) is .Some(in_g) {
+        if mass_conc_g_per_l(us_norm) is .Some(us_g) { return val * (in_g / us_g) }
+        if mass_conc_g_per_l(si_norm) is .Some(si_g) { return si_to_us(spec, val * (in_g / si_g)) }
+    }
+    if molar_conc_mol_per_l(norm) is .Some(in_mol) {
+        if molar_conc_mol_per_l(us_norm) is .Some(us_mol) { return val * (in_mol / us_mol) }
+        if molar_conc_mol_per_l(si_norm) is .Some(si_mol) { return si_to_us(spec, val * (in_mol / si_mol)) }
+    }
+
+    fail AppError {
+        message: "unsupported unit '$raw_unit' for ${spec.name} (expected ${spec.us_unit} or ${spec.si_unit})",
+    }
+}
+
+priv fn convert_marker_pair(query: str, val: f64, from_unit: str) -> ConvertedPair fails { AppError } {
+    let .Some(spec) = resolve_marker(query) else {
+        fail AppError { message: "unknown biomarker '$query' (run 'bloodwork markers' to see supported IDs and aliases)" }
+    }
+    let us_val = convert_to_us(spec, val, from_unit)?
+    ConvertedPair {
+        marker_id: spec.id.clone(),
+        display_name: spec.name.clone(),
+        us_value: us_val,
+        us_unit: spec.us_unit.clone(),
+        si_value: us_to_si(spec, us_val),
+        si_unit: spec.si_unit.clone(),
+        decimals: spec.decimals,
+    }
+}
+
+priv fn make_custom_spec(raw_name: str, raw_unit: str) -> MarkerSpec {
+    let clean_name = raw_name.trim()
+    let clean_unit = raw_unit.trim()
+    MarkerSpec {
+        id: slugify_custom_id(clean_name),
+        name: if clean_name.is_empty() { "Unknown Biomarker" } else { clean_name },
+        panel: .Custom,
+        us_unit: clean_unit.clone(),
+        si_unit: clean_unit,
+        sanity_min_us: -1000000.0,
+        sanity_max_us: 1000000000.0,
+        decimals: 2u64,
+    }
+}
+
+priv fn has_any(hay: str, needles: [str]) -> bool {
+    for n in needles {
+        if hay.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_excluded_query(raw_name: str, key: str, padded: str) -> bool {
+    if (try raw_name.find(":")).ok() is .Some(idx) &&
+       !normalize_key(raw_name[0..idx]).is_empty() && !normalize_key(raw_name[idx + 1..raw_name.len()]).is_empty() {
+        return true
+    }
+    let folded = raw_name.replace("\u{2215}", "/").replace("\u{2044}", "/")
+    if folded.contains("/") {
+        let s = std.text.ascii_lower_str(folded.trim()).replace(" ", "")
+        for suf in ["(serum/plasma)", "(plasma/serum)", "serum/plasma", "plasma/serum"] {
+            if s.ends_with(suf) && s.len() > suf.len() {
+                s = s[0..s.len() - suf.len()].clone()
+                break
+            }
+        }
+        for ok in [
+            "lc-ms/ms", "lc/ms/ms", "lc/ms", "d2/d3", "d3/d2",
+            "sgot/ast", "ast/sgot", "asat/got", "got/asat", "got/ast", "ast/got", "ast/asat", "asat/ast",
+            "sgpt/alt", "alt/sgpt", "alat/gpt", "gpt/alat", "gpt/alt", "alt/gpt", "alt/alat", "alat/alt",
+        ] {
+            s = s.replace(ok, "")
+        }
+        if s.contains("/") {
+            return true
+        }
+    }
+    if key.starts_with("non hdl") || key.starts_with("nonhdl") || key.starts_with("vldl") ||
+       key.starts_with("oxidiertes") || key.starts_with("oxidized") || key.starts_with("mittlere") ||
+       (padded.contains(" index ") && !key.contains("omega")) {
+        return true
+    }
+    has_any(padded, [
+        " ratio ", " ratios ", " quotient ", " quot ",
+        "antibod", "antikoerper", " trab ", "receptor", "rezeptor",
+        " urine ", " urinary ", " urin ", "spontanurin", "sammelurin", " u ",
+        " 24h ", " 24 hr ", " 24 hour ", "saliv", "speichel",
+        " stool ", " fecal ", " csf ", " clearance ",
+    ])
+}
+
+priv fn marker_has_analyte_conflict(spec: MarkerSpec, key: str, padded: str) -> bool {
+    if !(spec.panel is .Cbc) && spec.id != "omega3_index" && spec.id != "hba1c" &&
+       has_any(padded, [" rbc ", "red cell", "red blood cell", "erythro", "intraery"]) {
+        return true
+    }
+    if spec.id != "free_t4" && spec.id != "free_t3" && spec.id != "free_testosterone" &&
+       has_any(padded, [" free ", " frei ", "freies", " freier ", "unbound"]) {
+        return true
+    }
+    match spec.id {
+        "tc" => has_any(key, ["ldl", "hdl", "vldl", "lp a", "lipoprotein"])
+        "lp_a" => key.contains("chol") || padded.contains(" c ")
+        "hemoglobin" => has_any(padded, ["a1c", "glyc", "corpuscular", " plasma ", " serum "])
+        "iron" => has_any(padded, ["bind", "sat", "tibc", " uibc "])
+        "tibc" => has_any(padded, ["unsat", " uibc ", "freie", "ungesaett"])
+        "insulin" => has_any(padded, [
+            "growth", "like", " igf ", "postprand", "non fasting", "nonfasting", "not fasting",
+            "not fasted", "unfasted", "hour", " hr ", " min ", " 1h ", " 2h ", " 3h ",
+            " 1 h ", " 2 h ", " 3 h ", "ogtt", "random", "stimulated",
+        ])
+        "glucose" => has_any(padded, [
+            "postprand", "ogtt", "challenge", "tolerance", "hour", " hr ",
+            " 1h ", " 2h ", " 3h ", " 1 h ", " 2 h ", " 3 h ",
+        ])
+        "testosterone" => has_any(key, ["dihydro", "bioavail", "weakly", "bind", "globulin", "shbg"])
+        "free_testosterone" => has_any(key, ["weakly", "bioavail", "direct"])
+        "hdl" => has_any(key, ["non hdl", "nonhdl"])
+        "uric_acid" => key.contains("harnstoff")
+        "urea" => has_any(padded, ["nitrogen", "stickstoff", " bun "])
+        "vit_d" => has_any(key, ["1 25", "125", "dihydroxy", "calcitriol"]) || (padded.contains(" d2 ") != padded.contains(" d3 "))
+        "calcium" => has_any(key, ["ioniz", "ionis"])
+        "albumin" => has_any(key, ["micro", "mikro", "globulin"])
+        "bilirubin" => has_any(key, ["direct", "direkt", "conj"])
+        "d_dimer" => has_any(padded, [" ddu ", " d du "])
+        "cortisol" => has_any(padded, [
+            " pm ", " p m ", "afternoon", "nachmittag", "evening", "abend",
+            "midnight", "mitternacht", "night", "late", "dexa",
+        ])
+        "prolactin" => has_any(padded, ["macro", "makro", "monomer", " peg "])
+        _ => false
+    }
+}
+
+priv fn prefix_match_len(key: str, cand: str) -> u64 {
+    let ak = normalize_key(cand)
+    if ak.len() < 4 || key.len() <= ak.len() || !key.starts_with(ak) || key.byte(ak.len()) != ' ' {
+        return 0
+    }
+    for i in (ak.len() + 1)..key.len() {
+        if key.byte(i - 1) == ' ' && std.text.is_ascii_digit(key.byte(i)) {
+            return 0
+        }
+    }
+    ak.len()
+}
+
+/// Resolves a biomarker ID, clinical name, or vendor alias to its canonical `MarkerSpec`.
+priv fn resolve_marker(raw_name: str) -> Option<MarkerSpec> {
+    let key = normalize_key(raw_name)
+    let padded = " $key "
+    if key.is_empty() || is_excluded_query(raw_name, key, padded) {
+        return .None
+    }
+    let pct_only = raw_name.contains("%") || key.contains("relativ") ||
+        has_any(padded, [" percent ", " percentage ", " pct "])
+
+    let best_spec: Option<MarkerSpec> = .None
+    let best_len: u64 = 0
+    for spec in move builtin_markers() {
+        if pct_only && spec.us_unit != "%" {
+            continue
+        }
+        let exact = normalize_key(spec.id) == key || normalize_key(spec.name) == key ||
+            for alias in spec.aliases {
+                if normalize_key(alias) == key { break true }
+            } else {
+                false
+            }
+        if exact {
+            return .Some(spec)
+        }
+        let len = prefix_match_len(key, spec.name)
+        for alias in spec.aliases {
+            let alen = prefix_match_len(key, alias)
+            if alen > len {
+                len = alen
+            }
+        }
+        if len > best_len && !marker_has_analyte_conflict(spec, key, padded) {
+            best_len = len
+            best_spec = .Some(spec)
+        }
+    }
+    best_spec
+}
+
+priv fn find_marker_by_id(marker_id: str) -> Option<MarkerSpec> {
+    for spec in move builtin_markers() {
+        if spec.id == marker_id {
+            return .Some(spec)
+        }
+    }
+    .None
+}
+
+/// Built-in canonical registry of 67 high-frequency blood biomarkers across 8 physiological systems.
+priv fn builtin_markers() -> Vec<MarkerSpec> {
+    [
+        // 1. Lipids & Lipoproteins
+        MarkerSpec {
+            id: "apob", name: "ApoB", panel: .Lipids, us_unit: "mg/dL", si_unit: "g/L", us_to_si_scale: 0.01, decimals: 0,
+            ref_high_us: .Some(90.0), opt_low_us: .Some(35.0), opt_high_us: .Some(70.0), sanity_min_us: 10.0, sanity_max_us: 400.0,
+            aliases: ["apolipoprotein b", "apolipoprotein b 100", "apolipoprotein b 10j", "apo b"],
+        },
+        MarkerSpec {
+            id: "apoa1", name: "ApoA1", panel: .Lipids, us_unit: "mg/dL", si_unit: "g/L", us_to_si_scale: 0.01, decimals: 0,
+            ref_low_us: .Some(110.0), ref_high_us: .Some(205.0), opt_low_us: .Some(130.0), opt_high_us: .Some(205.0), sanity_min_us: 20.0, sanity_max_us: 400.0,
+            aliases: ["apolipoprotein a1", "apolipoprotein a 1", "apolipoprotein a 1 10j", "apolipoprotein a i", "apo a1", "apo a i"],
+        },
+        MarkerSpec {
+            id: "lp_a", name: "Lp(a)", panel: .Lipids, us_unit: "nmol/L", si_unit: "nmol/L", decimals: 0,
+            ref_high_us: .Some(75.0), opt_high_us: .Some(30.0), sanity_min_us: 0.0, sanity_max_us: 1000.0,
+            aliases: ["lipoprotein a", "lp a", "lpa"],
+        },
+        MarkerSpec {
+            id: "tc", name: "Total Cholesterol", panel: .Lipids, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 38.67, decimals: 0,
+            ref_low_us: .Some(125.0), ref_high_us: .Some(200.0), opt_low_us: .Some(130.0), opt_high_us: .Some(190.0), sanity_min_us: 40.0, sanity_max_us: 800.0,
+            aliases: ["cholesterol total", "cholesterol", "total chol", "chol", "cholesterin", "gesamtcholesterin"],
+        },
+        MarkerSpec {
+            id: "ldl", name: "LDL-C", panel: .Lipids, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 38.67, decimals: 0,
+            ref_high_us: .Some(100.0), opt_high_us: .Some(70.0), sanity_min_us: 5.0, sanity_max_us: 600.0,
+            aliases: ["ldl cholesterol", "ldl chol", "ldl c", "ldl chol calc", "ldl direct", "ldl cholesterin", "ldl chol homogen", "cholesterol ldl", "cholesterin ldl"],
+        },
+        MarkerSpec {
+            id: "hdl", name: "HDL-C", panel: .Lipids, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 38.67, decimals: 0,
+            ref_low_us: .Some(40.0), ref_high_us: .Some(100.0), opt_low_us: .Some(50.0), opt_high_us: .Some(95.0), sanity_min_us: 5.0, sanity_max_us: 200.0,
+            aliases: ["hdl cholesterol", "hdl chol", "hdl c", "hdl cholesterin", "cholesterol hdl", "cholesterin hdl"],
+        },
+        MarkerSpec {
+            id: "trig", name: "Triglycerides", panel: .Lipids, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 88.57, decimals: 0,
+            ref_high_us: .Some(150.0), opt_high_us: .Some(80.0), sanity_min_us: 10.0, sanity_max_us: 3000.0,
+            aliases: ["triglyceride", "trigs", "tg", "triglyzeride", "neutralfette"],
+        },
+
+        // 2. Metabolic & Glycemic
+        MarkerSpec {
+            id: "glucose", name: "Glucose", panel: .Metabolic, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 18.018, decimals: 0,
+            ref_low_us: .Some(65.0), ref_high_us: .Some(99.0), opt_low_us: .Some(72.0), opt_high_us: .Some(88.0), sanity_min_us: 20.0, sanity_max_us: 1200.0,
+            aliases: ["fasting glucose", "glucose fasting", "glucose serum", "blood glucose", "glu", "glukose", "glukose nf", "glukose nf nue", "blutzucker"],
+        },
+        // Official IFCC-NGSP Master Equation (Hoelzel et al., Clin Chem 2004;50:166-174): NGSP (%) = 0.09148 * IFCC (mmol/mol) + 2.152
+        MarkerSpec {
+            id: "hba1c", name: "HbA1c", panel: .Metabolic, us_unit: "%", si_unit: "mmol/mol",
+            us_to_si_scale: 1.0 / 0.09148, us_to_si_offset: -2.152 / 0.09148,
+            ref_low_us: .Some(4.0), ref_high_us: .Some(5.6), opt_low_us: .Some(4.6), opt_high_us: .Some(5.3), sanity_min_us: 2.5, sanity_max_us: 22.0,
+            aliases: ["hemoglobin a1c", "a1c", "glycated hemoglobin", "glycosylated hemoglobin", "hba1c ngsp", "hba1c ifcc", "hbaic", "hbaic ifcc"],
+        },
+        MarkerSpec {
+            id: "insulin", name: "Fasting Insulin", panel: .Metabolic, us_unit: "uIU/mL", si_unit: "pmol/L", us_to_si_scale: 6.945,
+            ref_low_us: .Some(2.0), ref_high_us: .Some(19.6), opt_low_us: .Some(2.0), opt_high_us: .Some(6.0), sanity_min_us: 0.2, sanity_max_us: 300.0,
+            aliases: ["insulin", "insulin fasting", "serum insulin"],
+        },
+        MarkerSpec {
+            id: "uric_acid", name: "Uric Acid", panel: .Metabolic, us_unit: "mg/dL", si_unit: "umol/L", us_to_si_scale: 59.48,
+            ref_low_us: .Some(3.5), ref_high_us: .Some(7.2), opt_low_us: .Some(3.5), opt_high_us: .Some(5.5), sanity_min_us: 0.5, sanity_max_us: 25.0,
+            aliases: ["urate", "uric acid serum", "harnsaeure"],
+        },
+
+        // 3. Renal & Electrolytes
+        MarkerSpec {
+            id: "creatinine", name: "Creatinine", panel: .Renal, us_unit: "mg/dL", si_unit: "umol/L", us_to_si_scale: 88.42, decimals: 2,
+            ref_low_us: .Some(0.70), ref_high_us: .Some(1.30), opt_low_us: .Some(0.75), opt_high_us: .Some(1.15), sanity_min_us: 0.1, sanity_max_us: 25.0,
+            aliases: ["creatinine serum", "serum creatinine", "creat", "kreatinin", "kreatinin jaffe"],
+        },
+        MarkerSpec {
+            id: "cystatin_c", name: "Cystatin C", panel: .Renal, us_unit: "mg/L", si_unit: "mg/L", decimals: 2,
+            ref_low_us: .Some(0.55), ref_high_us: .Some(1.05), opt_low_us: .Some(0.55), opt_high_us: .Some(0.90), sanity_min_us: 0.1, sanity_max_us: 10.0,
+            aliases: ["cystatin c serum"],
+        },
+        MarkerSpec {
+            id: "bun", name: "BUN", panel: .Renal, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 2.8014, decimals: 0,
+            ref_low_us: .Some(7.0), ref_high_us: .Some(20.0), opt_low_us: .Some(9.0), opt_high_us: .Some(17.0), sanity_min_us: 1.0, sanity_max_us: 200.0,
+            aliases: ["urea nitrogen", "blood urea nitrogen", "urea nitrogen bun", "harnstoff stickstoff", "harnstoff n"],
+        },
+        MarkerSpec {
+            id: "egfr", name: "eGFR", panel: .Renal, us_unit: "mL/min/1.73m2", si_unit: "mL/min/1.73m2", decimals: 0,
+            ref_low_us: .Some(60.0), opt_low_us: .Some(90.0), sanity_min_us: 2.0, sanity_max_us: 200.0,
+            aliases: ["egfr ckd epi", "glomerular filtration rate", "gfr estimated", "errechnete gfr"],
+        },
+        MarkerSpec {
+            id: "sodium", name: "Sodium", panel: .Renal, us_unit: "mmol/L", si_unit: "mmol/L", decimals: 0,
+            ref_low_us: .Some(135.0), ref_high_us: .Some(145.0), opt_low_us: .Some(137.0), opt_high_us: .Some(143.0), sanity_min_us: 100.0, sanity_max_us: 190.0,
+            aliases: ["na", "sodium serum", "natrium"],
+        },
+        MarkerSpec {
+            id: "potassium", name: "Potassium", panel: .Renal, us_unit: "mmol/L", si_unit: "mmol/L",
+            ref_low_us: .Some(3.5), ref_high_us: .Some(5.2), opt_low_us: .Some(3.8), opt_high_us: .Some(4.8), sanity_min_us: 1.5, sanity_max_us: 10.0,
+            aliases: ["k", "potassium serum", "kalium"],
+        },
+        MarkerSpec {
+            id: "chloride", name: "Chloride", panel: .Renal, us_unit: "mmol/L", si_unit: "mmol/L", decimals: 0,
+            ref_low_us: .Some(96.0), ref_high_us: .Some(106.0), opt_low_us: .Some(98.0), opt_high_us: .Some(104.0), sanity_min_us: 60.0, sanity_max_us: 150.0,
+            aliases: ["cl", "chloride serum", "chlorid"],
+        },
+        MarkerSpec {
+            id: "co2", name: "CO2 (Bicarbonate)", panel: .Renal, us_unit: "mmol/L", si_unit: "mmol/L", decimals: 0,
+            ref_low_us: .Some(20.0), ref_high_us: .Some(29.0), opt_low_us: .Some(22.0), opt_high_us: .Some(27.0), sanity_min_us: 5.0, sanity_max_us: 60.0,
+            aliases: ["carbon dioxide", "carbon dioxide total", "bicarbonate", "hco3"],
+        },
+        MarkerSpec {
+            id: "calcium", name: "Calcium", panel: .Renal, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 4.008,
+            ref_low_us: .Some(8.6), ref_high_us: .Some(10.3), opt_low_us: .Some(9.0), opt_high_us: .Some(10.0), sanity_min_us: 4.0, sanity_max_us: 20.0,
+            aliases: ["calcium serum", "ca", "kalzium"],
+        },
+        MarkerSpec {
+            id: "magnesium", name: "Magnesium", panel: .Renal, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 2.4305,
+            ref_low_us: .Some(1.7), ref_high_us: .Some(2.3), opt_low_us: .Some(1.9), opt_high_us: .Some(2.3), sanity_min_us: 0.5, sanity_max_us: 10.0,
+            aliases: ["magnesium serum", "mg"],
+        },
+
+        // 4. Hepatic (Liver)
+        MarkerSpec {
+            id: "alt", name: "ALT", panel: .Hepatic, us_unit: "U/L", si_unit: "U/L", decimals: 0,
+            ref_low_us: .Some(0.0), ref_high_us: .Some(44.0), opt_low_us: .Some(10.0), opt_high_us: .Some(25.0), sanity_min_us: 0.0, sanity_max_us: 5000.0,
+            aliases: ["alt sgpt", "sgpt alt", "alanine aminotransferase", "sgpt", "alat", "alat gpt", "gpt alat", "alt gpt", "gpt alt", "alt alat", "alat alt", "gpt"],
+        },
+        MarkerSpec {
+            id: "ast", name: "AST", panel: .Hepatic, us_unit: "U/L", si_unit: "U/L", decimals: 0,
+            ref_low_us: .Some(0.0), ref_high_us: .Some(40.0), opt_low_us: .Some(10.0), opt_high_us: .Some(25.0), sanity_min_us: 0.0, sanity_max_us: 5000.0,
+            aliases: ["ast sgot", "sgot ast", "aspartate aminotransferase", "sgot", "asat", "asat got", "got asat", "ast got", "got ast", "ast asat", "asat ast", "got"],
+        },
+        MarkerSpec {
+            id: "ggt", name: "GGT", panel: .Hepatic, us_unit: "U/L", si_unit: "U/L", decimals: 0,
+            ref_low_us: .Some(0.0), ref_high_us: .Some(60.0), opt_low_us: .Some(8.0), opt_high_us: .Some(25.0), sanity_min_us: 0.0, sanity_max_us: 3000.0,
+            aliases: ["gamma glutamyl transferase", "gamma gt", "y gt"],
+        },
+        MarkerSpec {
+            id: "alp", name: "Alkaline Phosphatase", panel: .Hepatic, us_unit: "U/L", si_unit: "U/L", decimals: 0,
+            ref_low_us: .Some(40.0), ref_high_us: .Some(129.0), opt_low_us: .Some(45.0), opt_high_us: .Some(100.0), sanity_min_us: 5.0, sanity_max_us: 2000.0,
+            aliases: ["alk phos", "alkaline phos", "alkal phosphatase", "alkalische phosphatase"],
+        },
+        MarkerSpec {
+            id: "bilirubin", name: "Total Bilirubin", panel: .Hepatic, us_unit: "mg/dL", si_unit: "umol/L", us_to_si_scale: 17.104,
+            ref_low_us: .Some(0.1), ref_high_us: .Some(1.2), opt_low_us: .Some(0.2), opt_high_us: .Some(1.1), sanity_min_us: 0.0, sanity_max_us: 40.0,
+            aliases: ["bilirubin total", "t bili", "bilirubin gesamt"],
+        },
+        MarkerSpec {
+            id: "albumin", name: "Albumin", panel: .Hepatic, us_unit: "g/dL", si_unit: "g/L", us_to_si_scale: 10.0,
+            ref_low_us: .Some(3.5), ref_high_us: .Some(5.2), opt_low_us: .Some(4.2), opt_high_us: .Some(5.0), sanity_min_us: 1.0, sanity_max_us: 8.0,
+            aliases: ["albumin serum"],
+        },
+        MarkerSpec {
+            id: "total_protein", name: "Total Protein", panel: .Hepatic, us_unit: "g/dL", si_unit: "g/L", us_to_si_scale: 10.0,
+            ref_low_us: .Some(6.0), ref_high_us: .Some(8.3), opt_low_us: .Some(6.4), opt_high_us: .Some(7.8), sanity_min_us: 2.0, sanity_max_us: 15.0,
+            aliases: ["protein total", "protein total serum", "gesamteiweiss", "gesamtprotein"],
+        },
+
+        // 5. Inflammation & CV Risk
+        MarkerSpec {
+            id: "hscrp", name: "hs-CRP", panel: .Inflammation, us_unit: "mg/L", si_unit: "mg/L", decimals: 2,
+            ref_high_us: .Some(3.0), opt_high_us: .Some(1.0), sanity_min_us: 0.0, sanity_max_us: 300.0,
+            aliases: ["c reactive protein cardiac", "c reactive protein high sensitivity", "high sensitivity crp", "hs crp", "cardiac crp", "crp high sensitivity", "crp hs", "c reakt protein hs", "hochsensitives crp"],
+        },
+        MarkerSpec {
+            id: "homocysteine", name: "Homocysteine", panel: .Inflammation, us_unit: "umol/L", si_unit: "umol/L",
+            ref_low_us: .Some(5.0), ref_high_us: .Some(15.0), opt_low_us: .Some(5.0), opt_high_us: .Some(9.0), sanity_min_us: 1.0, sanity_max_us: 150.0,
+            aliases: ["homocysteine plasma", "hcy", "homocystein", "homocystein nf"],
+        },
+
+        // 6. Complete Blood Count (CBC)
+        MarkerSpec {
+            id: "wbc", name: "WBC", panel: .Cbc, us_unit: "10^3/uL", si_unit: "10^9/L",
+            ref_low_us: .Some(3.4), ref_high_us: .Some(10.8), opt_low_us: .Some(4.0), opt_high_us: .Some(8.0), sanity_min_us: 0.2, sanity_max_us: 150.0,
+            aliases: ["white blood cell count", "white blood cells", "leukocytes", "leukozyten"],
+        },
+        MarkerSpec {
+            id: "rbc", name: "RBC", panel: .Cbc, us_unit: "10^6/uL", si_unit: "10^12/L", decimals: 2,
+            ref_low_us: .Some(4.14), ref_high_us: .Some(5.80), opt_low_us: .Some(4.30), opt_high_us: .Some(5.50), sanity_min_us: 1.0, sanity_max_us: 10.0,
+            aliases: ["red blood cell count", "red blood cells", "erythrocytes", "erythrozyten"],
+        },
+        MarkerSpec {
+            id: "hemoglobin", name: "Hemoglobin", panel: .Cbc, us_unit: "g/dL", si_unit: "g/L", us_to_si_scale: 10.0,
+            ref_low_us: .Some(13.0), ref_high_us: .Some(17.7), opt_low_us: .Some(13.5), opt_high_us: .Some(16.8), sanity_min_us: 3.0, sanity_max_us: 25.0,
+            aliases: ["hgb", "hb", "haemoglobin"],
+        },
+        MarkerSpec {
+            id: "hematocrit", name: "Hematocrit", panel: .Cbc, us_unit: "%", si_unit: "L/L", us_to_si_scale: 0.01,
+            ref_low_us: .Some(37.5), ref_high_us: .Some(51.0), opt_low_us: .Some(39.0), opt_high_us: .Some(49.0), sanity_min_us: 10.0, sanity_max_us: 75.0,
+            aliases: ["hct", "haematokrit"],
+        },
+        MarkerSpec {
+            id: "mcv", name: "MCV", panel: .Cbc, us_unit: "fL", si_unit: "fL",
+            ref_low_us: .Some(79.0), ref_high_us: .Some(97.0), opt_low_us: .Some(82.0), opt_high_us: .Some(93.0), sanity_min_us: 40.0, sanity_max_us: 150.0,
+            aliases: ["mean corpuscular volume"],
+        },
+        MarkerSpec {
+            id: "platelets", name: "Platelets", panel: .Cbc, us_unit: "10^3/uL", si_unit: "10^9/L", decimals: 0,
+            ref_low_us: .Some(150.0), ref_high_us: .Some(450.0), opt_low_us: .Some(175.0), opt_high_us: .Some(350.0), sanity_min_us: 5.0, sanity_max_us: 1500.0,
+            aliases: ["platelet count", "plt", "thrombocytes", "thrombozyten"],
+        },
+        MarkerSpec {
+            id: "neutrophils", name: "Neutrophils (Abs)", panel: .Cbc, us_unit: "10^3/uL", si_unit: "10^9/L", decimals: 2,
+            ref_low_us: .Some(1.4), ref_high_us: .Some(7.0), opt_low_us: .Some(1.8), opt_high_us: .Some(5.0), sanity_min_us: 0.0, sanity_max_us: 80.0,
+            aliases: ["neutrophils absolute", "neutrophils abs", "anc", "abs neutrophils", "neutrophile abs", "neutrophile absolut"],
+        },
+        MarkerSpec {
+            id: "lymphocytes", name: "Lymphocytes (Abs)", panel: .Cbc, us_unit: "10^3/uL", si_unit: "10^9/L", decimals: 2,
+            ref_low_us: .Some(0.7), ref_high_us: .Some(3.1), opt_low_us: .Some(1.0), opt_high_us: .Some(2.8), sanity_min_us: 0.0, sanity_max_us: 80.0,
+            aliases: ["lymphocytes absolute", "lymphocytes abs", "abs lymphocytes", "lymphozyten absolut", "lymphozyten abs"],
+        },
+
+        // 7. Vitamins, Iron & Nutrients
+        MarkerSpec {
+            id: "vit_d", name: "Vitamin D (25-OH)", panel: .Nutrients, us_unit: "ng/mL", si_unit: "nmol/L", us_to_si_scale: 2.496,
+            ref_low_us: .Some(30.0), ref_high_us: .Some(100.0), opt_low_us: .Some(40.0), opt_high_us: .Some(70.0), sanity_min_us: 2.0, sanity_max_us: 300.0,
+            aliases: ["vitamin d 25 hydroxy", "25 hydroxyvitamin d", "vitamin d", "25 oh vitamin d", "calcidiol", "vit d 25 oh"],
+        },
+        MarkerSpec {
+            id: "vit_b12", name: "Vitamin B12", panel: .Nutrients, us_unit: "pg/mL", si_unit: "pmol/L", us_to_si_scale: 0.7378, decimals: 0,
+            ref_low_us: .Some(232.0), ref_high_us: .Some(1245.0), opt_low_us: .Some(500.0), opt_high_us: .Some(1100.0), sanity_min_us: 30.0, sanity_max_us: 5000.0,
+            aliases: ["cobalamin", "b12", "vitamin b 12", "cyanocobalamin"],
+        },
+        MarkerSpec {
+            id: "folate", name: "Folate", panel: .Nutrients, us_unit: "ng/mL", si_unit: "nmol/L", us_to_si_scale: 2.266,
+            ref_low_us: .Some(4.0), ref_high_us: .Some(24.0), opt_low_us: .Some(8.0), opt_high_us: .Some(24.0), sanity_min_us: 0.5, sanity_max_us: 100.0,
+            aliases: ["folate serum", "folic acid", "folsaeure"],
+        },
+        MarkerSpec {
+            id: "ferritin", name: "Ferritin", panel: .Nutrients, us_unit: "ng/mL", si_unit: "ug/L", decimals: 0,
+            ref_low_us: .Some(30.0), ref_high_us: .Some(400.0), opt_low_us: .Some(50.0), opt_high_us: .Some(175.0), sanity_min_us: 1.0, sanity_max_us: 5000.0,
+            aliases: ["ferritin serum"],
+        },
+        MarkerSpec {
+            id: "iron", name: "Serum Iron", panel: .Nutrients, us_unit: "ug/dL", si_unit: "umol/L", us_to_si_scale: 0.1791, decimals: 0,
+            ref_low_us: .Some(38.0), ref_high_us: .Some(169.0), opt_low_us: .Some(60.0), opt_high_us: .Some(150.0), sanity_min_us: 5.0, sanity_max_us: 600.0,
+            aliases: ["iron", "iron serum", "iron total", "eisen"],
+        },
+        MarkerSpec {
+            id: "tibc", name: "TIBC", panel: .Nutrients, us_unit: "ug/dL", si_unit: "umol/L", us_to_si_scale: 0.1791, decimals: 0,
+            ref_low_us: .Some(250.0), ref_high_us: .Some(450.0), opt_low_us: .Some(260.0), opt_high_us: .Some(400.0), sanity_min_us: 50.0, sanity_max_us: 1000.0,
+            aliases: ["total iron binding capacity", "iron binding capacity", "totale eisenbindungskapazitaet", "ebk"],
+        },
+
+        // 8. Thyroid & Hormones (+ Extended Renal, Cardiac, CBC Indices & Specialty Hormones)
+        MarkerSpec {
+            id: "tsh", name: "TSH", panel: .Hormones, us_unit: "uIU/mL", si_unit: "mIU/L", decimals: 2,
+            ref_low_us: .Some(0.45), ref_high_us: .Some(4.50), opt_low_us: .Some(0.70), opt_high_us: .Some(2.20), sanity_min_us: 0.005, sanity_max_us: 150.0,
+            aliases: ["thyroid stimulating hormone", "thyrotropin", "tsh basal"],
+        },
+        MarkerSpec {
+            id: "free_t4", name: "Free T4", panel: .Hormones, us_unit: "ng/dL", si_unit: "pmol/L", us_to_si_scale: 12.87, decimals: 2,
+            ref_low_us: .Some(0.82), ref_high_us: .Some(1.77), opt_low_us: .Some(1.00), opt_high_us: .Some(1.55), sanity_min_us: 0.1, sanity_max_us: 10.0,
+            aliases: ["t4 free", "free thyroxine", "ft4", "ft4 fr thyroxin", "freies thyroxin", "freies t4"],
+        },
+        MarkerSpec {
+            id: "free_t3", name: "Free T3", panel: .Hormones, us_unit: "pg/mL", si_unit: "pmol/L", us_to_si_scale: 1.536, decimals: 2,
+            ref_low_us: .Some(2.0), ref_high_us: .Some(4.4), opt_low_us: .Some(2.8), opt_high_us: .Some(4.0), sanity_min_us: 0.2, sanity_max_us: 25.0,
+            aliases: ["t3 free", "triiodothyronine free", "ft3", "ft3 fr trijodthyr", "freies trijodthyronin", "freies t3"],
+        },
+        MarkerSpec {
+            id: "testosterone", name: "Total Testosterone", panel: .Hormones, us_unit: "ng/dL", si_unit: "nmol/L", us_to_si_scale: 0.03467, decimals: 0,
+            ref_low_us: .Some(264.0), ref_high_us: .Some(916.0), opt_low_us: .Some(450.0), opt_high_us: .Some(900.0), sanity_min_us: 2.0, sanity_max_us: 3000.0,
+            aliases: ["testosterone", "testosterone total", "testosterone serum", "testosteron gesamt", "testosteron"],
+        },
+        MarkerSpec {
+            id: "free_testosterone", name: "Free Testosterone", panel: .Hormones, us_unit: "pg/mL", si_unit: "pmol/L", us_to_si_scale: 3.467,
+            ref_low_us: .Some(50.0), ref_high_us: .Some(210.0), opt_low_us: .Some(90.0), opt_high_us: .Some(200.0), sanity_min_us: 0.5, sanity_max_us: 1000.0,
+            aliases: ["testosterone free", "free test", "freies testosteron"],
+        },
+        MarkerSpec {
+            id: "estradiol", name: "Estradiol (E2)", panel: .Hormones, us_unit: "pg/mL", si_unit: "pmol/L", us_to_si_scale: 3.671,
+            ref_low_us: .Some(10.0), ref_high_us: .Some(40.0), opt_low_us: .Some(15.0), opt_high_us: .Some(35.0), sanity_min_us: 1.0, sanity_max_us: 2000.0,
+            aliases: ["estradiol", "estradiol sensitive", "e2", "oestradiol", "oestradiol e2"],
+        },
+        MarkerSpec {
+            id: "shbg", name: "SHBG", panel: .Hormones, us_unit: "nmol/L", si_unit: "nmol/L",
+            ref_low_us: .Some(16.5), ref_high_us: .Some(55.9), opt_low_us: .Some(20.0), opt_high_us: .Some(50.0), sanity_min_us: 1.0, sanity_max_us: 300.0,
+            aliases: ["sex hormone binding globulin", "testosterone binding globulin", "testosteron bindendes globulin"],
+        },
+        MarkerSpec {
+            id: "cortisol", name: "Cortisol (AM)", panel: .Hormones, us_unit: "ug/dL", si_unit: "nmol/L", us_to_si_scale: 27.59,
+            ref_low_us: .Some(6.2), ref_high_us: .Some(19.4), opt_low_us: .Some(8.0), opt_high_us: .Some(16.0), sanity_min_us: 0.2, sanity_max_us: 100.0,
+            aliases: ["cortisol", "cortisol serum", "cortisol am", "kortisol"],
+        },
+        MarkerSpec {
+            id: "urea", name: "Urea (Harnstoff)", panel: .Renal, us_unit: "mg/dL", si_unit: "mmol/L", us_to_si_scale: 1.0 / 6.0055, decimals: 0,
+            ref_low_us: .Some(18.0), ref_high_us: .Some(55.0), opt_low_us: .Some(20.0), opt_high_us: .Some(42.0), sanity_min_us: 2.0, sanity_max_us: 400.0,
+            aliases: ["harnstoff", "serum urea", "urea", "urea serum", "blood urea"],
+        },
+        MarkerSpec {
+            id: "nt_probnp", name: "NT-proBNP", panel: .Inflammation, us_unit: "pg/mL", si_unit: "pmol/L", us_to_si_scale: 1.0 / 8.457,
+            ref_high_us: .Some(125.0), opt_high_us: .Some(60.0), sanity_min_us: 0.0, sanity_max_us: 35000.0,
+            aliases: ["bnp nt propeptid", "pro bnp", "nt pro bnp"],
+        },
+        MarkerSpec {
+            id: "d_dimer", name: "D-Dimer", panel: .Inflammation, us_unit: "mg/L", si_unit: "mg/L", decimals: 2,
+            ref_high_us: .Some(0.50), opt_high_us: .Some(0.40), sanity_min_us: 0.0, sanity_max_us: 50.0,
+            aliases: ["d dimere", "d dimer feu"],
+        },
+        MarkerSpec {
+            id: "omega3_index", name: "Omega-3 Index", panel: .Nutrients, us_unit: "%", si_unit: "%", decimals: 2,
+            ref_low_us: .Some(8.0), opt_low_us: .Some(8.0), opt_high_us: .Some(12.0), sanity_min_us: 0.5, sanity_max_us: 30.0,
+            aliases: ["omega 3 index ery", "erythrozytaerer omega 3 index"],
+        },
+        MarkerSpec {
+            id: "mch", name: "MCH", panel: .Cbc, us_unit: "pg", si_unit: "pg",
+            ref_low_us: .Some(28.0), ref_high_us: .Some(33.0), opt_low_us: .Some(28.5), opt_high_us: .Some(32.5), sanity_min_us: 10.0, sanity_max_us: 60.0,
+            aliases: ["mean corpuscular hemoglobin"],
+        },
+        MarkerSpec {
+            id: "mchc", name: "MCHC", panel: .Cbc, us_unit: "g/dL", si_unit: "g/L", us_to_si_scale: 10.0,
+            ref_low_us: .Some(32.0), ref_high_us: .Some(36.0), opt_low_us: .Some(32.5), opt_high_us: .Some(35.5), sanity_min_us: 15.0, sanity_max_us: 50.0,
+            aliases: ["mean corpuscular hemoglobin concentration"],
+        },
+        MarkerSpec {
+            id: "rdw", name: "RDW", panel: .Cbc, us_unit: "%", si_unit: "%",
+            ref_low_us: .Some(11.0), ref_high_us: .Some(15.0), opt_low_us: .Some(11.0), opt_high_us: .Some(13.2), sanity_min_us: 5.0, sanity_max_us: 40.0,
+            aliases: ["ery verteilbreite", "ery verteilbreite rdw", "red cell distribution width"],
+        },
+        MarkerSpec {
+            id: "igf1", name: "IGF-1", panel: .Hormones, us_unit: "ng/mL", si_unit: "nmol/L", us_to_si_scale: 0.1307, decimals: 0,
+            ref_low_us: .Some(84.0), ref_high_us: .Some(259.0), opt_low_us: .Some(120.0), opt_high_us: .Some(220.0), sanity_min_us: 10.0, sanity_max_us: 1500.0,
+            aliases: ["igf 1 somatomedin c", "somatomedin c", "insulin like growth factor 1"],
+        },
+        MarkerSpec {
+            id: "psa", name: "PSA", panel: .Hormones, us_unit: "ng/mL", si_unit: "ug/L", decimals: 2,
+            ref_high_us: .Some(2.5), opt_high_us: .Some(1.0), sanity_min_us: 0.0, sanity_max_us: 500.0,
+            aliases: ["psa abbott alinity", "prostate specific antigen", "prostataspezifisches antigen"],
+        },
+        MarkerSpec {
+            id: "lh", name: "LH", panel: .Hormones, us_unit: "mIU/mL", si_unit: "IU/L",
+            ref_low_us: .Some(1.5), ref_high_us: .Some(9.3), opt_low_us: .Some(2.0), opt_high_us: .Some(7.5), sanity_min_us: 0.05, sanity_max_us: 150.0,
+            aliases: ["luteinizing hormone", "luteinisierendes hormon"],
+        },
+        MarkerSpec {
+            id: "fsh", name: "FSH", panel: .Hormones, us_unit: "mIU/mL", si_unit: "IU/L",
+            ref_low_us: .Some(1.4), ref_high_us: .Some(18.1), opt_low_us: .Some(1.8), opt_high_us: .Some(10.0), sanity_min_us: 0.05, sanity_max_us: 150.0,
+            aliases: ["follicle stimulating hormone", "follikelstimulierendes hormon"],
+        },
+        MarkerSpec {
+            id: "prolactin", name: "Prolactin", panel: .Hormones, us_unit: "ng/mL", si_unit: "mIU/L", us_to_si_scale: 21.2,
+            ref_low_us: .Some(3.5), ref_high_us: .Some(19.4), opt_low_us: .Some(4.0), opt_high_us: .Some(15.0), sanity_min_us: 0.1, sanity_max_us: 1000.0,
+            aliases: ["prolaktin"],
+        },
+        MarkerSpec {
+            id: "progesterone", name: "Progesterone", panel: .Hormones, us_unit: "ng/mL", si_unit: "nmol/L", us_to_si_scale: 3.18, decimals: 2,
+            ref_high_us: .Some(0.50), opt_high_us: .Some(0.50), sanity_min_us: 0.0, sanity_max_us: 200.0,
+            aliases: ["progesteron"],
+        },
+        MarkerSpec {
+            id: "dht", name: "DHT (Dihydrotestosterone)", panel: .Hormones, us_unit: "ng/dL", si_unit: "nmol/L", us_to_si_scale: 0.03443,
+            ref_low_us: .Some(14.0), ref_high_us: .Some(95.0), opt_low_us: .Some(25.0), opt_high_us: .Some(85.0), sanity_min_us: 1.0, sanity_max_us: 500.0,
+            aliases: ["dihydrotestosteron", "dihydrotestosterone"],
+        },
+        MarkerSpec {
+            id: "dheas", name: "DHEA-S", panel: .Hormones, us_unit: "ug/dL", si_unit: "umol/L", us_to_si_scale: 0.02714, decimals: 0,
+            ref_low_us: .Some(167.0), ref_high_us: .Some(591.0), opt_low_us: .Some(200.0), opt_high_us: .Some(500.0), sanity_min_us: 5.0, sanity_max_us: 1500.0,
+            aliases: ["dhea sulfate", "dhea s", "dehydroepiandrosteron sulfat"],
+        },
+    ]
+}
