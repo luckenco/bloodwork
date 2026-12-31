@@ -1,11 +1,6 @@
-/// Multi-format bloodwork ingestion (CSV, TSV, JSON, lab text, and PDF via darkline/Vision/pdftotext/pdf)
+/// Multi-format bloodwork ingestion (CSV, TSV, JSON, lab text, and PDF via PDFKit/Vision/pdftotext/pdf/darkline)
 /// with physiological plausibility and flag-consistency guardrails.
 namespace bloodwork
-
-pub extern service MacPdfOcr {
-    @target(os: "macos")
-    fn extract_pdf(pdf_bytes: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "bw_mac_pdf_extract"
-}
 
 @derive(Copy, Eq, Show)
 pub enum InputFormat {
@@ -26,6 +21,7 @@ pub struct IngestOptions {
     pub source_file: str = ""
     pub format: InputFormat = .Auto
     pub allow_suspect: bool = false
+    pub ocr_langs: Option<str> = .None
 }
 
 @derive(Eq)
@@ -1278,90 +1274,6 @@ priv fn parse_text_draws(text: str, opts: IngestOptions, extractor_tag: str) -> 
     }
 }
 
-priv fn try_external_extractor(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command(program)
-    for a in args { std.sys.arg(mut cmd, a) }
-    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return .None }
-    if out.status is .Code { code } && code == 0u8 && !out.stdout.trim().is_empty() {
-        .Some(out.stdout)
-    } else {
-        .None
-    }
-}
-
-priv fn extract_pdf_pure_blood(data: [u8]) -> Option<str> {
-    let res: Option<str> = (try {
-        let doc: pdf.Doc = pdf.parse_doc(data)?
-        let pages: Vec<pdf.PageInfo> = pdf.collect_pages(data, mut doc)?
-        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-        pdf.extract_all_text(data, mut doc, pages.view_of(), mut buf)?
-        buf.to_str()?
-    }).ok()
-    match res {
-        .Some(s) => if !s.trim().is_empty() { .Some(s) } else { .None }
-        .None => .None
-    }
-}
-
-priv fn extract_pdf_macos_vision(raw_bytes: [u8]) -> Option<str> needs { MacPdfOcr } {
-    if !(std.os.target() is .MacOs) { return .None }
-    provide { std.mem.Arena } {
-        let cap0: u64 = 262144u64
-        let buf0: [u8] = std.slice.new<u8>(cap0, 0u8)
-        let needed: u64 = 0u64
-        let rc0: i32 = MacPdfOcr.extract_pdf(raw_bytes, mut buf0, mut needed)
-        if rc0 == 0i32 && needed > 0u64 && needed <= cap0 {
-            let txt: str = std.text.from_utf8_slice(buf0[0u64..needed]) ?? ""
-            if !txt.trim().is_empty() { return .Some(txt) }
-        } else if rc0 == 1i32 && needed > cap0 && needed <= 33554432u64 {
-            let buf1: [u8] = std.slice.new<u8>(needed, 0u8)
-            let needed2: u64 = 0u64
-            if MacPdfOcr.extract_pdf(raw_bytes, mut buf1, mut needed2) == 0i32 && needed2 > 0u64 && needed2 <= needed {
-                let txt: str = std.text.from_utf8_slice(buf1[0u64..needed2]) ?? ""
-                if !txt.trim().is_empty() { return .Some(txt) }
-            }
-        }
-        .None
-    }
-}
-
-/// Collects candidate PDF text extractions across all available extractors in priority order.
-priv fn collect_pdf_text_candidates(path: str, raw_bytes: [u8]) -> Vec<(str, str)> needs { MacPdfOcr, std.sys.Env, std.sys.Process } {
-    let candidates: Vec<(str, str)> = []
-    if !path.is_empty() && path != "-" {
-        if std.sys.Env.var("BLOODWORK_PDF_CMD") is .Some(custom_prog) && !custom_prog.trim().is_empty() {
-            if try_external_extractor(custom_prog.trim(), [path.clone()]) is .Some(txt) {
-                candidates.push((txt, custom_prog.trim()))
-            }
-        }
-        if try_external_extractor("darkline", ["extract", path.clone()]) is .Some(txt) {
-            candidates.push((txt, "darkline"))
-        } else if try_external_extractor("darkline", ["text", path.clone()]) is .Some(txt) {
-            candidates.push((txt, "darkline"))
-        }
-    }
-    if extract_pdf_macos_vision(raw_bytes) is .Some(txt) {
-        candidates.push((txt, "macos-vision-ocr"))
-    }
-    if !path.is_empty() && path != "-" {
-        if try_external_extractor("pdftotext", ["-layout", path.clone(), "-"]) is .Some(txt) {
-            candidates.push((txt, "pdftotext"))
-        }
-    }
-    if extract_pdf_pure_blood(raw_bytes) is .Some(txt) {
-        candidates.push((txt, "blood-pdf"))
-    }
-    candidates
-}
-
-priv fn extract_pdf_text(path: str, raw_bytes: [u8]) -> (str, str) needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
-    let candidates: Vec<(str, str)> = collect_pdf_text_candidates(path, raw_bytes)
-    if !candidates.is_empty() {
-        return candidates[0u64].clone()
-    }
-    fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
-}
-
 priv fn ingest_bytes(path: str, raw: [u8], opts: IngestOptions) -> IngestResult needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
     match detect_format(path, opts.format, raw) {
         .Csv => parse_delimited_draws(raw, false, opts)?
@@ -1375,22 +1287,24 @@ priv fn ingest_bytes(path: str, raw: [u8], opts: IngestOptions) -> IngestResult 
             parse_text_draws(text, opts, "text")?
         }
         .Pdf => {
-            let candidates: Vec<(str, str)> = collect_pdf_text_candidates(path, raw)
-            if candidates.is_empty() {
-                fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
-            }
+            let ocr_langs: str = opts.ocr_langs ?? "en-US,de-DE"
             let last_err: str = ""
-            for idx in 0u64..candidates.len() {
-                let (pdf_text, extractor): (str, str) = candidates[idx].clone()
-                match try parse_text_draws(pdf_text, opts, extractor) {
+            let tried_any: bool = false
+            for src in pdf_source_order(false) {
+                let .Some(doc) = try_text_source(src, path, raw, ocr_langs) else { continue }
+                tried_any = true
+                match try parse_text_draws(doc.plain_text, opts, doc.extractor) {
                     .Ok(res) => return res
                     .Err(AppError { message }) => {
-                        let can_retry: bool = idx + 1u64 < candidates.len() &&
-                            (message.contains("no recognizable biomarkers") || message.contains("could not detect collection date"))
+                        let can_retry: bool = message.contains("no recognizable biomarkers") ||
+                            message.contains("could not detect collection date")
                         if !can_retry { fail AppError { message } }
                         last_err = message
                     }
                 }
+            }
+            if !tried_any {
+                fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
             }
             fail AppError { message: last_err }
         }

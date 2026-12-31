@@ -6,7 +6,8 @@ pub enum CliAction {
     Help
     Convert { args: Vec<str> }
     Markers { panel_filter: Option<Panel> }
-    Text { file_path: str }
+    Text { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
+    Inspect { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
     Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
     Pack { opts: PackOptions, last_draws: Option<u64>, since_date: Option<str>, db_path: str }
     Stats {
@@ -29,7 +30,8 @@ Usage:
 
 Commands:
   ingest <FILE|->      Ingest lab results from CSV, TSV, JSON, plain text, or PDF
-  text <FILE>          Extract row-aligned text from a PDF (via darkline, macOS Vision OCR, or poppler)
+  inspect <FILE>       Emit 2D spatial DocumentIr JSON for a PDF or text report
+  text <FILE>          Extract row-aligned text from a PDF (PDFKit native text first, OCR fallback)
   pack                 Emit token-dense longitudinal context for piping to a local LLM
   stats [MARKER]       Show longitudinal summary (or full draw-by-draw history for MARKER)
   draws                List stored blood draws in SQLite
@@ -40,11 +42,16 @@ Ingest options:
   -d, --date <YYYY-MM-DD>   Collection date (optional if present in CSV/JSON/report header)
   -l, --lab <NAME>          Lab/vendor name (default: Lab)
   -f, --format <FMT>        auto | csv | tsv | json | text | pdf (default: auto)
+      --ocr-lang <LANGS>    Comma-separated BCP-47 Vision OCR languages (e.g. 'de-DE,en-US')
       --fasted              Mark draw as fasted (default)
       --unfasted            Mark draw as non-fasted
       --notes <TEXT>        Attach note to draw
       --dry-run             Parse, validate, and preview conversions without writing to SQLite
       --allow-suspect       Allow values outside physiological sanity bounds
+
+Inspect & Text options:
+      --ocr-lang <LANGS>    Comma-separated BCP-47 Vision OCR languages (default: 'en-US,de-DE')
+      --force-ocr           Force 300-DPI Apple Vision OCR even if selectable PDF text exists
 
 Pack & Stats options:
   -u, --units <us|si>       Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
@@ -57,7 +64,7 @@ Pack & Stats options:
 
 Environment:
   BLOODWORK_DB              Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
-  BLOODWORK_PDF_CMD         Optional custom PDF-to-text executable before darkline / pdftotext / blood-pdf
+  BLOODWORK_PDF_CMD         Optional custom PDF extractor before PDFKit / pdftotext / blood-pdf / darkline
 "
 }
 
@@ -142,6 +149,7 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
         else if a == "-d" || a == "--date" { opts.default_date = .Some(require_flag_val(args, i, a)?); i += 1u64 }
         else if a == "-l" || a == "--lab" { opts.default_lab = require_flag_val(args, i, a)?; i += 1u64 }
         else if a == "-f" || a == "--format" { opts.format = parse_format_name(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "--ocr-lang" { opts.ocr_langs = .Some(require_flag_val(args, i, a)?); i += 1u64 }
         else if a == "--fasted" { opts.fasted = true }
         else if a == "--unfasted" { opts.fasted = false }
         else if a == "--notes" { opts.notes = require_flag_val(args, i, a)?; i += 1u64 }
@@ -158,6 +166,34 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
     }
     opts.source_file = if file_path == "-" { "stdin" } else { file_path.clone() }
     .Ingest { file_path, opts, dry_run, db_path: db_path.clone() }
+}
+
+priv fn parse_inspect_or_text_action(args: [str], is_inspect: bool) -> CliAction fails { AppError } {
+    let target_path: Option<str> = .None
+    let ocr_langs: Option<str> = .None
+    let force_ocr: bool = false
+    let cmd_name: str = if is_inspect { "inspect" } else { "text" }
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--ocr-lang" { ocr_langs = .Some(require_flag_val(args, i, a)?); i += 1u64 }
+        else if a == "--force-ocr" { force_ocr = true }
+        else if a.starts_with("-") { fail AppError { message: "unknown $cmd_name option '$a'" } }
+        else if target_path.is_none() { target_path = .Some(a) }
+        else { fail AppError { message: "unexpected extra argument '$a' for '$cmd_name'" } }
+        i += 1u64
+    }
+
+    let .Some(file_path) = target_path else {
+        if !is_inspect { return .Help }
+        fail AppError { message: "missing input file (usage: bloodwork inspect <FILE> [--ocr-lang <LANGS>] [--force-ocr])" }
+    }
+    if is_inspect {
+        .Inspect { file_path, ocr_langs, force_ocr }
+    } else {
+        .Text { file_path, ocr_langs, force_ocr }
+    }
 }
 
 priv fn parse_pack_action(args: [str], db_path: str) -> CliAction fails { AppError } {
@@ -247,10 +283,10 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
             if is_cli_flag_token(r) { fail AppError { message: "unknown convert option '$r'" } }
         }
         .Convert { args: rest_vec }
+    } else if subcmd == "inspect" {
+        parse_inspect_or_text_action(rest, true)?
     } else if subcmd == "text" {
-        if rest.is_empty() { return .Help }
-        if rest.len() > 1u64 { fail AppError { message: "unexpected extra argument '${rest[1u64]}' for 'text'" } }
-        .Text { file_path: rest[0u64].clone() }
+        parse_inspect_or_text_action(rest, false)?
     } else if subcmd == "markers" {
         let panel_filter: Option<Panel> = .None
         let i: u64 = 0u64
@@ -375,9 +411,17 @@ pub fn main() -> u8 {
                 .Help => { write_stdout(usage_text())?; return 0u8 }
                 .Convert { args: c_args } => { exec_convert(c_args.view_of())?; return 0u8 }
                 .Markers { panel_filter } => { write_stdout(render_markers_catalog(panel_filter))?; return 0u8 }
-                .Text { file_path } => {
+                .Inspect { file_path, ocr_langs, force_ocr } => {
                     let raw: Vec<u8> = read_input_bytes(file_path)?
-                    let (txt, extractor): (str, str) = extract_pdf_text(file_path, raw.view_of())?
+                    let langs: str = ocr_langs ?? "en-US,de-DE"
+                    let doc: DocumentIr = acquire_document_ir(file_path, raw.view_of(), langs, force_ocr)?
+                    write_stdout("${std.json.encode(doc)}\n")?
+                    return 0u8
+                }
+                .Text { file_path, ocr_langs, force_ocr } => {
+                    let raw: Vec<u8> = read_input_bytes(file_path)?
+                    let langs: str = ocr_langs ?? "en-US,de-DE"
+                    let (txt, extractor): (str, str) = extract_pdf_text_with_langs(file_path, raw.view_of(), langs, force_ocr)?
                     std.sys.Stdio.eprintln("# extracted via $extractor")
                     write_stdout(txt)?
                     return 0u8

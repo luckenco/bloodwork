@@ -1,0 +1,202 @@
+/// Stage 1 — Lazy Document Acquisition.
+/// Binds macOS PDFKit + Apple Vision OCR via `extern service MacPdfOcr` and evaluates `TextSource`s
+/// lazily in digital-first priority order so 300-DPI Vision OCR never runs when selectable digital text succeeds.
+namespace bloodwork
+
+pub extern service MacPdfOcr {
+    @target(os: "macos")
+    fn extract_pdf_ir(pdf_bytes: [u8], langs_utf8: [u8], force_ocr: i32, mut out_buf: [u8], mut out_len: u64) -> i32 = "bw_mac_pdf_extract_ir"
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextSource {
+    EnvCmd
+    PdfKitNative
+    Pdftotext
+    PurePdf
+    Darkline
+    MacVisionOcr
+}
+
+priv fn pdf_source_order(force_ocr: bool) -> Vec<TextSource> {
+    if force_ocr {
+        [.MacVisionOcr]
+    } else {
+        [.EnvCmd, .PdfKitNative, .Pdftotext, .PurePdf, .Darkline, .MacVisionOcr]
+    }
+}
+
+priv fn try_external_extractor(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return .None }
+    if out.status is .Code { code } && code == 0u8 && !out.stdout.trim().is_empty() {
+        .Some(out.stdout)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_pdf_pure_blood(data: [u8]) -> Option<str> {
+    let res: Option<str> = (try {
+        let doc: pdf.Doc = pdf.parse_doc(data)?
+        let pages: Vec<pdf.PageInfo> = pdf.collect_pages(data, mut doc)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        pdf.extract_all_text(data, mut doc, pages.view_of(), mut buf)?
+        buf.to_str()?
+    }).ok()
+    match res {
+        .Some(s) if !s.trim().is_empty() => .Some(s)
+        _ => .None
+    }
+}
+
+priv fn extract_pdf_macos_ir(
+    path: str,
+    raw_bytes: [u8],
+    ocr_langs_csv: str,
+    force_ocr: bool,
+) -> Option<DocumentIr> needs { MacPdfOcr } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let langs_vec: Vec<u8> = std.bytes.of_str(ocr_langs_csv)
+    let force_i32: i32 = if force_ocr { 1i32 } else { 0i32 }
+    let json_opt: Option<str> = provide { std.mem.Arena } {
+        let cap0: u64 = 262144u64
+        let buf0: [u8] = std.slice.new<u8>(cap0, 0u8)
+        let needed: u64 = 0u64
+        let rc0: i32 = MacPdfOcr.extract_pdf_ir(raw_bytes, langs_vec.view_of(), force_i32, mut buf0, mut needed)
+        if rc0 == 0i32 && needed > 0u64 && needed <= cap0 {
+            let txt: str = std.text.from_utf8_slice(buf0[0u64..needed]) ?? ""
+            if !txt.trim().is_empty() { .Some(txt) } else { .None }
+        } else if rc0 == 1i32 && needed > cap0 && needed <= 33554432u64 {
+            let buf1: [u8] = std.slice.new<u8>(needed, 0u8)
+            let needed2: u64 = 0u64
+            if MacPdfOcr.extract_pdf_ir(raw_bytes, langs_vec.view_of(), force_i32, mut buf1, mut needed2) == 0i32 && needed2 > 0u64 && needed2 <= needed {
+                let txt: str = std.text.from_utf8_slice(buf1[0u64..needed2]) ?? ""
+                if !txt.trim().is_empty() { .Some(txt) } else { .None }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    }
+
+    if json_opt is .Some(ir_json) {
+        if (try std.json.decode<DocumentIr>(ir_json)).ok() is .Some(doc) {
+            if !doc.plain_text.trim().is_empty() {
+                return .Some(DocumentIr {
+                    source_path: path.clone(),
+                    media_type: if doc.media_type.is_empty() { "application/pdf" } else { doc.media_type },
+                    ..doc
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Evaluates a single `TextSource` lazily.
+priv fn try_text_source(
+    src: TextSource,
+    path: str,
+    raw_bytes: [u8],
+    ocr_langs_csv: str,
+) -> Option<DocumentIr> needs { MacPdfOcr, std.sys.Env, std.sys.Process } {
+    let has_path: bool = !path.is_empty() && path != "-"
+    match src {
+        .EnvCmd => {
+            if has_path && std.sys.Env.var("BLOODWORK_PDF_CMD") is .Some(custom_prog) && !custom_prog.trim().is_empty() {
+                let prog: str = custom_prog.trim()
+                if try_external_extractor(prog, [path.clone()]) is .Some(out) {
+                    return .Some(build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type: "application/pdf", extractor: "pdf-cmd:$prog" }, out))
+                }
+            }
+            .None
+        }
+        .PdfKitNative => extract_pdf_macos_ir(path, raw_bytes, ocr_langs_csv, false)
+        .Pdftotext => {
+            if has_path {
+                if try_external_extractor("pdftotext", ["-layout", path.clone(), "-"]) is .Some(txt) {
+                    return .Some(build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type: "application/pdf", extractor: "pdftotext" }, txt))
+                }
+            }
+            .None
+        }
+        .PurePdf => {
+            if extract_pdf_pure_blood(raw_bytes) is .Some(txt) {
+                return .Some(build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type: "application/pdf", extractor: "blood-pdf" }, txt))
+            }
+            .None
+        }
+        .Darkline => {
+            if has_path {
+                if try_external_extractor("darkline", ["extract", path.clone()]) is .Some(txt) {
+                    return .Some(build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type: "application/pdf", extractor: "darkline" }, txt))
+                } else if try_external_extractor("darkline", ["text", path.clone()]) is .Some(txt2) {
+                    return .Some(build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type: "application/pdf", extractor: "darkline" }, txt2))
+                }
+            }
+            .None
+        }
+        .MacVisionOcr => extract_pdf_macos_ir(path, raw_bytes, ocr_langs_csv, true)
+    }
+}
+
+priv fn is_pdf_bytes_or_path(path: str, raw_bytes: [u8]) -> bool {
+    let low_path: str = normalize_unit(path)
+    low_path.ends_with(".pdf") || (
+        raw_bytes.len() >= 5u64 &&
+        raw_bytes[0u64] == '%' && raw_bytes[1u64] == 'P' &&
+        raw_bytes[2u64] == 'D' && raw_bytes[3u64] == 'F' && raw_bytes[4u64] == '-'
+    )
+}
+
+/// Lazily acquires a PDF `DocumentIr`, stopping at the first source yielding usable output.
+priv fn acquire_pdf_source(
+    path: str,
+    raw_bytes: [u8],
+    ocr_langs_csv: str,
+    force_ocr: bool,
+) -> DocumentIr needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    for src in pdf_source_order(force_ocr) {
+        if try_text_source(src, path, raw_bytes, ocr_langs_csv) is .Some(doc) {
+            return doc
+        }
+    }
+    fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
+}
+
+/// Acquires a 2D spatial `DocumentIr` for any input file (PDF via lazy native-first acquisition, or UTF-8 text/CSV/JSON).
+priv fn acquire_document_ir(
+    path: str,
+    raw_bytes: [u8],
+    ocr_langs_csv: str,
+    force_ocr: bool,
+) -> DocumentIr needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    if is_pdf_bytes_or_path(path, raw_bytes) {
+        return acquire_pdf_source(path, raw_bytes, ocr_langs_csv, force_ocr)?
+    }
+    let start: u64 = if raw_bytes.len() >= 3u64 && raw_bytes[0u64] == 0xefu8 && raw_bytes[1u64] == 0xbbu8 && raw_bytes[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+    let text: str = try {
+        std.text.from_utf8_slice(raw_bytes[start..raw_bytes.len()])?
+    } catch {
+        std.Malformed { .. } => fail AppError { message: "input '$path' is not valid UTF-8" }
+    }
+    let low_path: str = normalize_unit(path)
+    let media_type: str = if low_path.ends_with(".json") { "application/json" }
+        else if low_path.ends_with(".csv") { "text/csv" }
+        else if low_path.ends_with(".tsv") { "text/tab-separated-values" }
+        else { "text/plain" }
+    build_text_document_ir(TextDocMeta { source_path: path.clone(), media_type, extractor: "text" }, text)
+}
+
+priv fn extract_pdf_text_with_langs(
+    path: str,
+    raw_bytes: [u8],
+    ocr_langs_csv: str,
+    force_ocr: bool,
+) -> (str, str) needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    let doc: DocumentIr = acquire_pdf_source(path, raw_bytes, ocr_langs_csv, force_ocr)?
+    (doc.plain_text, doc.extractor)
+}
