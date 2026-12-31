@@ -1,0 +1,2552 @@
+/// Pure Blood UI view-model layer (zero UI/FFI dependencies):
+/// - Calendar-day time-proportional X-axis math (`YYYY-MM-DD` -> civil days, never equal draw spacing)
+/// - Single-Draw Report view model (`build_report_view`): pinned Key Signals urgency strip,
+///   fixed 11+1 canonical panels with inline derived ratios, normalized horizontal range bullet-bar
+///   geometry (`0.0..1.0`), per-draw `ΔPrev`, raw SQLite reported values, and mini sparklines
+/// - Longitudinal History view model (`build_history_view`): fixed 11+1 left rail with stale-date
+///   indicators, calendar-time charts with ref/optimal bands, personal mean ± 1 SD, gap-dashed
+///   connectors, multi-marker overlays (up to 4), draw-by-draw detail table, and comparison matrix
+/// - Order-preserving filter & search (`FilterState`) that never re-sorts surviving panels or rows.
+namespace bloodwork
+
+pub const MAX_OVERLAY_SERIES: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+pub enum SignalTier {
+    OutOfRef
+    TrendOrOutlier
+    Suboptimal
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterMode {
+    All
+    FlaggedOnly
+    OutOfRefOnly
+}
+
+@derive(Eq, Show)
+pub struct FilterState {
+    pub mode: FilterMode = .All
+    pub query: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayScaleMode {
+    Direct
+    Normalized
+}
+
+@derive(Eq)
+pub struct RangeBarModel {
+    pub has_bar: bool = false
+    pub track_min: f64 = 0.0
+    pub track_max: f64 = 1.0
+    pub ref_start: Option<f64> = .None
+    pub ref_end: Option<f64> = .None
+    pub opt_start: Option<f64> = .None
+    pub opt_end: Option<f64> = .None
+    pub value_pos: f64 = 0.5
+    pub overflow_low: bool = false
+    pub overflow_high: bool = false
+    pub is_censored: bool = false
+    pub comparator: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub struct SparklinePoint {
+    pub draw_id: i64
+    pub x: f64
+    pub y: f64
+    pub is_gap_after: bool = false
+}
+
+@derive(Eq)
+pub struct SparklineModel {
+    pub points: Vec<SparklinePoint> = []
+    pub active_index: Option<u64> = .None
+    pub ref_low_y: Option<f64> = .None
+    pub ref_high_y: Option<f64> = .None
+}
+
+@derive(Eq)
+pub struct KeySignal {
+    pub tier: SignalTier
+    pub row_id: str
+    pub panel: Panel
+    pub panel_key: str
+    pub is_derived: bool
+    pub display_name: str
+    pub value_text: str
+    pub unit: str
+    pub status: str
+    pub flags: Vec<str>
+    pub summary_tag: str
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+}
+
+@derive(Eq)
+pub struct ReportRow {
+    pub row_id: str
+    pub panel: Panel
+    pub is_derived: bool
+    pub display_name: str
+    pub value: Option<f64>
+    pub value_text: str
+    pub unit: str
+    pub ref_text: str
+    pub opt_text: str
+    pub raw_display: str
+    pub was_converted: bool
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+    pub personal_z: Option<f64>
+    pub z_text: str
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+    pub actionable: bool
+    pub flags: Vec<str>
+    pub notes: Option<str>
+    pub range_bar: RangeBarModel
+    pub sparkline: SparklineModel
+}
+
+@derive(Eq)
+pub struct ReportPanelGroup {
+    pub panel: Panel
+    pub panel_key: str
+    pub title: str
+    pub total_count: u64
+    pub flagged_count: u64
+    pub out_of_ref_count: u64
+    pub rows: Vec<ReportRow>
+}
+
+@derive(Eq)
+pub struct DrawMeta {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: bool
+    pub notes: str
+    pub source_file: str
+    pub specimen: Option<str>
+    pub draw_index: u64
+    pub draw_count: u64
+}
+
+@derive(Eq)
+pub struct ReportViewModel {
+    pub has_draws: bool
+    pub units: UnitSystem
+    pub draw: Option<DrawMeta>
+    pub all_draws: Vec<DrawMeta>
+    pub marker_count: u64
+    pub ratio_count: u64
+    pub total_rows_unfiltered: u64
+    pub visible_rows: u64
+    pub flagged_count: u64
+    pub out_of_ref_count: u64
+    pub signals: Vec<KeySignal>
+    pub panels: Vec<ReportPanelGroup>
+}
+
+@derive(Eq)
+pub struct CalendarTick {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub epoch_days: Option<i64>
+    pub x: f64
+}
+
+@derive(Eq)
+pub struct YAxisTick {
+    pub value: f64
+    pub y_norm: f64
+    pub label: str
+}
+
+@derive(Copy, Eq)
+pub struct YBand {
+    pub low_norm: f64
+    pub high_norm: f64
+    pub low_val: Option<f64>
+    pub high_val: Option<f64>
+}
+
+@derive(Eq)
+pub struct ChartPoint {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub draw_index: u64
+    pub epoch_days: Option<i64>
+    pub x: f64
+    pub y: f64
+    pub normalized_value: f64
+    pub value_text: str
+    pub unit: str
+    pub comparator: Option<str>
+    pub raw_display: str
+    pub was_converted: bool
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+    pub personal_z: Option<f64>
+    pub z_text: str
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+    pub is_gap_after: bool
+    pub gap_draws_after: u64
+    pub gap_days_after: Option<i64>
+    pub notes: Option<str>
+}
+
+@derive(Eq)
+pub struct ChartSeries {
+    pub row_id: str
+    pub is_derived: bool
+    pub display_name: str
+    pub panel: Panel
+    pub unit: str
+    pub decimals: u64
+    pub series_index: u64
+    pub is_primary: bool
+    pub points: Vec<ChartPoint>
+}
+
+@derive(Eq)
+pub struct HistoryTableRow {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub value_text: str
+    pub unit: str
+    pub raw_display: str
+    pub was_converted: bool
+    pub ref_text: str
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+    pub personal_z: Option<f64>
+    pub z_text: str
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+    pub notes: Option<str>
+}
+
+@derive(Eq)
+pub struct HistoryChartModel {
+    pub has_selection: bool
+    pub primary_id: str
+    pub primary_name: str
+    pub primary_panel: Panel
+    pub primary_is_derived: bool
+    pub primary_unit: str
+    pub primary_decimals: u64
+    pub primary_ref_text: str
+    pub primary_opt_text: str
+    pub primary_latest_text: str
+    pub primary_status: str
+    pub primary_signal_tier: Option<SignalTier>
+    pub primary_flags: Vec<str>
+    pub scale_mode: OverlayScaleMode
+    pub pinned_ids: Vec<str>
+    pub span_days: i64
+    pub x_ticks: Vec<CalendarTick>
+    pub y_min: f64
+    pub y_max: f64
+    pub y_ticks: Vec<YAxisTick>
+    pub ref_band: Option<YBand>
+    pub opt_band: Option<YBand>
+    pub mean_val: Option<f64>
+    pub sd_val: Option<f64>
+    pub mean_y: Option<f64>
+    pub sd_low_y: Option<f64>
+    pub sd_high_y: Option<f64>
+    pub series: Vec<ChartSeries>
+    pub table_rows: Vec<HistoryTableRow>
+}
+
+@derive(Eq)
+pub struct HistoryRailItem {
+    pub row_id: str
+    pub is_derived: bool
+    pub display_name: str
+    pub panel: Panel
+    pub latest_value_text: str
+    pub unit: str
+    pub latest_date: str
+    pub is_stale: bool
+    pub stale_label: str
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+    pub actionable: bool
+    pub flags: Vec<str>
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+    pub sparkline: SparklineModel
+    pub is_selected: bool
+    pub is_pinned: bool
+}
+
+@derive(Eq)
+pub struct HistoryRailPanel {
+    pub panel: Panel
+    pub panel_key: str
+    pub title: str
+    pub total_count: u64
+    pub flagged_count: u64
+    pub items: Vec<HistoryRailItem>
+}
+
+@derive(Eq)
+pub struct MatrixDrawCol {
+    pub draw_id: i64
+    pub draw_date: str
+    pub lab_name: str
+    pub fasted: bool
+}
+
+@derive(Eq)
+pub struct MatrixCell {
+    pub draw_id: i64
+    pub has_value: bool
+    pub value_text: str
+    pub raw_display: str
+    pub was_converted: bool
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+}
+
+@derive(Eq)
+pub struct MatrixRow {
+    pub row_id: str
+    pub is_derived: bool
+    pub display_name: str
+    pub panel: Panel
+    pub unit: str
+    pub ref_text: str
+    pub opt_text: str
+    pub sparkline: SparklineModel
+    pub cells: Vec<MatrixCell>
+    pub delta_pct: Option<f64>
+    pub delta_text: str
+    pub personal_z: Option<f64>
+    pub z_text: str
+    pub status: str
+    pub signal_tier: Option<SignalTier>
+    pub actionable: bool
+    pub flags: Vec<str>
+}
+
+@derive(Eq)
+pub struct MatrixPanelGroup {
+    pub panel: Panel
+    pub panel_key: str
+    pub title: str
+    pub rows: Vec<MatrixRow>
+}
+
+@derive(Eq)
+pub struct HistoryMatrixModel {
+    pub draws: Vec<MatrixDrawCol>
+    pub panels: Vec<MatrixPanelGroup>
+    pub visible_rows: u64
+}
+
+@derive(Eq)
+pub struct HistoryViewModel {
+    pub has_draws: bool
+    pub units: UnitSystem
+    pub newest_draw_date: str
+    pub draw_count: u64
+    pub total_rows_unfiltered: u64
+    pub visible_rows: u64
+    pub rail_panels: Vec<HistoryRailPanel>
+    pub chart: HistoryChartModel
+    pub matrix: HistoryMatrixModel
+}
+
+// ---------------------------------------------------------------------------
+// Calendar-day date math (`YYYY-MM-DD` -> civil days since 1970-01-01)
+// ---------------------------------------------------------------------------
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 }
+        _ => 0i64
+    }
+}
+
+priv fn parse_ascii_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i in 0u64..count {
+        let b: u8 = s.byte(start + i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+/// Converts a Gregorian `YYYY-MM-DD` date string (ignoring optional time suffix) into signed
+/// civil days since 1970-01-01 using Howard Hinnant's exact proleptic Gregorian algorithm.
+priv fn parse_iso_days(date_str: str) -> Option<i64> {
+    let t: str = date_str.trim()
+    if t.len() < 10u64 {
+        return .None
+    }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
+        return .None
+    }
+    let .Some(y0) = parse_ascii_digits(t, 0u64, 4u64) else { return .None }
+    let .Some(m) = parse_ascii_digits(t, 5u64, 2u64) else { return .None }
+    let .Some(d) = parse_ascii_digits(t, 8u64, 2u64) else { return .None }
+    if m < 1i64 || m > 12i64 {
+        return .None
+    }
+    let max_d: i64 = days_in_month(y0, m)
+    if d < 1i64 || d > max_d {
+        return .None
+    }
+    let y: i64 = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    .Some(era * 146097i64 + doe - 719468i64)
+}
+
+priv fn build_calendar_ticks(draws: [DrawHeader]) -> (Vec<CalendarTick>, i64) {
+    let n: u64 = draws.len()
+    if n == 0u64 {
+        return ([], 0i64)
+    }
+    let parsed: Vec<Option<i64>> = []
+    let min_opt: Option<i64> = .None
+    let max_opt: Option<i64> = .None
+    for d in draws {
+        let ed: Option<i64> = parse_iso_days(d.draw_date)
+        if ed is .Some(v) {
+            min_opt = match min_opt { .Some(cur) => .Some(if v < cur { v } else { cur }), .None => .Some(v) }
+            max_opt = match max_opt { .Some(cur) => .Some(if v > cur { v } else { cur }), .None => .Some(v) }
+        }
+        parsed.push(ed)
+    }
+
+    let span_days: i64 = match (min_opt, max_opt) {
+        (.Some(lo), .Some(hi)) if hi > lo => hi - lo
+        _ => 0i64
+    }
+
+    let out: Vec<CalendarTick> = []
+    for i in 0u64..n {
+        let d: DrawHeader = draws[i].clone()
+        let ed: Option<i64> = parsed[i]
+        let x: f64 = if n == 1u64 {
+            0.5
+        } else if span_days > 0i64 {
+            match (ed, min_opt) {
+                (.Some(v), .Some(lo)) => ((v - lo).to_f64() / span_days.to_f64()).max(0.0).min(1.0)
+                _ => i.to_f64() / (n - 1u64).to_f64()
+            }
+        } else {
+            i.to_f64() / (n - 1u64).to_f64()
+        }
+        out.push(CalendarTick {
+            draw_id: d.id,
+            draw_date: d.draw_date,
+            lab_name: d.lab_name,
+            epoch_days: ed,
+            x,
+        })
+    }
+    (out, span_days)
+}
+
+// ---------------------------------------------------------------------------
+// Signal tier classification, raw value lookup, and order-preserving filtering
+// ---------------------------------------------------------------------------
+
+priv fn classify_signal_tier(status: str, flags: [str], actionable: bool) -> Option<SignalTier> {
+    if status == "HIGH" || status == "LOW" || status == "ABNORMAL" {
+        return .Some(.OutOfRef)
+    }
+    for f in flags {
+        if f == "HIGH" || f == "LOW" || f == "ABNORMAL" {
+            return .Some(.OutOfRef)
+        }
+    }
+    for f in flags {
+        if f == "RISING_3X" || f == "FALLING_3X" || f.starts_with("Z=") {
+            return .Some(.TrendOrOutlier)
+        }
+    }
+    if status == "SUBOPT_HIGH" || status == "SUBOPT_LOW" {
+        return .Some(.Suboptimal)
+    }
+    for f in flags {
+        if f == "SUBOPT_HIGH" || f == "SUBOPT_LOW" {
+            return .Some(.Suboptimal)
+        }
+    }
+    if actionable {
+        return .Some(.Suboptimal)
+    }
+    .None
+}
+
+priv fn build_signal_summary_tag(status: str, flags: [str], tier: SignalTier) -> str {
+    match tier {
+        .OutOfRef => {
+            if status == "HIGH" || status == "LOW" || status == "ABNORMAL" {
+                return status.clone()
+            }
+            for f in flags {
+                if f == "HIGH" || f == "LOW" || f == "ABNORMAL" {
+                    return f.clone()
+                }
+            }
+            "OUT_OF_REF"
+        }
+        .TrendOrOutlier => {
+            let parts: Vec<str> = []
+            for f in flags {
+                if f == "RISING_3X" { parts.push("RISING 3x") }
+                else if f == "FALLING_3X" { parts.push("FALLING 3x") }
+                else if f.starts_with("Z=") { parts.push(f.clone()) }
+            }
+            if parts.is_empty() { "TREND" } else { std.text.join(parts, " · ") }
+        }
+        .Suboptimal => {
+            if status == "SUBOPT_HIGH" { "SUBOPT HIGH" }
+            else if status == "SUBOPT_LOW" { "SUBOPT LOW" }
+            else { "SUBOPTIMAL" }
+        }
+    }
+}
+
+priv fn raw_key(draw_id: i64, marker_id: str) -> str {
+    "$draw_id:$marker_id"
+}
+
+priv fn index_raw_measurements(raw_rows: [StoredMeasurement]) -> Map<str, StoredMeasurement> {
+    let idx: Map<str, StoredMeasurement> = Map.new()
+    for r in raw_rows {
+        idx.insert(raw_key(r.draw_id, r.marker_id), r.clone())
+    }
+    idx
+}
+
+priv fn index_draw_summaries(draws_meta: [DrawSummaryRow]) -> Map<i64, DrawSummaryRow> {
+    let idx: Map<i64, DrawSummaryRow> = Map.new()
+    for d in draws_meta {
+        idx.insert(d.id, d.clone())
+    }
+    idx
+}
+
+priv fn format_raw_inspection(
+    raw_opt: Option<StoredMeasurement>,
+    displayed_val: Option<f64>,
+    displayed_unit: str,
+) -> (str, bool) {
+    let .Some(rm) = raw_opt else { return ("", false) }
+    match rm.raw_value {
+        .Some(rv) => {
+            let comp: str = rm.comparator ?? ""
+            let num_s: str = format_raw_num(rv)
+            let raw_u: str = rm.raw_unit.trim()
+            let raw_disp: str = if raw_u.is_empty() {
+                "$comp$num_s"
+            } else {
+                "$comp$num_s $raw_u"
+            }
+            let unit_diff: bool = !raw_u.is_empty() && !displayed_unit.is_empty() &&
+                normalize_unit(raw_u) != normalize_unit(displayed_unit)
+            let val_diff: bool = match displayed_val {
+                .Some(dv) => (dv - rv).abs() > 0.005 * dv.abs().max(1.0)
+                .None => false
+            }
+            (raw_disp, unit_diff || val_diff)
+        }
+        .None => match rm.text_value {
+            .Some(tv) if !tv.trim().is_empty() => (tv.trim(), false)
+            _ => ("", false)
+        }
+    }
+}
+
+priv fn ratio_search_aliases(ratio_id: str) -> Vec<str> {
+    match ratio_id {
+        "non_hdl" => ["non-hdl-c", "non hdl cholesterol", "nonhdl"]
+        "apob_apoa1" => ["apob/apoa1", "apo b / apo a1", "apob a1", "apob/apoa1 ratio"]
+        "tg_hdl" => ["tg/hdl", "triglycerides/hdl", "trig/hdl", "tg/hdl ratio"]
+        "tc_hdl" => ["tc/hdl", "cholesterol/hdl", "chol/hdl ratio", "cholesterol/hdl ratio", "total cholesterol/hdl"]
+        "homa_ir" => ["homa-ir", "homair", "insulin resistance"]
+        "bun_cr" => ["bun/creatinine", "bun/creatinine ratio", "bun/cr", "bun/cr ratio", "urea/creatinine"]
+        "ast_alt" => ["ast/alt", "ast/alt ratio", "de ritis", "de ritis ratio"]
+        "nlr" => ["nlr", "neutrophil/lymphocyte", "neutrophil/lymphocyte ratio", "neutrophils/lymphocytes"]
+        "tsat" => ["tsat", "transferrin saturation", "iron saturation"]
+        "free_t_pct" => ["free testosterone %", "free t %", "percent free testosterone"]
+        _ => []
+    }
+}
+
+priv fn matches_query_text(needle_low: str, needle_norm: str, candidate: str) -> bool {
+    if candidate.is_empty() {
+        return false
+    }
+    if std.text.ascii_lower_str(candidate).contains(needle_low) {
+        return true
+    }
+    if !needle_norm.is_empty() && normalize_key(candidate).contains(needle_norm) {
+        return true
+    }
+    false
+}
+
+priv fn matches_filter_row(
+    filter: FilterState,
+    row_id: str,
+    display_name: str,
+    panel: Panel,
+    is_derived: bool,
+    actionable: bool,
+    tier: Option<SignalTier>,
+) -> bool {
+    let mode_ok: bool = match filter.mode {
+        .All => true
+        .FlaggedOnly => actionable
+        .OutOfRefOnly => tier is .Some(.OutOfRef)
+    }
+    if !mode_ok {
+        return false
+    }
+    let q_trim: str = filter.query.trim()
+    if q_trim.is_empty() {
+        return true
+    }
+    let q_low: str = std.text.ascii_lower_str(q_trim)
+    let q_norm: str = normalize_key(q_trim)
+    if matches_query_text(q_low, q_norm, row_id) ||
+       matches_query_text(q_low, q_norm, display_name) ||
+       matches_query_text(q_low, q_norm, panel_title(panel)) ||
+       matches_query_text(q_low, q_norm, panel_key(panel)) {
+        return true
+    }
+    if is_derived {
+        if resolve_ratio_id(q_trim) is .Some(rid) && rid == row_id {
+            return true
+        }
+        for al in ratio_search_aliases(row_id) {
+            if matches_query_text(q_low, q_norm, al) {
+                return true
+            }
+        }
+    } else if find_marker_by_id(row_id) is .Some(spec) {
+        for al in spec.aliases {
+            if matches_query_text(q_low, q_norm, al) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Horizontal Range Bullet Bar geometry (`0.0..1.0`)
+// ---------------------------------------------------------------------------
+
+priv fn clamp_unit(v: f64) -> f64 {
+    if !v.is_finite() { 0.5 }
+    else if v < 0.0 { 0.0 }
+    else if v > 1.0 { 1.0 }
+    else { v }
+}
+
+priv fn norm_in_span(val: f64, lo: f64, hi: f64) -> f64 {
+    let span: f64 = hi - lo
+    if !span.is_finite() || span <= 0.000000000001 {
+        return 0.5
+    }
+    (val - lo) / span
+}
+
+/// Intersects an optional optimal sub-band `[opt_low, opt_high]` with an optional reference
+/// interval `[ref_low, ref_high]` so an optimal band can never extend outside the lab reference
+/// interval or collapse into a disjoint/zero-width sliver.
+priv fn intersect_opt_with_ref(
+    ref_low: Option<f64>,
+    ref_high: Option<f64>,
+    opt_low: Option<f64>,
+    opt_high: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    if opt_low.is_none() && opt_high.is_none() {
+        return (.None, .None)
+    }
+    let (ol_norm, oh_norm): (Option<f64>, Option<f64>) = match (opt_low, opt_high) {
+        (.Some(a), .Some(b)) => (.Some(a.min(b)), .Some(a.max(b)))
+        other => other
+    }
+    let (rl_norm, rh_norm): (Option<f64>, Option<f64>) = match (ref_low, ref_high) {
+        (.Some(a), .Some(b)) => (.Some(a.min(b)), .Some(a.max(b)))
+        other => other
+    }
+    let eff_lo: Option<f64> = match (ol_norm, rl_norm) {
+        (.Some(o), .Some(r)) => .Some(o.max(r))
+        (.Some(o), .None) => .Some(o)
+        (.None, .Some(r)) => .Some(r)
+        (.None, .None) => .None
+    }
+    let eff_hi: Option<f64> = match (oh_norm, rh_norm) {
+        (.Some(o), .Some(r)) => .Some(o.min(r))
+        (.Some(o), .None) => .Some(o)
+        (.None, .Some(r)) => .Some(r)
+        (.None, .None) => .None
+    }
+    if eff_lo is .Some(lo) && eff_hi is .Some(hi) && hi <= lo + 0.000000001 {
+        return (.None, .None)
+    }
+    (eff_lo, eff_hi)
+}
+
+/// Computes normalized `0.0..1.0` horizontal range bullet-bar coordinates for a measurement.
+/// Handles two-sided, upper-bounded (`<= hi`), lower-bounded (`>= lo`), optimal-only,
+/// missing-range, qualitative, and comparator (`<`/`>`) results cleanly without division by zero.
+priv fn compute_range_bar(
+    value_opt: Option<f64>,
+    comparator: Option<str>,
+    ref_low: Option<f64>,
+    ref_high: Option<f64>,
+    opt_low: Option<f64>,
+    opt_high: Option<f64>,
+) -> RangeBarModel {
+    let .Some(val) = value_opt else {
+        return RangeBarModel { is_censored: comparator.is_some(), comparator: comparator.clone() }
+    }
+    if !val.is_finite() {
+        return RangeBarModel { is_censored: comparator.is_some(), comparator: comparator.clone() }
+    }
+    let (eff_opt_low, eff_opt_high): (Option<f64>, Option<f64>) =
+        intersect_opt_with_ref(ref_low, ref_high, opt_low, opt_high)
+    let has_ref: bool = ref_low.is_some() || ref_high.is_some()
+    let has_opt: bool = eff_opt_low.is_some() || eff_opt_high.is_some()
+    if !has_ref && !has_opt {
+        return RangeBarModel { is_censored: comparator.is_some(), comparator: comparator.clone() }
+    }
+
+    let anchor_lo: Option<f64> = if has_ref { ref_low } else { eff_opt_low }
+    let anchor_hi: Option<f64> = if has_ref { ref_high } else { eff_opt_high }
+
+    let (track_min, track_max): (f64, f64) = match (anchor_lo, anchor_hi) {
+        (.Some(lo), .Some(hi)) => {
+            let eff_lo: f64 = lo.min(hi)
+            let eff_hi: f64 = lo.max(hi)
+            let span: f64 = if (eff_hi - eff_lo) > 0.000000001 {
+                eff_hi - eff_lo
+            } else {
+                eff_lo.abs().max(1.0) * 0.2
+            }
+            let pad: f64 = span * 0.35
+            let raw_min: f64 = eff_lo - pad
+            let t_min: f64 = if eff_lo >= 0.0 && raw_min < 0.0 { 0.0 } else { raw_min }
+            let t_max: f64 = eff_hi + pad
+            (t_min, t_max)
+        }
+        (.None, .Some(hi)) => {
+            let base: f64 = hi.abs().max(1.0)
+            let t_min: f64 = if hi >= 0.0 { 0.0 } else { hi - base }
+            let span: f64 = (hi - t_min).max(base * 0.5)
+            let t_max: f64 = hi + span * 0.45
+            (t_min, t_max)
+        }
+        (.Some(lo), .None) => {
+            let base: f64 = lo.abs().max(1.0)
+            let t_min: f64 = if lo > 0.0 { (lo - base * 0.45).max(0.0) } else { lo - base * 0.45 }
+            let high_ref: f64 = match eff_opt_high {
+                .Some(oh) => oh.max(lo + base * 0.6)
+                .None => match eff_opt_low {
+                    .Some(ol) => ol.max(lo) + base * 0.8
+                    .None => lo + base * 1.15
+                }
+            }
+            let t_max: f64 = high_ref + (high_ref - lo).max(base * 0.2) * 0.25
+            (t_min, t_max)
+        }
+        (.None, .None) => (0.0, 1.0)
+    }
+
+    let eff_max: f64 = if track_max > track_min + 0.000000001 { track_max } else { track_min + 1.0 }
+
+    let (ref_start, ref_end): (Option<f64>, Option<f64>) = match (ref_low, ref_high) {
+        (.Some(lo), .Some(hi)) => {
+            let a: f64 = clamp_unit(norm_in_span(lo.min(hi), track_min, eff_max))
+            let b: f64 = clamp_unit(norm_in_span(lo.max(hi), track_min, eff_max))
+            let s: f64 = a.min(b)
+            let e: f64 = a.max(b)
+            if e - s > 0.000001 { (.Some(s), .Some(e)) } else { (.None, .None) }
+        }
+        (.None, .Some(hi)) => {
+            let e: f64 = clamp_unit(norm_in_span(hi, track_min, eff_max))
+            if e > 0.000001 { (.Some(0.0), .Some(e)) } else { (.None, .None) }
+        }
+        (.Some(lo), .None) => {
+            let s: f64 = clamp_unit(norm_in_span(lo, track_min, eff_max))
+            if 1.0 - s > 0.000001 { (.Some(s), .Some(1.0)) } else { (.None, .None) }
+        }
+        (.None, .None) => (.None, .None)
+    }
+
+    let (opt_start, opt_end): (Option<f64>, Option<f64>) = match (eff_opt_low, eff_opt_high) {
+        (.Some(lo), .Some(hi)) => {
+            let a: f64 = clamp_unit(norm_in_span(lo.min(hi), track_min, eff_max))
+            let b: f64 = clamp_unit(norm_in_span(lo.max(hi), track_min, eff_max))
+            let s: f64 = a.min(b)
+            let e: f64 = a.max(b)
+            if e - s > 0.000001 { (.Some(s), .Some(e)) } else { (.None, .None) }
+        }
+        (.None, .Some(hi)) => {
+            let e: f64 = clamp_unit(norm_in_span(hi, track_min, eff_max))
+            if e > 0.000001 { (.Some(0.0), .Some(e)) } else { (.None, .None) }
+        }
+        (.Some(lo), .None) => {
+            let s: f64 = clamp_unit(norm_in_span(lo, track_min, eff_max))
+            if 1.0 - s > 0.000001 { (.Some(s), .Some(1.0)) } else { (.None, .None) }
+        }
+        (.None, .None) => (.None, .None)
+    }
+
+    let raw_pos: f64 = norm_in_span(val, track_min, eff_max)
+    let overflow_low: bool = raw_pos < 0.0
+    let overflow_high: bool = raw_pos > 1.0
+
+    RangeBarModel {
+        has_bar: true,
+        track_min,
+        track_max: eff_max,
+        ref_start,
+        ref_end,
+        opt_start,
+        opt_end,
+        value_pos: clamp_unit(raw_pos),
+        overflow_low,
+        overflow_high,
+        is_censored: comparator.is_some(),
+        comparator: comparator.clone(),
+    }
+}
+
+/// Computes `RangeBarModel` on canonical US values so US <-> SI unit toggles (including affine
+/// HbA1c with one-sided lab references) preserve exact bar coordinates and overflow flags.
+priv fn compute_range_bar_for_spec(
+    us_value: Option<f64>,
+    comparator: Option<str>,
+    ref_lo_us: Option<f64>,
+    ref_hi_us: Option<f64>,
+    opt_lo_us: Option<f64>,
+    opt_hi_us: Option<f64>,
+    spec: MarkerSpec,
+    units: UnitSystem,
+) -> RangeBarModel {
+    let us_bar: RangeBarModel = compute_range_bar(
+        us_value,
+        comparator,
+        ref_lo_us,
+        ref_hi_us,
+        opt_lo_us,
+        opt_hi_us,
+    )
+    if !us_bar.has_bar {
+        return us_bar
+    }
+    RangeBarModel {
+        track_min: value_in_units(spec, us_bar.track_min, units),
+        track_max: value_in_units(spec, us_bar.track_max, units),
+        ..us_bar
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calendar-time-proportional mini sparklines
+// ---------------------------------------------------------------------------
+
+priv fn build_sparkline_from_pairs(
+    vals: [(i64, u64, f64)],
+    ticks: [CalendarTick],
+    active_draw_id: Option<i64>,
+    ref_low: Option<f64>,
+    ref_high: Option<f64>,
+) -> SparklineModel {
+    if vals.is_empty() {
+        return SparklineModel {}
+    }
+    let y_lo: f64 = vals[0u64].2
+    let y_hi: f64 = vals[0u64].2
+    for (_, _, v) in vals {
+        if v < y_lo { y_lo = v }
+        if v > y_hi { y_hi = v }
+    }
+    if ref_low is .Some(rl) {
+        if rl < y_lo { y_lo = rl }
+        if rl > y_hi { y_hi = rl }
+    }
+    if ref_high is .Some(rh) {
+        if rh < y_lo { y_lo = rh }
+        if rh > y_hi { y_hi = rh }
+    }
+    let span: f64 = y_hi - y_lo
+    let (pad_lo, pad_hi): (f64, f64) = if span > 0.000000001 {
+        let p: f64 = span * 0.1
+        (y_lo - p, y_hi + p)
+    } else {
+        let d: f64 = y_lo.abs().max(1.0) * 0.1
+        (y_lo - d, y_hi + d)
+    }
+
+    let pts: Vec<SparklinePoint> = []
+    let active_idx: Option<u64> = .None
+    let n: u64 = vals.len()
+    for i in 0u64..n {
+        let (did, draw_idx, v): (i64, u64, f64) = vals[i]
+        let x: f64 = if draw_idx < ticks.len() { ticks[draw_idx].x } else { 0.5 }
+        let y: f64 = clamp_unit(norm_in_span(v, pad_lo, pad_hi))
+        let is_gap_after: bool = if i + 1u64 < n {
+            vals[i + 1u64].1 > draw_idx + 1u64
+        } else {
+            false
+        }
+        if active_draw_id is .Some(ad) && ad == did {
+            active_idx = .Some(i)
+        }
+        pts.push(SparklinePoint { draw_id: did, x, y, is_gap_after })
+    }
+
+    let rl_y: Option<f64> = match ref_low {
+        .Some(rl) => .Some(clamp_unit(norm_in_span(rl, pad_lo, pad_hi)))
+        .None => .None
+    }
+    let rh_y: Option<f64> = match ref_high {
+        .Some(rh) => .Some(clamp_unit(norm_in_span(rh, pad_lo, pad_hi)))
+        .None => .None
+    }
+
+    SparklineModel {
+        points: pts,
+        active_index: active_idx,
+        ref_low_y: rl_y,
+        ref_high_y: rh_y,
+    }
+}
+
+priv fn draw_index_map(draws: [DrawHeader]) -> Map<i64, u64> {
+    let m: Map<i64, u64> = Map.new()
+    for i in 0u64..draws.len() {
+        m.insert(draws[i].id, i)
+    }
+    m
+}
+
+priv fn marker_sparkline(
+    m: MarkerStats,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+    active_draw_id: Option<i64>,
+) -> SparklineModel {
+    let pairs: Vec<(i64, u64, f64)> = []
+    for p in m.points {
+        if p.display_value is .Some(v) {
+            let di: u64 = draw_idx_by_id.lookup(p.draw_id) ?? 0u64
+            pairs.push((p.draw_id, di, v))
+        }
+    }
+    build_sparkline_from_pairs(pairs.view_of(), ticks, active_draw_id, m.ref_low, m.ref_high)
+}
+
+priv fn ratio_sparkline(
+    r: DerivedRatioStats,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+    active_draw_id: Option<i64>,
+) -> SparklineModel {
+    let pairs: Vec<(i64, u64, f64)> = []
+    for p in r.points {
+        let di: u64 = draw_idx_by_id.lookup(p.draw_id) ?? 0u64
+        pairs.push((p.draw_id, di, p.value))
+    }
+    build_sparkline_from_pairs(pairs.view_of(), ticks, active_draw_id, r.ref_low, r.ref_high)
+}
+
+// ---------------------------------------------------------------------------
+// Per-draw longitudinal trend & personal Z-score evaluation (no future leakage)
+// ---------------------------------------------------------------------------
+
+priv fn eval_trend_and_z_at(
+    vals: [f64],
+    us_quantum: f64,
+    display_scale: f64,
+    move flags_in: Vec<str>,
+    actionable_in: bool,
+) -> (Option<f64>, Vec<str>, bool) {
+    let flags: Vec<str> = move flags_in
+    let actionable: bool = actionable_in
+    let n: u64 = vals.len()
+    let personal_z: Option<f64> = .None
+    if n >= 3u64 {
+        let v0: f64 = vals[n - 3u64]
+        let v1: f64 = vals[n - 2u64]
+        let v2: f64 = vals[n - 1u64]
+        let d0: f64 = if v0.abs() > 0.000000000000001 { v0.abs() } else { 1.0 }
+        let d1: f64 = if v1.abs() > 0.000000000000001 { v1.abs() } else { 1.0 }
+        let step_eps: f64 = 0.01 - 0.000000001
+        let cum_eps: f64 = 0.05 - 0.000000001
+        if ((v1 - v0) / d0) >= step_eps && ((v2 - v1) / d1) >= step_eps && ((v2 - v0) / d0) >= cum_eps {
+            flags.push("RISING_3X")
+            actionable = true
+        } else if ((v0 - v1) / d0) >= step_eps && ((v1 - v2) / d1) >= step_eps && ((v0 - v2) / d0) >= cum_eps {
+            flags.push("FALLING_3X")
+            actionable = true
+        }
+
+        let (p_mean, p_sd_opt): (f64, Option<f64>) = mean_and_sd(vals[0u64..n - 1u64])
+        let min_sd: f64 = (p_mean.abs() * 0.01).max(us_quantum * display_scale * 0.5).max(0.000001)
+        if p_sd_opt is .Some(p_sd) && (p_sd + 0.000000000001) >= min_sd {
+            let z: f64 = (v2 - p_mean) / p_sd
+            personal_z = .Some(z)
+            let denom: f64 = if p_mean.abs() > 0.000000000000001 { p_mean.abs() } else { 1.0 }
+            if (z.abs() + 0.000000001) >= 2.0 && ((v2 - p_mean).abs() / denom) >= cum_eps {
+                flags.push("Z=${format_signed_z(z)}")
+                actionable = true
+            }
+        }
+    }
+    (personal_z, flags, actionable)
+}
+
+priv fn us_quantum_for_decimals(decimals: u64) -> f64 {
+    match decimals {
+        0u64 => 1.0
+        1u64 => 0.1
+        2u64 => 0.01
+        _ => 0.001
+    }
+}
+
+priv fn ratio_scale_and_us_decimals(ratio_id: str, units: UnitSystem) -> (f64, u64) {
+    let is_si: bool = units is .Si
+    if ratio_id == "non_hdl" {
+        return (if is_si { 1.0 / 38.67 } else { 1.0 }, 0u64)
+    }
+    if ratio_id == "tg_hdl" {
+        let f: f64 = (1.0 / 88.57) / (1.0 / 38.67)
+        return (if is_si { f } else { 1.0 }, 2u64)
+    }
+    if ratio_id == "bun_cr" || ratio_id == "tsat" {
+        return (1.0, 1u64)
+    }
+    (1.0, 2u64)
+}
+
+priv fn eval_marker_at_draw(
+    m: MarkerStats,
+    target_draw_id: i64,
+    units: UnitSystem,
+    raw_idx: Map<str, StoredMeasurement>,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+) -> Option<ReportRow> {
+    let target_pos: Option<u64> = .None
+    let us_prefix: Vec<f64> = []
+    let disp_prefix: Vec<f64> = []
+
+    for i in 0u64..m.points.len() {
+        let pt: SeriesPoint = m.points[i].clone()
+        if pt.us_value is .Some(uv) {
+            us_prefix.push(uv)
+        }
+        if pt.display_value is .Some(dv) {
+            disp_prefix.push(dv)
+        }
+        if pt.draw_id == target_draw_id {
+            target_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = target_pos else { return .None }
+    let pt: SeriesPoint = m.points[pos].clone()
+
+    let spec: MarkerSpec = match find_marker_by_id(m.marker_id) {
+        .Some(s) => s
+        .None => MarkerSpec {
+            id: m.marker_id.clone(),
+            panel: m.panel,
+            ..make_custom_spec(m.display_name, m.unit)
+        }
+    }
+
+    let has_lab_ref: bool = pt.lab_ref_low_us.is_some() || pt.lab_ref_high_us.is_some()
+    let ref_lo_us: Option<f64> = if has_lab_ref { pt.lab_ref_low_us } else { spec.ref_low_us }
+    let ref_hi_us: Option<f64> = if has_lab_ref { pt.lab_ref_high_us } else { spec.ref_high_us }
+    let ref_lo_disp: Option<f64> = scale_bound(spec, ref_lo_us, units)
+    let ref_hi_disp: Option<f64> = scale_bound(spec, ref_hi_us, units)
+
+    let (status, is_out): (str, bool) = match pt.us_value {
+        .Some(uv) => classify_bounds(uv, ref_lo_us, ref_hi_us, spec.opt_low_us, spec.opt_high_us)
+        .None => classify_qualitative(pt.text_value, pt.lab_ref_text, pt.printed_flag)
+    }
+
+    let init_flags: Vec<str> = []
+    if is_out {
+        init_flags.push(status.clone())
+    } else if status == "OPTIMAL" {
+        init_flags.push("OPTIMAL")
+    }
+
+    let (personal_z, flags, actionable): (Option<f64>, Vec<str>, bool) = if pt.us_value.is_some() {
+        eval_trend_and_z_at(
+            us_prefix.view_of(),
+            us_quantum_for_decimals(spec.decimals),
+            1.0,
+            move init_flags,
+            is_out,
+        )
+    } else {
+        (.None, init_flags, is_out)
+    }
+
+    let delta_pct: Option<f64> = if pt.display_value is .Some(cur) && disp_prefix.len() >= 2u64 {
+        let prev: f64 = disp_prefix[disp_prefix.len() - 2u64]
+        if prev.abs() > 0.000000000000001 {
+            .Some(((cur - prev) / prev) * 100.0)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let tier: Option<SignalTier> = classify_signal_tier(status, flags.view_of(), actionable)
+    let (raw_display, was_converted): (str, bool) = format_raw_inspection(
+        raw_idx.lookup(raw_key(target_draw_id, m.marker_id)),
+        pt.display_value,
+        m.unit,
+    )
+
+    let bar: RangeBarModel = compute_range_bar_for_spec(
+        pt.us_value,
+        pt.comparator,
+        ref_lo_us,
+        ref_hi_us,
+        spec.opt_low_us,
+        spec.opt_high_us,
+        spec,
+        units,
+    )
+
+    .Some(ReportRow {
+        row_id: m.marker_id.clone(),
+        panel: m.panel,
+        is_derived: false,
+        display_name: m.display_name.clone(),
+        value: pt.display_value,
+        value_text: format_value_cell(pt.display_value, pt.comparator, pt.text_value, m.decimals),
+        unit: m.unit.clone(),
+        ref_text: format_ref_cell(ref_lo_disp, ref_hi_disp, pt.lab_ref_text, m.decimals),
+        opt_text: format_range_bounds(m.opt_low, m.opt_high, m.decimals),
+        raw_display,
+        was_converted,
+        delta_pct,
+        delta_text: match delta_pct { .Some(p) => format_signed_pct(p), .None => "-" },
+        personal_z,
+        z_text: match personal_z { .Some(z) => format_signed_z(z), .None => "-" },
+        status,
+        signal_tier: tier,
+        actionable,
+        flags,
+        notes: pt.notes,
+        range_bar: bar,
+        sparkline: marker_sparkline(m, draw_idx_by_id, ticks, .Some(target_draw_id)),
+    })
+}
+
+priv fn eval_ratio_at_draw(
+    r: DerivedRatioStats,
+    target_draw_id: i64,
+    units: UnitSystem,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+) -> Option<ReportRow> {
+    let target_pos: Option<u64> = .None
+    let prefix: Vec<f64> = []
+    for i in 0u64..r.points.len() {
+        let pt: RatioPoint = r.points[i].clone()
+        prefix.push(pt.value)
+        if pt.draw_id == target_draw_id {
+            target_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = target_pos else { return .None }
+    let val: f64 = r.points[pos].value
+
+    let (status, is_out): (str, bool) = classify_bounds(val, r.ref_low, r.ref_high, r.opt_low, r.opt_high)
+    let init_flags: Vec<str> = []
+    if is_out {
+        init_flags.push(status.clone())
+    } else if status == "OPTIMAL" {
+        init_flags.push("OPTIMAL")
+    }
+    let (scale, us_dec): (f64, u64) = ratio_scale_and_us_decimals(r.id, units)
+    let (personal_z, flags, actionable): (Option<f64>, Vec<str>, bool) = eval_trend_and_z_at(
+        prefix.view_of(),
+        us_quantum_for_decimals(us_dec),
+        scale,
+        move init_flags,
+        is_out,
+    )
+
+    let delta_pct: Option<f64> = if prefix.len() >= 2u64 {
+        let prev: f64 = prefix[prefix.len() - 2u64]
+        if prev.abs() > 0.000001 {
+            .Some(((val - prev) / prev) * 100.0)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let tier: Option<SignalTier> = classify_signal_tier(status, flags.view_of(), actionable)
+    let bar: RangeBarModel = compute_range_bar(.Some(val), .None, r.ref_low, r.ref_high, r.opt_low, r.opt_high)
+
+    .Some(ReportRow {
+        row_id: r.id.clone(),
+        panel: r.panel,
+        is_derived: true,
+        display_name: "\u{21b3} ${r.name}",
+        value: .Some(val),
+        value_text: format_num(val, r.decimals),
+        unit: r.unit.clone(),
+        ref_text: format_range_bounds(r.ref_low, r.ref_high, r.decimals),
+        opt_text: format_range_bounds(r.opt_low, r.opt_high, r.decimals),
+        raw_display: "",
+        was_converted: false,
+        delta_pct,
+        delta_text: match delta_pct { .Some(p) => format_signed_pct(p), .None => "-" },
+        personal_z,
+        z_text: match personal_z { .Some(z) => format_signed_z(z), .None => "-" },
+        status,
+        signal_tier: tier,
+        actionable,
+        flags,
+        notes: .None,
+        range_bar: bar,
+        sparkline: ratio_sparkline(r, draw_idx_by_id, ticks, .Some(target_draw_id)),
+    })
+}
+
+priv fn build_all_draw_metas(draws: [DrawHeader], draws_meta: [DrawSummaryRow]) -> Vec<DrawMeta> {
+    let meta_idx: Map<i64, DrawSummaryRow> = index_draw_summaries(draws_meta)
+    let n: u64 = draws.len()
+    let out: Vec<DrawMeta> = []
+    for i in 0u64..n {
+        let d: DrawHeader = draws[i].clone()
+        let (notes, source_file, specimen): (str, str, Option<str>) = match meta_idx.lookup(d.id) {
+            .Some(dm) => (dm.notes.clone(), dm.source_file.clone(), dm.specimen.clone())
+            .None => ("", "", .None)
+        }
+        out.push(DrawMeta {
+            draw_id: d.id,
+            draw_date: d.draw_date,
+            lab_name: d.lab_name,
+            fasted: d.fasted,
+            notes,
+            source_file,
+            specimen,
+            draw_index: i,
+            draw_count: n,
+        })
+    }
+    out
+}
+
+/// Builds the Single-Draw Report View Model for `selected_draw_id` (defaults to newest draw).
+/// Panels follow the fixed 11+1 canonical hierarchy, rows preserve Stage 1 canonical ordering
+/// (including inline derived ratios), Key Signals are tiered `OutOfRef -> TrendOrOutlier -> Suboptimal`,
+/// and `filter` acts as a pure order-preserving subsequence mask.
+priv fn build_report_view(
+    report: AnalysisReport,
+    draws_meta: [DrawSummaryRow],
+    raw_rows: [StoredMeasurement],
+    selected_draw_id: Option<i64>,
+    filter: FilterState,
+) -> ReportViewModel {
+    let all_draws: Vec<DrawMeta> = build_all_draw_metas(report.draws.view_of(), draws_meta)
+    if all_draws.is_empty() {
+        return ReportViewModel {
+            has_draws: false,
+            units: report.units,
+            draw: .None,
+            all_draws: [],
+            marker_count: 0u64,
+            ratio_count: 0u64,
+            total_rows_unfiltered: 0u64,
+            visible_rows: 0u64,
+            flagged_count: 0u64,
+            out_of_ref_count: 0u64,
+            signals: [],
+            panels: [],
+        }
+    }
+
+    let chosen_idx: u64 = all_draws.len() - 1u64
+    if selected_draw_id is .Some(want_id) {
+        for i in 0u64..all_draws.len() {
+            if all_draws[i].draw_id == want_id {
+                chosen_idx = i
+                break
+            }
+        }
+    }
+    let chosen_draw: DrawMeta = all_draws[chosen_idx].clone()
+    let target_id: i64 = chosen_draw.draw_id
+
+    let raw_idx: Map<str, StoredMeasurement> = index_raw_measurements(raw_rows)
+    let draw_idx_by_id: Map<i64, u64> = draw_index_map(report.draws.view_of())
+    let (ticks, _span): (Vec<CalendarTick>, i64) = build_calendar_ticks(report.draws.view_of())
+    let slot_ranks: Map<str, u64> = canonical_slot_ranks()
+
+    let signals_out: Vec<KeySignal> = []
+    let signals_trend: Vec<KeySignal> = []
+    let signals_subopt: Vec<KeySignal> = []
+    let panels_out: Vec<ReportPanelGroup> = []
+
+    let marker_count: u64 = 0u64
+    let ratio_count: u64 = 0u64
+    let total_rows_unfiltered: u64 = 0u64
+    let visible_rows: u64 = 0u64
+    let flagged_count: u64 = 0u64
+    let out_of_ref_count: u64 = 0u64
+
+    for p in all_panels() {
+        let canonical_rows: Vec<PanelRow> = panel_rows_for_panel(report, p, false, slot_ranks)
+        let panel_visible: Vec<ReportRow> = []
+        let panel_total: u64 = 0u64
+        let panel_flagged: u64 = 0u64
+        let panel_oor: u64 = 0u64
+
+        for pr in canonical_rows {
+            let row_opt: Option<ReportRow> = match pr {
+                .Marker(m) => eval_marker_at_draw(m, target_id, report.units, raw_idx, draw_idx_by_id, ticks.view_of())
+                .Ratio(r) => eval_ratio_at_draw(r, target_id, report.units, draw_idx_by_id, ticks.view_of())
+            }
+            let .Some(row) = row_opt else { continue }
+
+            total_rows_unfiltered += 1u64
+            panel_total += 1u64
+            if row.is_derived {
+                ratio_count += 1u64
+            } else {
+                marker_count += 1u64
+            }
+
+            if row.actionable {
+                flagged_count += 1u64
+                panel_flagged += 1u64
+            }
+            if row.signal_tier is .Some(.OutOfRef) {
+                out_of_ref_count += 1u64
+                panel_oor += 1u64
+            }
+
+            if row.signal_tier is .Some(tier) {
+                let sig = KeySignal {
+                    tier,
+                    row_id: row.row_id.clone(),
+                    panel: row.panel,
+                    panel_key: panel_key(row.panel),
+                    is_derived: row.is_derived,
+                    display_name: row.display_name.clone(),
+                    value_text: row.value_text.clone(),
+                    unit: row.unit.clone(),
+                    status: row.status.clone(),
+                    flags: row.flags.clone(),
+                    summary_tag: build_signal_summary_tag(row.status, row.flags.view_of(), tier),
+                    delta_pct: row.delta_pct,
+                    delta_text: row.delta_text.clone(),
+                }
+                match tier {
+                    .OutOfRef => signals_out.push(sig)
+                    .TrendOrOutlier => signals_trend.push(sig)
+                    .Suboptimal => signals_subopt.push(sig)
+                }
+            }
+
+            if matches_filter_row(filter, row.row_id, row.display_name, row.panel, row.is_derived, row.actionable, row.signal_tier) {
+                visible_rows += 1u64
+                panel_visible.push(row)
+            }
+        }
+
+        if !panel_visible.is_empty() {
+            panels_out.push(ReportPanelGroup {
+                panel: p,
+                panel_key: panel_key(p),
+                title: panel_title(p),
+                total_count: panel_total,
+                flagged_count: panel_flagged,
+                out_of_ref_count: panel_oor,
+                rows: panel_visible,
+            })
+        }
+    }
+
+    let signals: Vec<KeySignal> = []
+    for s in move signals_out { signals.push(move s) }
+    for s in move signals_trend { signals.push(move s) }
+    for s in move signals_subopt { signals.push(move s) }
+
+    ReportViewModel {
+        has_draws: true,
+        units: report.units,
+        draw: .Some(chosen_draw),
+        all_draws,
+        marker_count,
+        ratio_count,
+        total_rows_unfiltered,
+        visible_rows,
+        flagged_count,
+        out_of_ref_count,
+        signals,
+        panels: panels_out,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Longitudinal History View Model (`build_history_view`)
+// ---------------------------------------------------------------------------
+
+priv struct RawSeriesData {
+    row_id: str
+    is_derived: bool
+    display_name: str
+    panel: Panel
+    unit: str
+    us_unit_key: str
+    us_scale_anchor: f64
+    decimals: u64
+    ref_low: Option<f64>
+    ref_high: Option<f64>
+    ref_text: str
+    opt_low: Option<f64>
+    opt_high: Option<f64>
+    opt_text: str
+    mean: Option<f64>
+    sd: Option<f64>
+    latest_text: str
+    status: str
+    signal_tier: Option<SignalTier>
+    flags: Vec<str>
+    points: Vec<ChartPoint>
+    table_rows: Vec<HistoryTableRow>
+}
+
+priv fn ratio_us_unit_key(ratio_id: str) -> str {
+    if ratio_id == "non_hdl" {
+        return normalize_unit("mg/dL")
+    }
+    if ratio_id == "homa_ir" {
+        return "index"
+    }
+    if ratio_id == "tsat" || ratio_id == "free_t_pct" {
+        return "%"
+    }
+    "ratio"
+}
+
+priv fn is_generic_overlay_unit(u_key: str) -> bool {
+    u_key == "ratio" || u_key == "index" || u_key == "%" || u_key == "mg/dl ratio"
+}
+
+priv fn compute_us_scale_anchor(us_vals: [f64], ref_lo: Option<f64>, ref_hi: Option<f64>) -> f64 {
+    let hi: f64 = 0.0
+    for v in us_vals {
+        let a: f64 = v.abs()
+        if a > hi { hi = a }
+    }
+    if ref_lo is .Some(v) && v.abs() > hi { hi = v.abs() }
+    if ref_hi is .Some(v) && v.abs() > hi { hi = v.abs() }
+    hi
+}
+
+priv fn collect_marker_series_data(
+    m: MarkerStats,
+    units: UnitSystem,
+    raw_idx: Map<str, StoredMeasurement>,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+) -> RawSeriesData {
+    let spec: MarkerSpec = match find_marker_by_id(m.marker_id) {
+        .Some(s) => s
+        .None => MarkerSpec {
+            id: m.marker_id.clone(),
+            panel: m.panel,
+            ..make_custom_spec(m.display_name, m.unit)
+        }
+    }
+    let us_prefix: Vec<f64> = []
+    let disp_prefix: Vec<f64> = []
+    let num_pts: Vec<ChartPoint> = []
+    let table_rows: Vec<HistoryTableRow> = []
+
+    for pt in m.points {
+        let di: u64 = draw_idx_by_id.lookup(pt.draw_id) ?? 0u64
+        let (x, epoch_days): (f64, Option<i64>) = if di < ticks.len() {
+            (ticks[di].x, ticks[di].epoch_days)
+        } else {
+            (0.5, parse_iso_days(pt.draw_date))
+        }
+        if pt.us_value is .Some(uv) { us_prefix.push(uv) }
+        if pt.display_value is .Some(dv) { disp_prefix.push(dv) }
+
+        let has_lab_ref: bool = pt.lab_ref_low_us.is_some() || pt.lab_ref_high_us.is_some()
+        let ref_lo_us: Option<f64> = if has_lab_ref { pt.lab_ref_low_us } else { spec.ref_low_us }
+        let ref_hi_us: Option<f64> = if has_lab_ref { pt.lab_ref_high_us } else { spec.ref_high_us }
+        let ref_lo_disp: Option<f64> = scale_bound(spec, ref_lo_us, units)
+        let ref_hi_disp: Option<f64> = scale_bound(spec, ref_hi_us, units)
+
+        let (st, is_out): (str, bool) = match pt.us_value {
+            .Some(uv) => classify_bounds(uv, ref_lo_us, ref_hi_us, spec.opt_low_us, spec.opt_high_us)
+            .None => classify_qualitative(pt.text_value, pt.lab_ref_text, pt.printed_flag)
+        }
+        let init_flags: Vec<str> = []
+        if is_out { init_flags.push(st.clone()) } else if st == "OPTIMAL" { init_flags.push("OPTIMAL") }
+        let (pz, pflags, pact): (Option<f64>, Vec<str>, bool) = if pt.us_value.is_some() {
+            eval_trend_and_z_at(us_prefix.view_of(), us_quantum_for_decimals(spec.decimals), 1.0, move init_flags, is_out)
+        } else {
+            (.None, init_flags, is_out)
+        }
+        let pt_tier: Option<SignalTier> = classify_signal_tier(st, pflags.view_of(), pact)
+
+        let delta_pct: Option<f64> = if pt.display_value is .Some(cur) && disp_prefix.len() >= 2u64 {
+            let prev: f64 = disp_prefix[disp_prefix.len() - 2u64]
+            if prev.abs() > 0.000000000000001 { .Some(((cur - prev) / prev) * 100.0) } else { .None }
+        } else {
+            .None
+        }
+        let delta_text: str = match delta_pct { .Some(p) => format_signed_pct(p), .None => "-" }
+        let z_text: str = match pz { .Some(z) => format_signed_z(z), .None => "-" }
+        let val_text: str = format_value_cell(pt.display_value, pt.comparator, pt.text_value, m.decimals)
+        let (raw_display, was_converted): (str, bool) = format_raw_inspection(
+            raw_idx.lookup(raw_key(pt.draw_id, m.marker_id)),
+            pt.display_value,
+            m.unit,
+        )
+
+        table_rows.push(HistoryTableRow {
+            draw_id: pt.draw_id,
+            draw_date: pt.draw_date.clone(),
+            lab_name: pt.lab_name.clone(),
+            value_text: val_text.clone(),
+            unit: m.unit.clone(),
+            raw_display: raw_display.clone(),
+            was_converted,
+            ref_text: format_ref_cell(ref_lo_disp, ref_hi_disp, pt.lab_ref_text, m.decimals),
+            delta_pct,
+            delta_text: delta_text.clone(),
+            personal_z: pz,
+            z_text: z_text.clone(),
+            status: st.clone(),
+            signal_tier: pt_tier,
+            notes: pt.notes.clone(),
+        })
+
+        if pt.display_value is .Some(dv) {
+            num_pts.push(ChartPoint {
+                draw_id: pt.draw_id,
+                draw_date: pt.draw_date.clone(),
+                lab_name: pt.lab_name.clone(),
+                draw_index: di,
+                epoch_days,
+                x,
+                y: 0.5,
+                normalized_value: dv,
+                value_text: val_text,
+                unit: m.unit.clone(),
+                comparator: pt.comparator.clone(),
+                raw_display,
+                was_converted,
+                delta_pct,
+                delta_text,
+                personal_z: pz,
+                z_text,
+                status: st,
+                signal_tier: pt_tier,
+                is_gap_after: false,
+                gap_draws_after: 0u64,
+                gap_days_after: .None,
+                notes: pt.notes.clone(),
+            })
+        }
+    }
+
+    // Annotate intermediate-draw gaps between consecutive numeric points.
+    for i in 0u64..num_pts.len() {
+        if i + 1u64 < num_pts.len() {
+            let cur_di: u64 = num_pts[i].draw_index
+            let nxt_di: u64 = num_pts[i + 1u64].draw_index
+            if nxt_di > cur_di + 1u64 {
+                num_pts[i].is_gap_after = true
+                num_pts[i].gap_draws_after = nxt_di - cur_di - 1u64
+            }
+            if num_pts[i].epoch_days is .Some(d0) && num_pts[i + 1u64].epoch_days is .Some(d1) {
+                num_pts[i].gap_days_after = .Some(d1 - d0)
+            }
+        }
+    }
+
+    let last_ref_lo_us: Option<f64> = if !m.points.is_empty() {
+        let lp: SeriesPoint = m.points[m.points.len() - 1u64].clone()
+        if lp.lab_ref_low_us.is_some() || lp.lab_ref_high_us.is_some() { lp.lab_ref_low_us } else { spec.ref_low_us }
+    } else {
+        spec.ref_low_us
+    }
+    let last_ref_hi_us: Option<f64> = if !m.points.is_empty() {
+        let lp: SeriesPoint = m.points[m.points.len() - 1u64].clone()
+        if lp.lab_ref_low_us.is_some() || lp.lab_ref_high_us.is_some() { lp.lab_ref_high_us } else { spec.ref_high_us }
+    } else {
+        spec.ref_high_us
+    }
+    let us_anchor: f64 = compute_us_scale_anchor(us_prefix.view_of(), last_ref_lo_us, last_ref_hi_us)
+    let tier: Option<SignalTier> = classify_signal_tier(m.range_status, m.flags.view_of(), m.actionable)
+    RawSeriesData {
+        row_id: m.marker_id.clone(),
+        is_derived: false,
+        display_name: m.display_name.clone(),
+        panel: m.panel,
+        unit: m.unit.clone(),
+        us_unit_key: normalize_unit(spec.us_unit),
+        us_scale_anchor: us_anchor,
+        decimals: m.decimals,
+        ref_low: m.ref_low,
+        ref_high: m.ref_high,
+        ref_text: format_ref_cell(m.ref_low, m.ref_high, m.ref_text, m.decimals),
+        opt_low: m.opt_low,
+        opt_high: m.opt_high,
+        opt_text: format_range_bounds(m.opt_low, m.opt_high, m.decimals),
+        mean: m.mean,
+        sd: m.sd,
+        latest_text: format_value_cell(m.latest, m.latest_comparator, m.latest_text, m.decimals),
+        status: m.range_status.clone(),
+        signal_tier: tier,
+        flags: m.flags.clone(),
+        points: num_pts,
+        table_rows,
+    }
+}
+
+priv fn collect_ratio_series_data(
+    r: DerivedRatioStats,
+    units: UnitSystem,
+    draws: [DrawHeader],
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+) -> RawSeriesData {
+    let prefix: Vec<f64> = []
+    let num_pts: Vec<ChartPoint> = []
+    let table_rows: Vec<HistoryTableRow> = []
+    let (scale, us_dec): (f64, u64) = ratio_scale_and_us_decimals(r.id, units)
+    let ref_text: str = format_range_bounds(r.ref_low, r.ref_high, r.decimals)
+
+    for pt in r.points {
+        let di: u64 = draw_idx_by_id.lookup(pt.draw_id) ?? 0u64
+        let lab_name: str = if di < draws.len() { draws[di].lab_name.clone() } else { "" }
+        let (x, epoch_days): (f64, Option<i64>) = if di < ticks.len() {
+            (ticks[di].x, ticks[di].epoch_days)
+        } else {
+            (0.5, parse_iso_days(pt.draw_date))
+        }
+        prefix.push(pt.value)
+
+        let (st, is_out): (str, bool) = classify_bounds(pt.value, r.ref_low, r.ref_high, r.opt_low, r.opt_high)
+        let init_flags: Vec<str> = []
+        if is_out { init_flags.push(st.clone()) } else if st == "OPTIMAL" { init_flags.push("OPTIMAL") }
+        let (pz, pflags, pact): (Option<f64>, Vec<str>, bool) = eval_trend_and_z_at(
+            prefix.view_of(),
+            us_quantum_for_decimals(us_dec),
+            scale,
+            move init_flags,
+            is_out,
+        )
+        let pt_tier: Option<SignalTier> = classify_signal_tier(st, pflags.view_of(), pact)
+        let delta_pct: Option<f64> = if prefix.len() >= 2u64 {
+            let prev: f64 = prefix[prefix.len() - 2u64]
+            if prev.abs() > 0.000001 { .Some(((pt.value - prev) / prev) * 100.0) } else { .None }
+        } else {
+            .None
+        }
+        let delta_text: str = match delta_pct { .Some(p) => format_signed_pct(p), .None => "-" }
+        let z_text: str = match pz { .Some(z) => format_signed_z(z), .None => "-" }
+        let val_text: str = format_num(pt.value, r.decimals)
+
+        table_rows.push(HistoryTableRow {
+            draw_id: pt.draw_id,
+            draw_date: pt.draw_date.clone(),
+            lab_name: lab_name.clone(),
+            value_text: val_text.clone(),
+            unit: r.unit.clone(),
+            raw_display: "",
+            was_converted: false,
+            ref_text: ref_text.clone(),
+            delta_pct,
+            delta_text: delta_text.clone(),
+            personal_z: pz,
+            z_text: z_text.clone(),
+            status: st.clone(),
+            signal_tier: pt_tier,
+            notes: .None,
+        })
+
+        num_pts.push(ChartPoint {
+            draw_id: pt.draw_id,
+            draw_date: pt.draw_date.clone(),
+            lab_name,
+            draw_index: di,
+            epoch_days,
+            x,
+            y: 0.5,
+            normalized_value: pt.value,
+            value_text: val_text,
+            unit: r.unit.clone(),
+            comparator: .None,
+            raw_display: "",
+            was_converted: false,
+            delta_pct,
+            delta_text,
+            personal_z: pz,
+            z_text,
+            status: st,
+            signal_tier: pt_tier,
+            is_gap_after: false,
+            gap_draws_after: 0u64,
+            gap_days_after: .None,
+            notes: .None,
+        })
+    }
+
+    for i in 0u64..num_pts.len() {
+        if i + 1u64 < num_pts.len() {
+            let cur_di: u64 = num_pts[i].draw_index
+            let nxt_di: u64 = num_pts[i + 1u64].draw_index
+            if nxt_di > cur_di + 1u64 {
+                num_pts[i].is_gap_after = true
+                num_pts[i].gap_draws_after = nxt_di - cur_di - 1u64
+            }
+            if num_pts[i].epoch_days is .Some(d0) && num_pts[i + 1u64].epoch_days is .Some(d1) {
+                num_pts[i].gap_days_after = .Some(d1 - d0)
+            }
+        }
+    }
+
+    let r_us_uk: str = ratio_us_unit_key(r.id)
+    let inv_scale: f64 = if scale > 0.000000001 { 1.0 / scale } else { 1.0 }
+    let r_us_vals: Vec<f64> = []
+    for v in prefix { r_us_vals.push(v * inv_scale) }
+    let r_ref_lo_us: Option<f64> = match r.ref_low { .Some(v) => .Some(v * inv_scale), .None => .None }
+    let r_ref_hi_us: Option<f64> = match r.ref_high { .Some(v) => .Some(v * inv_scale), .None => .None }
+    let r_us_anchor: f64 = compute_us_scale_anchor(r_us_vals.view_of(), r_ref_lo_us, r_ref_hi_us)
+    let tier: Option<SignalTier> = classify_signal_tier(r.status, r.flags.view_of(), r.actionable)
+    RawSeriesData {
+        row_id: r.id.clone(),
+        is_derived: true,
+        display_name: "\u{21b3} ${r.name}",
+        panel: r.panel,
+        unit: r.unit.clone(),
+        us_unit_key: r_us_uk,
+        us_scale_anchor: r_us_anchor,
+        decimals: r.decimals,
+        ref_low: r.ref_low,
+        ref_high: r.ref_high,
+        ref_text,
+        opt_low: r.opt_low,
+        opt_high: r.opt_high,
+        opt_text: format_range_bounds(r.opt_low, r.opt_high, r.decimals),
+        mean: r.mean,
+        sd: r.sd,
+        latest_text: format_num(r.latest, r.decimals),
+        status: r.status.clone(),
+        signal_tier: tier,
+        flags: r.flags.clone(),
+        points: num_pts,
+        table_rows,
+    }
+}
+
+priv fn find_series_data(
+    report: AnalysisReport,
+    row_id: str,
+    raw_idx: Map<str, StoredMeasurement>,
+    draw_idx_by_id: Map<i64, u64>,
+    ticks: [CalendarTick],
+) -> Option<RawSeriesData> {
+    for m in report.markers {
+        if m.marker_id == row_id {
+            return .Some(collect_marker_series_data(m, report.units, raw_idx, draw_idx_by_id, ticks))
+        }
+    }
+    for r in report.ratios {
+        if r.id == row_id {
+            return .Some(collect_ratio_series_data(r, report.units, report.draws.view_of(), draw_idx_by_id, ticks))
+        }
+    }
+    .None
+}
+
+priv fn build_y_band(
+    lo_opt: Option<f64>,
+    hi_opt: Option<f64>,
+    y_min: f64,
+    y_max: f64,
+) -> Option<YBand> {
+    match (lo_opt, hi_opt) {
+        (.Some(lo), .Some(hi)) => {
+            let a: f64 = clamp_unit(norm_in_span(lo.min(hi), y_min, y_max))
+            let b: f64 = clamp_unit(norm_in_span(lo.max(hi), y_min, y_max))
+            let s: f64 = a.min(b)
+            let e: f64 = a.max(b)
+            if e - s > 0.000001 {
+                .Some(YBand { low_norm: s, high_norm: e, low_val: .Some(lo.min(hi)), high_val: .Some(lo.max(hi)) })
+            } else {
+                .None
+            }
+        }
+        (.None, .Some(hi)) => {
+            let b: f64 = clamp_unit(norm_in_span(hi, y_min, y_max))
+            if b > 0.000001 {
+                .Some(YBand { low_norm: 0.0, high_norm: b, low_val: .None, high_val: .Some(hi) })
+            } else {
+                .None
+            }
+        }
+        (.Some(lo), .None) => {
+            let a: f64 = clamp_unit(norm_in_span(lo, y_min, y_max))
+            if 1.0 - a > 0.000001 {
+                .Some(YBand { low_norm: a, high_norm: 1.0, low_val: .Some(lo), high_val: .None })
+            } else {
+                .None
+            }
+        }
+        (.None, .None) => .None
+    }
+}
+
+priv fn empty_history_chart(move ticks: Vec<CalendarTick>, span_days: i64) -> HistoryChartModel {
+    HistoryChartModel {
+        has_selection: false,
+        primary_id: "",
+        primary_name: "",
+        primary_panel: .Custom,
+        primary_is_derived: false,
+        primary_unit: "",
+        primary_decimals: 1u64,
+        primary_ref_text: "-",
+        primary_opt_text: "-",
+        primary_latest_text: "-",
+        primary_status: "UNRANGED",
+        primary_signal_tier: .None,
+        primary_flags: [],
+        scale_mode: .Direct,
+        pinned_ids: [],
+        span_days,
+        x_ticks: ticks,
+        y_min: 0.0,
+        y_max: 1.0,
+        y_ticks: [],
+        ref_band: .None,
+        opt_band: .None,
+        mean_val: .None,
+        sd_val: .None,
+        mean_y: .None,
+        sd_low_y: .None,
+        sd_high_y: .None,
+        series: [],
+        table_rows: [],
+    }
+}
+
+priv fn build_history_chart(
+    report: AnalysisReport,
+    primary_id_opt: Option<str>,
+    pinned_ids: [str],
+    raw_idx: Map<str, StoredMeasurement>,
+    draw_idx_by_id: Map<i64, u64>,
+    move ticks: Vec<CalendarTick>,
+    span_days: i64,
+) -> HistoryChartModel {
+    let .Some(pid) = primary_id_opt else { return empty_history_chart(move ticks, span_days) }
+    let .Some(primary) = find_series_data(report, pid, raw_idx, draw_idx_by_id, ticks.view_of()) else {
+        return empty_history_chart(move ticks, span_days)
+    }
+
+    // Assemble up to MAX_OVERLAY_SERIES (4) unique numeric series: primary first, then valid numeric pinned overlays.
+    let active_data: Vec<RawSeriesData> = [primary.clone()]
+    let active_pinned_ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    seen.insert(primary.row_id.clone())
+
+    if !primary.points.is_empty() {
+        for pin_id in pinned_ids {
+            if pin_id == primary.row_id {
+                if !active_pinned_ids.contains(pin_id) {
+                    active_pinned_ids.push(pin_id.clone())
+                }
+                continue
+            }
+            if active_data.len() >= MAX_OVERLAY_SERIES || seen.contains(pin_id) {
+                continue
+            }
+            if find_series_data(report, pin_id, raw_idx, draw_idx_by_id, ticks.view_of()) is .Some(extra) {
+                if extra.points.is_empty() {
+                    continue
+                }
+                seen.insert(extra.row_id.clone())
+                active_pinned_ids.push(extra.row_id.clone())
+                active_data.push(extra)
+            }
+        }
+    }
+
+    // Share direct Y-axis scale only when 1 series, OR when all active series share the same
+    // displayed unit, avoid cross-panel generic units ("ratio"/"%"/"index"), and sit within a
+    // 5x canonical-US magnitude envelope (preventing small-magnitude markers like PSA, Free T4,
+    // Creatinine, or ApoB/ApoA1 from flatlining under larger markers).
+    let primary_disp_u: str = normalize_unit(primary.unit)
+    let can_share_direct: bool = if active_data.len() <= 1u64 {
+        true
+    } else if primary_disp_u.is_empty() {
+        false
+    } else {
+        let generic_u: bool = is_generic_overlay_unit(primary_disp_u) ||
+            is_generic_overlay_unit(primary.us_unit_key)
+        let min_anchor: f64 = primary.us_scale_anchor
+        let max_anchor: f64 = primary.us_scale_anchor
+        let units_compatible: bool = for i in 1u64..active_data.len() {
+            let sd: RawSeriesData = active_data[i].clone()
+            if normalize_unit(sd.unit) != primary_disp_u {
+                break false
+            }
+            if generic_u && sd.panel != primary.panel {
+                break false
+            }
+            if sd.us_scale_anchor < min_anchor { min_anchor = sd.us_scale_anchor }
+            if sd.us_scale_anchor > max_anchor { max_anchor = sd.us_scale_anchor }
+        } else {
+            true
+        }
+        units_compatible && min_anchor > 0.000000001 && max_anchor <= min_anchor * 5.0
+    }
+    let scale_mode: OverlayScaleMode = if can_share_direct {
+        .Direct
+    } else {
+        .Normalized
+    }
+
+    if scale_mode is .Normalized {
+        let series_out: Vec<ChartSeries> = []
+        for s_idx in 0u64..active_data.len() {
+            let sd: RawSeriesData = active_data[s_idx].clone()
+            let s_min_opt: Option<f64> = .None
+            let s_max_opt: Option<f64> = .None
+            for pt in sd.points {
+                s_min_opt = match s_min_opt { .Some(c) => .Some(c.min(pt.normalized_value)), .None => .Some(pt.normalized_value) }
+                s_max_opt = match s_max_opt { .Some(c) => .Some(c.max(pt.normalized_value)), .None => .Some(pt.normalized_value) }
+            }
+            let (s_lo, s_hi): (f64, f64) = match (s_min_opt, s_max_opt) {
+                (.Some(lo), .Some(hi)) if hi - lo > 0.000000001 => {
+                    let pad: f64 = (hi - lo) * 0.1
+                    (lo - pad, hi + pad)
+                }
+                (.Some(lo), .Some(_)) => {
+                    let pad: f64 = lo.abs().max(1.0) * 0.1
+                    (lo - pad, lo + pad)
+                }
+                _ => (0.0, 1.0)
+            }
+            let mapped_pts: Vec<ChartPoint> = []
+            for pt in move sd.points {
+                mapped_pts.push(ChartPoint { y: clamp_unit(norm_in_span(pt.normalized_value, s_lo, s_hi)), ..pt })
+            }
+            series_out.push(ChartSeries {
+                row_id: sd.row_id,
+                is_derived: sd.is_derived,
+                display_name: sd.display_name,
+                panel: sd.panel,
+                unit: sd.unit,
+                decimals: sd.decimals,
+                series_index: s_idx,
+                is_primary: s_idx == 0u64,
+                points: mapped_pts,
+            })
+        }
+
+        let norm_ticks: Vec<YAxisTick> = [
+            YAxisTick { value: 0.0, y_norm: 0.0, label: "0%" },
+            YAxisTick { value: 0.5, y_norm: 0.5, label: "50%" },
+            YAxisTick { value: 1.0, y_norm: 1.0, label: "100%" },
+        ]
+
+        return HistoryChartModel {
+            has_selection: true,
+            primary_id: primary.row_id,
+            primary_name: primary.display_name,
+            primary_panel: primary.panel,
+            primary_is_derived: primary.is_derived,
+            primary_unit: primary.unit,
+            primary_decimals: primary.decimals,
+            primary_ref_text: primary.ref_text,
+            primary_opt_text: primary.opt_text,
+            primary_latest_text: primary.latest_text,
+            primary_status: primary.status,
+            primary_signal_tier: primary.signal_tier,
+            primary_flags: primary.flags,
+            scale_mode,
+            pinned_ids: active_pinned_ids,
+            span_days,
+            x_ticks: ticks,
+            y_min: 0.0,
+            y_max: 1.0,
+            y_ticks: norm_ticks,
+            ref_band: .None,
+            opt_band: .None,
+            mean_val: primary.mean,
+            sd_val: primary.sd,
+            mean_y: .None,
+            sd_low_y: .None,
+            sd_high_y: .None,
+            series: series_out,
+            table_rows: primary.table_rows,
+        }
+    }
+
+    // Direct scale mode: pad around all active series points + primary ref/intersected-opt/mean±SD.
+    let (eff_opt_lo, eff_opt_hi): (Option<f64>, Option<f64>) =
+        intersect_opt_with_ref(primary.ref_low, primary.ref_high, primary.opt_low, primary.opt_high)
+    let lo_opt: Option<f64> = .None
+    let hi_opt: Option<f64> = .None
+    for sd in active_data {
+        for pt in sd.points {
+            lo_opt = match lo_opt { .Some(c) => .Some(c.min(pt.normalized_value)), .None => .Some(pt.normalized_value) }
+            hi_opt = match hi_opt { .Some(c) => .Some(c.max(pt.normalized_value)), .None => .Some(pt.normalized_value) }
+        }
+    }
+    if primary.ref_low is .Some(v) {
+        lo_opt = match lo_opt { .Some(c) => .Some(c.min(v)), .None => .Some(v) }
+        hi_opt = match hi_opt { .Some(c) => .Some(c.max(v)), .None => .Some(v) }
+    }
+    if primary.ref_high is .Some(v) {
+        lo_opt = match lo_opt { .Some(c) => .Some(c.min(v)), .None => .Some(v) }
+        hi_opt = match hi_opt { .Some(c) => .Some(c.max(v)), .None => .Some(v) }
+    }
+    if eff_opt_lo is .Some(v) {
+        lo_opt = match lo_opt { .Some(c) => .Some(c.min(v)), .None => .Some(v) }
+        hi_opt = match hi_opt { .Some(c) => .Some(c.max(v)), .None => .Some(v) }
+    }
+    if eff_opt_hi is .Some(v) {
+        lo_opt = match lo_opt { .Some(c) => .Some(c.min(v)), .None => .Some(v) }
+        hi_opt = match hi_opt { .Some(c) => .Some(c.max(v)), .None => .Some(v) }
+    }
+    if primary.mean is .Some(mv) && primary.sd is .Some(sv) {
+        let m_lo: f64 = mv - sv
+        let m_hi: f64 = mv + sv
+        lo_opt = match lo_opt { .Some(c) => .Some(c.min(m_lo)), .None => .Some(m_lo) }
+        hi_opt = match hi_opt { .Some(c) => .Some(c.max(m_hi)), .None => .Some(m_hi) }
+    }
+
+    let (y_min, y_max): (f64, f64) = match (lo_opt, hi_opt) {
+        (.Some(lo), .Some(hi)) => {
+            let span: f64 = hi - lo
+            if span > 0.000000001 {
+                let pad: f64 = span * 0.14
+                let raw_min: f64 = lo - pad
+                let eff_min: f64 = if lo >= 0.0 && raw_min < 0.0 { 0.0 } else { raw_min }
+                (eff_min, hi + pad)
+            } else {
+                let pad: f64 = lo.abs().max(1.0) * 0.15
+                let raw_min: f64 = lo - pad
+                let eff_min: f64 = if lo >= 0.0 && raw_min < 0.0 { 0.0 } else { raw_min }
+                (eff_min, hi + pad)
+            }
+        }
+        _ => (0.0, 1.0)
+    }
+
+    let series_out: Vec<ChartSeries> = []
+    for s_idx in 0u64..active_data.len() {
+        let sd: RawSeriesData = active_data[s_idx].clone()
+        let mapped_pts: Vec<ChartPoint> = []
+        for pt in move sd.points {
+            mapped_pts.push(ChartPoint { y: clamp_unit(norm_in_span(pt.normalized_value, y_min, y_max)), ..pt })
+        }
+        series_out.push(ChartSeries {
+            row_id: sd.row_id,
+            is_derived: sd.is_derived,
+            display_name: sd.display_name,
+            panel: sd.panel,
+            unit: sd.unit,
+            decimals: sd.decimals,
+            series_index: s_idx,
+            is_primary: s_idx == 0u64,
+            points: mapped_pts,
+        })
+    }
+
+    let y_ticks: Vec<YAxisTick> = []
+    for step in 0u64..5u64 {
+        let frac: f64 = step.to_f64() / 4.0
+        let val: f64 = y_min + (y_max - y_min) * frac
+        y_ticks.push(YAxisTick {
+            value: val,
+            y_norm: frac,
+            label: format_num(val, primary.decimals),
+        })
+    }
+
+    let has_baseline: bool = primary.points.len() >= 2u64 && primary.sd.is_some()
+    let mean_val_out: Option<f64> = if has_baseline { primary.mean } else { .None }
+    let sd_val_out: Option<f64> = if has_baseline { primary.sd } else { .None }
+    let mean_y: Option<f64> = match mean_val_out {
+        .Some(mv) => .Some(clamp_unit(norm_in_span(mv, y_min, y_max)))
+        .None => .None
+    }
+    let (sd_low_y, sd_high_y): (Option<f64>, Option<f64>) = match (mean_val_out, sd_val_out) {
+        (.Some(mv), .Some(sv)) => (
+            .Some(clamp_unit(norm_in_span(mv - sv, y_min, y_max))),
+            .Some(clamp_unit(norm_in_span(mv + sv, y_min, y_max))),
+        )
+        _ => (.None, .None)
+    }
+
+    HistoryChartModel {
+        has_selection: true,
+        primary_id: primary.row_id,
+        primary_name: primary.display_name,
+        primary_panel: primary.panel,
+        primary_is_derived: primary.is_derived,
+        primary_unit: primary.unit,
+        primary_decimals: primary.decimals,
+        primary_ref_text: primary.ref_text,
+        primary_opt_text: primary.opt_text,
+        primary_latest_text: primary.latest_text,
+        primary_status: primary.status,
+        primary_signal_tier: primary.signal_tier,
+        primary_flags: primary.flags,
+        scale_mode,
+        pinned_ids: active_pinned_ids,
+        span_days,
+        x_ticks: ticks,
+        y_min,
+        y_max,
+        y_ticks,
+        ref_band: build_y_band(primary.ref_low, primary.ref_high, y_min, y_max),
+        opt_band: build_y_band(eff_opt_lo, eff_opt_hi, y_min, y_max),
+        mean_val: mean_val_out,
+        sd_val: sd_val_out,
+        mean_y,
+        sd_low_y,
+        sd_high_y,
+        series: series_out,
+        table_rows: primary.table_rows,
+    }
+}
+
+priv fn build_marker_matrix_cells(
+    m: MarkerStats,
+    draws: [DrawHeader],
+    raw_idx: Map<str, StoredMeasurement>,
+) -> Vec<MatrixCell> {
+    let spec: MarkerSpec = match find_marker_by_id(m.marker_id) {
+        .Some(s) => s
+        .None => MarkerSpec {
+            id: m.marker_id.clone(),
+            panel: m.panel,
+            ..make_custom_spec(m.display_name, m.unit)
+        }
+    }
+    let pt_by_draw: Map<i64, SeriesPoint> = Map.new()
+    for pt in m.points {
+        pt_by_draw.insert(pt.draw_id, pt.clone())
+    }
+    let us_prefix: Vec<f64> = []
+    let cells: Vec<MatrixCell> = []
+    for d in draws {
+        match pt_by_draw.lookup(d.id) {
+            .Some(pt) => {
+                if pt.us_value is .Some(uv) { us_prefix.push(uv) }
+                let has_lab_ref: bool = pt.lab_ref_low_us.is_some() || pt.lab_ref_high_us.is_some()
+                let ref_lo_us: Option<f64> = if has_lab_ref { pt.lab_ref_low_us } else { spec.ref_low_us }
+                let ref_hi_us: Option<f64> = if has_lab_ref { pt.lab_ref_high_us } else { spec.ref_high_us }
+                let (st, is_out): (str, bool) = match pt.us_value {
+                    .Some(uv) => classify_bounds(uv, ref_lo_us, ref_hi_us, spec.opt_low_us, spec.opt_high_us)
+                    .None => classify_qualitative(pt.text_value, pt.lab_ref_text, pt.printed_flag)
+                }
+                let init_flags: Vec<str> = []
+                if is_out { init_flags.push(st.clone()) } else if st == "OPTIMAL" { init_flags.push("OPTIMAL") }
+                let (_pz, pflags, pact): (Option<f64>, Vec<str>, bool) = if pt.us_value.is_some() {
+                    eval_trend_and_z_at(
+                        us_prefix.view_of(),
+                        us_quantum_for_decimals(spec.decimals),
+                        1.0,
+                        move init_flags,
+                        is_out,
+                    )
+                } else {
+                    (.None, init_flags, is_out)
+                }
+                let tier: Option<SignalTier> = classify_signal_tier(st, pflags.view_of(), pact)
+                let (raw_display, was_converted): (str, bool) = format_raw_inspection(
+                    raw_idx.lookup(raw_key(d.id, m.marker_id)),
+                    pt.display_value,
+                    m.unit,
+                )
+                cells.push(MatrixCell {
+                    draw_id: d.id,
+                    has_value: true,
+                    value_text: format_value_cell(pt.display_value, pt.comparator, pt.text_value, m.decimals),
+                    raw_display,
+                    was_converted,
+                    status: st,
+                    signal_tier: tier,
+                })
+            }
+            .None => {
+                cells.push(MatrixCell {
+                    draw_id: d.id,
+                    has_value: false,
+                    value_text: "-",
+                    raw_display: "",
+                    was_converted: false,
+                    status: "",
+                    signal_tier: .None,
+                })
+            }
+        }
+    }
+    cells
+}
+
+priv fn build_ratio_matrix_cells(r: DerivedRatioStats, units: UnitSystem, draws: [DrawHeader]) -> Vec<MatrixCell> {
+    let pt_by_draw: Map<i64, RatioPoint> = Map.new()
+    for pt in r.points {
+        pt_by_draw.insert(pt.draw_id, pt.clone())
+    }
+    let (scale, us_dec): (f64, u64) = ratio_scale_and_us_decimals(r.id, units)
+    let prefix: Vec<f64> = []
+    let cells: Vec<MatrixCell> = []
+    for d in draws {
+        match pt_by_draw.lookup(d.id) {
+            .Some(pt) => {
+                prefix.push(pt.value)
+                let (st, is_out): (str, bool) = classify_bounds(pt.value, r.ref_low, r.ref_high, r.opt_low, r.opt_high)
+                let init_flags: Vec<str> = []
+                if is_out { init_flags.push(st.clone()) } else if st == "OPTIMAL" { init_flags.push("OPTIMAL") }
+                let (_pz, pflags, pact): (Option<f64>, Vec<str>, bool) = eval_trend_and_z_at(
+                    prefix.view_of(),
+                    us_quantum_for_decimals(us_dec),
+                    scale,
+                    move init_flags,
+                    is_out,
+                )
+                let tier: Option<SignalTier> = classify_signal_tier(st, pflags.view_of(), pact)
+                cells.push(MatrixCell {
+                    draw_id: d.id,
+                    has_value: true,
+                    value_text: format_num(pt.value, r.decimals),
+                    raw_display: "",
+                    was_converted: false,
+                    status: st,
+                    signal_tier: tier,
+                })
+            }
+            .None => {
+                cells.push(MatrixCell {
+                    draw_id: d.id,
+                    has_value: false,
+                    value_text: "-",
+                    raw_display: "",
+                    was_converted: false,
+                    status: "",
+                    signal_tier: .None,
+                })
+            }
+        }
+    }
+    cells
+}
+
+/// Builds the Longitudinal History View Model (left rail, calendar-time chart with up to 4
+/// pinned overlay series, draw-by-draw detail table, and comparison matrix) in strict Stage 1
+/// canonical 11+1 panel order with order-preserving `FilterState`.
+priv fn build_history_view(
+    report: AnalysisReport,
+    raw_rows: [StoredMeasurement],
+    selected_id: Option<str>,
+    pinned_ids: [str],
+    filter: FilterState,
+) -> HistoryViewModel {
+    if report.draws.is_empty() {
+        return HistoryViewModel {
+            has_draws: false,
+            units: report.units,
+            newest_draw_date: "",
+            draw_count: 0u64,
+            total_rows_unfiltered: 0u64,
+            visible_rows: 0u64,
+            rail_panels: [],
+            chart: empty_history_chart([], 0i64),
+            matrix: HistoryMatrixModel { draws: [], panels: [], visible_rows: 0u64 },
+        }
+    }
+
+    let n_draws: u64 = report.draws.len()
+    let newest_draw_date: str = report.draws[n_draws - 1u64].draw_date.clone()
+    let raw_idx: Map<str, StoredMeasurement> = index_raw_measurements(raw_rows)
+    let draw_idx_by_id: Map<i64, u64> = draw_index_map(report.draws.view_of())
+    let (ticks, span_days): (Vec<CalendarTick>, i64) = build_calendar_ticks(report.draws.view_of())
+    let slot_ranks: Map<str, u64> = canonical_slot_ranks()
+
+    // Determine effective selected ID: explicit if it exists in report, else first visible row, else first row overall.
+    let valid_ids: Set<str> = Set.new()
+    for m in report.markers { valid_ids.insert(m.marker_id.clone()) }
+    for r in report.ratios { valid_ids.insert(r.id.clone()) }
+
+    let first_visible_id: Option<str> = .None
+
+    // Pass 1: identify fallback selection ID in exact canonical order (only among visible rows).
+    for p in all_panels() {
+        for pr in panel_rows_for_panel(report, p, false, slot_ranks) {
+            let (rid, rname, is_der, act, tier): (str, str, bool, bool, Option<SignalTier>) = match pr {
+                .Marker(m) => (
+                    m.marker_id.clone(),
+                    m.display_name.clone(),
+                    false,
+                    m.actionable,
+                    classify_signal_tier(m.range_status, m.flags.view_of(), m.actionable),
+                )
+                .Ratio(r) => (
+                    r.id.clone(),
+                    "\u{21b3} ${r.name}",
+                    true,
+                    r.actionable,
+                    classify_signal_tier(r.status, r.flags.view_of(), r.actionable),
+                )
+            }
+            if first_visible_id.is_none() &&
+               matches_filter_row(filter, rid, rname, p, is_der, act, tier) {
+                first_visible_id = .Some(rid)
+            }
+        }
+    }
+
+    let resolved_selected_id: Option<str> = match selected_id {
+        .Some(sid) if valid_ids.contains(sid) => .Some(sid.clone())
+        _ => first_visible_id
+    }
+
+    // Build chart before rail/matrix so `chart.pinned_ids` reflects the exact capped set (<= 4).
+    let chart_ticks: Vec<CalendarTick> = ticks.clone()
+    let chart: HistoryChartModel = build_history_chart(
+        report,
+        resolved_selected_id,
+        pinned_ids,
+        raw_idx,
+        draw_idx_by_id,
+        move chart_ticks,
+        span_days,
+    )
+    let active_pinned_set: Set<str> = Set.new()
+    for pid in chart.pinned_ids {
+        active_pinned_set.insert(pid.clone())
+    }
+
+    let rail_panels: Vec<HistoryRailPanel> = []
+    let matrix_panels: Vec<MatrixPanelGroup> = []
+    let total_rows_unfiltered: u64 = 0u64
+    let visible_rows: u64 = 0u64
+
+    for p in all_panels() {
+        let canonical_rows: Vec<PanelRow> = panel_rows_for_panel(report, p, false, slot_ranks)
+        let rail_items: Vec<HistoryRailItem> = []
+        let matrix_rows: Vec<MatrixRow> = []
+        let panel_total: u64 = 0u64
+        let panel_flagged: u64 = 0u64
+
+        for pr in canonical_rows {
+            total_rows_unfiltered += 1u64
+            panel_total += 1u64
+            match pr {
+                .Marker(m) => {
+                    let tier: Option<SignalTier> = classify_signal_tier(m.range_status, m.flags.view_of(), m.actionable)
+                    if m.actionable { panel_flagged += 1u64 }
+                    if !matches_filter_row(filter, m.marker_id, m.display_name, p, false, m.actionable, tier) {
+                        continue
+                    }
+                    visible_rows += 1u64
+                    let is_stale: bool = m.latest_date != newest_draw_date
+                    let sp: SparklineModel = marker_sparkline(m, draw_idx_by_id, ticks.view_of(), .None)
+                    let is_sel: bool = match resolved_selected_id { .Some(s) => s == m.marker_id, .None => false }
+                    let is_pin: bool = active_pinned_set.contains(m.marker_id)
+                    let d_txt: str = match m.delta_pct { .Some(dp) => format_signed_pct(dp), .None => "-" }
+                    let z_txt: str = match m.personal_z { .Some(zv) => format_signed_z(zv), .None => "-" }
+                    rail_items.push(HistoryRailItem {
+                        row_id: m.marker_id.clone(),
+                        is_derived: false,
+                        display_name: m.display_name.clone(),
+                        panel: p,
+                        latest_value_text: format_value_cell(m.latest, m.latest_comparator, m.latest_text, m.decimals),
+                        unit: m.unit.clone(),
+                        latest_date: m.latest_date.clone(),
+                        is_stale,
+                        stale_label: if is_stale { "as of ${m.latest_date}" } else { "" },
+                        status: m.range_status.clone(),
+                        signal_tier: tier,
+                        actionable: m.actionable,
+                        flags: m.flags.clone(),
+                        delta_pct: m.delta_pct,
+                        delta_text: d_txt.clone(),
+                        sparkline: sp.clone(),
+                        is_selected: is_sel,
+                        is_pinned: is_pin,
+                    })
+                    matrix_rows.push(MatrixRow {
+                        row_id: m.marker_id.clone(),
+                        is_derived: false,
+                        display_name: m.display_name.clone(),
+                        panel: p,
+                        unit: m.unit.clone(),
+                        ref_text: format_ref_cell(m.ref_low, m.ref_high, m.ref_text, m.decimals),
+                        opt_text: format_range_bounds(m.opt_low, m.opt_high, m.decimals),
+                        sparkline: sp,
+                        cells: build_marker_matrix_cells(m, report.draws.view_of(), raw_idx),
+                        delta_pct: m.delta_pct,
+                        delta_text: d_txt,
+                        personal_z: m.personal_z,
+                        z_text: z_txt,
+                        status: m.range_status.clone(),
+                        signal_tier: tier,
+                        actionable: m.actionable,
+                        flags: m.flags.clone(),
+                    })
+                }
+                .Ratio(r) => {
+                    let tier: Option<SignalTier> = classify_signal_tier(r.status, r.flags.view_of(), r.actionable)
+                    if r.actionable { panel_flagged += 1u64 }
+                    let disp_name: str = "\u{21b3} ${r.name}"
+                    if !matches_filter_row(filter, r.id, disp_name, p, true, r.actionable, tier) {
+                        continue
+                    }
+                    visible_rows += 1u64
+                    let is_stale: bool = r.latest_date != newest_draw_date
+                    let sp: SparklineModel = ratio_sparkline(r, draw_idx_by_id, ticks.view_of(), .None)
+                    let is_sel: bool = match resolved_selected_id { .Some(s) => s == r.id, .None => false }
+                    let is_pin: bool = active_pinned_set.contains(r.id)
+                    let d_txt: str = match r.delta_pct { .Some(dp) => format_signed_pct(dp), .None => "-" }
+                    let z_txt: str = match r.personal_z { .Some(zv) => format_signed_z(zv), .None => "-" }
+                    rail_items.push(HistoryRailItem {
+                        row_id: r.id.clone(),
+                        is_derived: true,
+                        display_name: disp_name.clone(),
+                        panel: p,
+                        latest_value_text: format_num(r.latest, r.decimals),
+                        unit: r.unit.clone(),
+                        latest_date: r.latest_date.clone(),
+                        is_stale,
+                        stale_label: if is_stale { "as of ${r.latest_date}" } else { "" },
+                        status: r.status.clone(),
+                        signal_tier: tier,
+                        actionable: r.actionable,
+                        flags: r.flags.clone(),
+                        delta_pct: r.delta_pct,
+                        delta_text: d_txt.clone(),
+                        sparkline: sp.clone(),
+                        is_selected: is_sel,
+                        is_pinned: is_pin,
+                    })
+                    matrix_rows.push(MatrixRow {
+                        row_id: r.id.clone(),
+                        is_derived: true,
+                        display_name: disp_name,
+                        panel: p,
+                        unit: r.unit.clone(),
+                        ref_text: format_range_bounds(r.ref_low, r.ref_high, r.decimals),
+                        opt_text: format_range_bounds(r.opt_low, r.opt_high, r.decimals),
+                        sparkline: sp,
+                        cells: build_ratio_matrix_cells(r, report.units, report.draws.view_of()),
+                        delta_pct: r.delta_pct,
+                        delta_text: d_txt,
+                        personal_z: r.personal_z,
+                        z_text: z_txt,
+                        status: r.status.clone(),
+                        signal_tier: tier,
+                        actionable: r.actionable,
+                        flags: r.flags.clone(),
+                    })
+                }
+            }
+        }
+
+        if !rail_items.is_empty() {
+            rail_panels.push(HistoryRailPanel {
+                panel: p,
+                panel_key: panel_key(p),
+                title: panel_title(p),
+                total_count: panel_total,
+                flagged_count: panel_flagged,
+                items: rail_items,
+            })
+            matrix_panels.push(MatrixPanelGroup {
+                panel: p,
+                panel_key: panel_key(p),
+                title: panel_title(p),
+                rows: matrix_rows,
+            })
+        }
+    }
+
+    let matrix_cols: Vec<MatrixDrawCol> = []
+    for d in report.draws {
+        matrix_cols.push(MatrixDrawCol {
+            draw_id: d.id,
+            draw_date: d.draw_date.clone(),
+            lab_name: d.lab_name.clone(),
+            fasted: d.fasted,
+        })
+    }
+
+    HistoryViewModel {
+        has_draws: true,
+        units: report.units,
+        newest_draw_date,
+        draw_count: n_draws,
+        total_rows_unfiltered,
+        visible_rows,
+        rail_panels,
+        chart,
+        matrix: HistoryMatrixModel {
+            draws: matrix_cols,
+            panels: matrix_panels,
+            visible_rows,
+        },
+    }
+}

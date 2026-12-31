@@ -1,0 +1,574 @@
+/// Pure Blood unit tests for Stage 2 UI view models (`src/view_model.blood`):
+/// - Calendar-day epoch parsing & non-equal time-proportional X-axis scaling (including leap years)
+/// - Range bullet-bar geometry (two-sided, upper-only `<=`, lower-only `>=`, overflow, censored `<`, missing/qualitative, US/SI invariance)
+/// - Single-Draw Report View Model: draw stepping without future leakage, tiered Key Signals urgency ordering,
+///   fixed 11+1 canonical panels with inline derived ratios, raw SQLite inspection, and sparklines
+/// - Longitudinal History View Model: stale-date rail indicators, gap-dashed connectors, personal mean ± 1 SD,
+///   multi-marker overlays (shared-unit Direct vs mixed-unit Normalized, capped at 4), draw table, and comparison matrix
+/// - Order-preserving `FilterState` (`All` | `FlaggedOnly` | `OutOfRefOnly` + alias/panel/name search)
+namespace bloodwork
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn mk_row(
+    id: i64,
+    draw_id: i64,
+    draw_date: str,
+    lab_name: str,
+    marker_id: str,
+    display_name: str,
+    panel: str,
+    us_value: Option<f64>,
+    us_unit: str,
+    raw_value: Option<f64>,
+    raw_unit: str,
+    comparator: Option<str>,
+    text_value: Option<str>,
+    lab_ref_low: Option<f64>,
+    lab_ref_high: Option<f64>,
+    lab_ref_text: Option<str>,
+    printed_flag: str,
+) -> StoredMeasurement {
+    StoredMeasurement {
+        id,
+        draw_id,
+        draw_date: draw_date.clone(),
+        lab_name: lab_name.clone(),
+        fasted: 1i64,
+        marker_id: marker_id.clone(),
+        display_name: display_name.clone(),
+        panel: panel.clone(),
+        us_value,
+        us_unit: us_unit.clone(),
+        raw_value,
+        raw_unit: raw_unit.clone(),
+        comparator: comparator.clone(),
+        text_value: text_value.clone(),
+        lab_ref_low,
+        lab_ref_high,
+        lab_ref_text: lab_ref_text.clone(),
+        printed_flag: printed_flag.clone(),
+        loinc: .None,
+        specimen: .None,
+        notes: .None,
+    }
+}
+
+priv fn mk_draw_meta(id: i64, draw_date: str, lab_name: str, notes: str, marker_count: i64) -> DrawSummaryRow {
+    DrawSummaryRow {
+        id,
+        draw_date: draw_date.clone(),
+        lab_name: lab_name.clone(),
+        fasted: 1i64,
+        notes: notes.clone(),
+        source_file: "report_$id.pdf",
+        specimen: .Some("SP-$id"),
+        marker_count,
+    }
+}
+
+test "parse_iso_days handles leap years, epoch, invalid dates, and calendar-proportional X axis" {
+    assert parse_iso_days("1970-01-01") == .Some(0i64)
+    assert parse_iso_days("1970-01-02") == .Some(1i64)
+    assert parse_iso_days("2024-02-29").is_some()
+    assert parse_iso_days("2023-02-29").is_none()
+    assert parse_iso_days("2024-13-01").is_none()
+    assert parse_iso_days("2024-04-31").is_none()
+    assert parse_iso_days("not-a-date").is_none()
+
+    // 2024 is a leap year (366 days from 2024-01-01 to 2025-01-01).
+    let d0: i64 = parse_iso_days("2024-01-01") ?? 0i64
+    let d1: i64 = parse_iso_days("2024-02-01") ?? 0i64
+    let d2: i64 = parse_iso_days("2025-01-01") ?? 0i64
+    assert (d1 - d0) == 31i64
+    assert (d2 - d0) == 366i64
+
+    // Build 3 unevenly spaced draws: 2024-01-01, 2024-02-01 (+31d), 2025-01-01 (+366d).
+    let rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 10i64, "2024-01-01", "Quest", "ldl", "LDL-C", "lipids", .Some(95.0), "mg/dL", .Some(95.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 20i64, "2024-02-01", "Quest", "ldl", "LDL-C", "lipids", .Some(105.0), "mg/dL", .Some(105.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 30i64, "2025-01-01", "SYNLAB", "ldl", "LDL-C", "lipids", .Some(115.0), "mg/dL", .Some(2.97), "mmol/L", .None, .None, .None, .None, .None, ""),
+    ]
+    let report: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
+    let hvm: HistoryViewModel = build_history_view(report, rows.view_of(), .Some("ldl"), [], FilterState {})
+
+    assert hvm.chart.span_days == 366i64
+    assert hvm.chart.x_ticks.len() == 3u64
+    assert approx_eq(hvm.chart.x_ticks[0u64].x, 0.0, 0.0001)
+    // Must be ~31/366 = 0.0847, NEVER equal spacing 0.5!
+    assert approx_eq(hvm.chart.x_ticks[1u64].x, 31.0 / 366.0, 0.0001)
+    assert hvm.chart.x_ticks[1u64].x < 0.15
+    assert approx_eq(hvm.chart.x_ticks[2u64].x, 1.0, 0.0001)
+
+    // Sparkline X coordinates also obey calendar-day spacing.
+    let sp: SparklineModel = hvm.rail_panels[0u64].items[0u64].sparkline.clone()
+    assert sp.points.len() == 3u64
+    assert approx_eq(sp.points[1u64].x, 31.0 / 366.0, 0.0001)
+}
+
+test "compute_range_bar handles two-sided, one-sided, overflow, censored, missing, and US/SI parity" {
+    // 1. Two-sided range (Glucose 70..99, optimal 72..88, value 82 -> inside both bands)
+    let b_ok: RangeBarModel = compute_range_bar(.Some(82.0), .None, .Some(70.0), .Some(99.0), .Some(72.0), .Some(88.0))
+    assert b_ok.has_bar
+    assert !b_ok.overflow_low && !b_ok.overflow_high
+    let rs: f64 = b_ok.ref_start ?? -1.0
+    let re: f64 = b_ok.ref_end ?? -1.0
+    let os: f64 = b_ok.opt_start ?? -1.0
+    let oe: f64 = b_ok.opt_end ?? -1.0
+    assert rs > 0.0 && rs < os && os < b_ok.value_pos && b_ok.value_pos < oe && oe < re && re < 1.0
+
+    // 2. Extreme high overflow clamps value_pos to 1.0 and sets overflow_high
+    let b_hi: RangeBarModel = compute_range_bar(.Some(250.0), .None, .Some(70.0), .Some(99.0), .Some(72.0), .Some(88.0))
+    assert b_hi.has_bar && b_hi.overflow_high && !b_hi.overflow_low
+    assert approx_eq(b_hi.value_pos, 1.0, 0.0001)
+
+    // 3. Extreme low overflow clamps value_pos to 0.0 and sets overflow_low
+    let b_lo: RangeBarModel = compute_range_bar(.Some(10.0), .None, .Some(70.0), .Some(99.0), .None, .None)
+    assert b_lo.has_bar && b_lo.overflow_low && !b_lo.overflow_high
+    assert approx_eq(b_lo.value_pos, 0.0, 0.0001)
+
+    // 4. Upper-bounded one-sided (`<= 90`, opt `<= 70`) with censored `<0.5`
+    let b_upper: RangeBarModel = compute_range_bar(.Some(0.5), .Some("<"), .None, .Some(3.0), .None, .Some(1.0))
+    assert b_upper.has_bar && b_upper.is_censored && b_upper.comparator == .Some("<")
+    assert approx_eq(b_upper.ref_start ?? -1.0, 0.0, 0.0001)
+    assert (b_upper.opt_end ?? 0.0) < (b_upper.ref_end ?? 0.0)
+    assert b_upper.value_pos < (b_upper.opt_end ?? 0.0)
+
+    // 5. Lower-bounded one-sided (`>= 60`, opt `>= 90`)
+    let b_lower: RangeBarModel = compute_range_bar(.Some(45.0), .None, .Some(60.0), .None, .Some(90.0), .None)
+    assert b_lower.has_bar
+    assert approx_eq(b_lower.ref_end ?? -1.0, 1.0, 0.0001)
+    assert (b_lower.ref_start ?? 0.0) < (b_lower.opt_start ?? 0.0)
+    assert b_lower.value_pos < (b_lower.ref_start ?? 0.0)
+
+    // 6. Missing range or qualitative -> has_bar == false
+    let b_none: RangeBarModel = compute_range_bar(.Some(12.0), .None, .None, .None, .None, .None)
+    assert !b_none.has_bar
+    let b_qual: RangeBarModel = compute_range_bar(.None, .None, .Some(1.0), .Some(10.0), .None, .None)
+    assert !b_qual.has_bar
+
+    // 7. Affine HbA1c US vs SI range bar geometry invariance
+    let hba1c_spec: MarkerSpec = find_marker_by_id("hba1c") ?? make_custom_spec("HbA1c", "%")
+    let us_bar: RangeBarModel = compute_range_bar(
+        .Some(5.4), .None, hba1c_spec.ref_low_us, hba1c_spec.ref_high_us, hba1c_spec.opt_low_us, hba1c_spec.opt_high_us,
+    )
+    let si_bar: RangeBarModel = compute_range_bar(
+        .Some(value_in_units(hba1c_spec, 5.4, .Si)),
+        .None,
+        scale_bound(hba1c_spec, hba1c_spec.ref_low_us, .Si),
+        scale_bound(hba1c_spec, hba1c_spec.ref_high_us, .Si),
+        scale_bound(hba1c_spec, hba1c_spec.opt_low_us, .Si),
+        scale_bound(hba1c_spec, hba1c_spec.opt_high_us, .Si),
+    )
+    assert approx_eq(us_bar.value_pos, si_bar.value_pos, 0.0001)
+    assert approx_eq(us_bar.ref_start ?? 0.0, si_bar.ref_start ?? 1.0, 0.0001)
+    assert approx_eq(us_bar.ref_end ?? 0.0, si_bar.ref_end ?? 1.0, 0.0001)
+}
+
+test "build_report_view tiers Key Signals, preserves 11+1 inline order, steps draws without future leakage, and exposes raw SQLite values" {
+    // 3 draws:
+    // Draw 1 (2024-01-10): ApoB=72 (subopt >70), Glucose=82 (optimal), ALT=20 (optimal), TSH=5.5 (HIGH >4.5), Anti-HCV=Non-Reactive
+    // Draw 2 (2024-06-10): ApoB=76 (subopt), Glucose=86 (optimal), ALT=24 (optimal), TSH=2.1 (optimal), TC=200, HDL=50, Trig=120 -> Non-HDL=150 (HIGH)
+    // Draw 3 (2025-01-10): ApoB=80 (subopt + RISING_3X!), Glucose=92 (subopt >88 + RISING_3X), ALT=29 (in-range + RISING_3X!), TSH=5.2 (HIGH), TC=190, HDL=55, Trig=110, raw glucose in mmol/L (5.11 mmol/L)
+    let rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-10", "Quest", "apob", "ApoB", "lipids", .Some(72.0), "mg/dL", .Some(72.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2024-01-10", "Quest", "glucose", "Glucose", "metabolic", .Some(82.0), "mg/dL", .Some(82.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2024-01-10", "Quest", "alt", "ALT", "hepatic", .Some(20.0), "U/L", .Some(20.0), "U/L", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2024-01-10", "Quest", "tsh", "TSH", "thyroid", .Some(5.5), "mIU/L", .Some(5.5), "mIU/L", .None, .None, .None, .None, .None, "H"),
+        mk_row(5i64, 1i64, "2024-01-10", "Quest", "custom.anti_hcv", "Anti-HCV", "custom", .None, "", .None, "", .None, .Some("Non-Reactive"), .None, .None, .Some("Non-Reactive"), ""),
+
+        mk_row(6i64, 2i64, "2024-06-10", "Quest", "apob", "ApoB", "lipids", .Some(76.0), "mg/dL", .Some(76.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(7i64, 2i64, "2024-06-10", "Quest", "tc", "Total Cholesterol", "lipids", .Some(200.0), "mg/dL", .Some(200.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(8i64, 2i64, "2024-06-10", "Quest", "hdl", "HDL-C", "lipids", .Some(50.0), "mg/dL", .Some(50.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(9i64, 2i64, "2024-06-10", "Quest", "trig", "Triglycerides", "lipids", .Some(120.0), "mg/dL", .Some(120.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(10i64, 2i64, "2024-06-10", "Quest", "glucose", "Glucose", "metabolic", .Some(86.0), "mg/dL", .Some(86.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(11i64, 2i64, "2024-06-10", "Quest", "alt", "ALT", "hepatic", .Some(24.0), "U/L", .Some(24.0), "U/L", .None, .None, .None, .None, .None, ""),
+        mk_row(12i64, 2i64, "2024-06-10", "Quest", "tsh", "TSH", "thyroid", .Some(2.1), "mIU/L", .Some(2.1), "mIU/L", .None, .None, .None, .None, .None, ""),
+
+        mk_row(13i64, 3i64, "2025-01-10", "SYNLAB", "apob", "ApoB", "lipids", .Some(80.0), "mg/dL", .Some(0.80), "g/L", .None, .None, .None, .None, .None, ""),
+        mk_row(14i64, 3i64, "2025-01-10", "SYNLAB", "tc", "Total Cholesterol", "lipids", .Some(190.0), "mg/dL", .Some(4.91), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(15i64, 3i64, "2025-01-10", "SYNLAB", "hdl", "HDL-C", "lipids", .Some(55.0), "mg/dL", .Some(1.42), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(16i64, 3i64, "2025-01-10", "SYNLAB", "trig", "Triglycerides", "lipids", .Some(110.0), "mg/dL", .Some(1.24), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(17i64, 3i64, "2025-01-10", "SYNLAB", "glucose", "Glucose", "metabolic", .Some(92.0), "mg/dL", .Some(5.11), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(18i64, 3i64, "2025-01-10", "SYNLAB", "alt", "ALT", "hepatic", .Some(29.0), "U/L", .Some(29.0), "U/L", .None, .None, .None, .None, .None, ""),
+        mk_row(19i64, 3i64, "2025-01-10", "SYNLAB", "tsh", "TSH", "thyroid", .Some(5.2), "mIU/L", .Some(5.2), "mIU/L", .None, .None, .None, .None, .None, "H"),
+        mk_row(20i64, 3i64, "2025-01-10", "SYNLAB", "vit_d", "Vitamin D (25-OH)", "nutrients", .Some(35.0), "ng/mL", .Some(87.4), "nmol/L", .None, .None, .None, .None, .None, ""),
+    ]
+    let metas: Vec<DrawSummaryRow> = [
+        mk_draw_meta(1i64, "2024-01-10", "Quest", "Annual baseline", 5i64),
+        mk_draw_meta(2i64, "2024-06-10", "Quest", "Mid-year recheck", 7i64),
+        mk_draw_meta(3i64, "2025-01-10", "SYNLAB", "EU lab follow-up", 8i64),
+    ]
+    let report: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
+
+    // 1. Newest draw (Draw 3) selected by default.
+    let vm3: ReportViewModel = build_report_view(report, metas.view_of(), rows.view_of(), .None, FilterState {})
+    assert vm3.has_draws
+    let d3: DrawMeta = vm3.draw ?? DrawMeta {
+        draw_id: 0i64, draw_date: "", lab_name: "", fasted: false, notes: "", source_file: "", specimen: .None, draw_index: 0u64, draw_count: 0u64,
+    }
+    assert d3.draw_id == 3i64 && d3.draw_date == "2025-01-10" && d3.lab_name == "SYNLAB"
+    assert d3.notes == "EU lab follow-up" && d3.draw_index == 2u64 && d3.draw_count == 3u64
+
+    // Fixed canonical panel order: Lipids -> Metabolic -> Hepatic -> Nutrients -> Thyroid (empty panels hidden).
+    assert vm3.panels.len() == 5u64
+    assert vm3.panels[0u64].panel == .Lipids
+    assert vm3.panels[1u64].panel == .Metabolic
+    assert vm3.panels[2u64].panel == .Hepatic
+    assert vm3.panels[3u64].panel == .Nutrients
+    assert vm3.panels[4u64].panel == .Thyroid
+
+    // Lipids panel has inline derived ratios in exact Stage 1 canonical slots:
+    // tc -> hdl -> trig -> non_hdl -> apob -> tg_hdl -> tc_hdl
+    let lipid_ids: Vec<str> = []
+    for r in vm3.panels[0u64].rows { lipid_ids.push(r.row_id.clone()) }
+    assert lipid_ids == ["tc", "hdl", "trig", "non_hdl", "apob", "tg_hdl", "tc_hdl"]
+    assert vm3.panels[0u64].rows[3u64].is_derived
+    assert vm3.panels[0u64].rows[3u64].display_name.starts_with("\u{21b3}")
+
+    // Raw SQLite inspection: Glucose reported as 5.11 mmol/L -> converted to 92 mg/dL.
+    let glu_row: ReportRow = vm3.panels[1u64].rows[0u64].clone()
+    assert glu_row.row_id == "glucose"
+    assert glu_row.was_converted
+    assert glu_row.raw_display == "5.11 mmol/L"
+
+    // Key Signals strict tiering: OutOfRef (non_hdl HIGH, tsh HIGH) -> TrendOrOutlier (apob/glucose/alt RISING_3X) -> Suboptimal (tc/trig/vit_d SUBOPT).
+    assert vm3.signals.len() >= 6u64
+    let seen_trend: bool = false
+    let seen_subopt: bool = false
+    for s in vm3.signals {
+        match s.tier {
+            .OutOfRef => assert !seen_trend && !seen_subopt
+            .TrendOrOutlier => {
+                assert !seen_subopt
+                seen_trend = true
+            }
+            .Suboptimal => seen_subopt = true
+        }
+    }
+    assert seen_trend && seen_subopt
+    assert vm3.signals[0u64].tier == .OutOfRef
+    assert vm3.signals[0u64].row_id == "non_hdl" || vm3.signals[0u64].row_id == "tsh"
+
+    // 2. Stepping back to Draw 1 (2024-01-10): NO future leakage!
+    // On Draw 1: ApoB=72 has NO delta_pct and NO RISING_3X; TSH=5.5 is HIGH; Non-HDL is absent; Anti-HCV is present.
+    let vm1: ReportViewModel = build_report_view(report, metas.view_of(), rows.view_of(), .Some(1i64), FilterState {})
+    assert (vm1.draw ?? d3).draw_id == 1i64
+    assert vm1.ratio_count == 0u64
+    assert vm1.marker_count == 5u64
+    let apob_d1: ReportRow = vm1.panels[0u64].rows[0u64].clone()
+    assert apob_d1.row_id == "apob"
+    assert apob_d1.delta_pct.is_none()
+    assert !apob_d1.flags.contains("RISING_3X")
+    assert apob_d1.signal_tier == .Some(.Suboptimal)
+    // Sparkline active_index points to Draw 1 (index 0 of 3).
+    assert apob_d1.sparkline.points.len() == 3u64
+    assert apob_d1.sparkline.active_index == .Some(0u64)
+}
+
+test "order-preserving FilterState masks without re-sorting across mode and alias/panel queries" {
+    let rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-10", "Quest", "tc", "Total Cholesterol", "lipids", .Some(240.0), "mg/dL", .Some(240.0), "mg/dL", .None, .None, .None, .None, .None, "H"),
+        mk_row(2i64, 1i64, "2025-01-10", "Quest", "ldl", "LDL-C", "lipids", .Some(85.0), "mg/dL", .Some(85.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2025-01-10", "Quest", "hdl", "HDL-C", "lipids", .Some(65.0), "mg/dL", .Some(65.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2025-01-10", "Quest", "trig", "Triglycerides", "lipids", .Some(80.0), "mg/dL", .Some(80.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2025-01-10", "Quest", "apob", "ApoB", "lipids", .Some(110.0), "mg/dL", .Some(110.0), "mg/dL", .None, .None, .None, .None, .None, "H"),
+        mk_row(6i64, 1i64, "2025-01-10", "Quest", "hba1c", "HbA1c", "metabolic", .Some(5.1), "%", .Some(5.1), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(7i64, 1i64, "2025-01-10", "Quest", "tsh", "TSH", "thyroid", .Some(6.0), "mIU/L", .Some(6.0), "mIU/L", .None, .None, .None, .None, .None, "H"),
+    ]
+    let report: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
+
+    // Unfiltered canonical order of all rows:
+    let vm_all: ReportViewModel = build_report_view(report, [], rows.view_of(), .Some(1i64), FilterState {})
+    let all_ids: Vec<str> = []
+    for pg in vm_all.panels {
+        for r in pg.rows { all_ids.push(r.row_id.clone()) }
+    }
+    assert all_ids == ["tc", "ldl", "hdl", "trig", "non_hdl", "apob", "tg_hdl", "tc_hdl", "hba1c", "tsh"]
+
+    // OutOfRefOnly keeps strict subsequence of all_ids (tc, non_hdl, apob, tsh — NOT ldl which is only SUBOPT_HIGH).
+    let vm_oor: ReportViewModel = build_report_view(report, [], rows.view_of(), .Some(1i64), FilterState { mode: .OutOfRefOnly })
+    let oor_ids: Vec<str> = []
+    for pg in vm_oor.panels {
+        for r in pg.rows { oor_ids.push(r.row_id.clone()) }
+    }
+    assert oor_ids == ["tc", "non_hdl", "apob", "tsh"]
+
+    // FlaggedOnly keeps strict subsequence including ldl (SUBOPT_HIGH) in its exact canonical slot between tc and non_hdl!
+    let vm_flg: ReportViewModel = build_report_view(report, [], rows.view_of(), .Some(1i64), FilterState { mode: .FlaggedOnly })
+    let flg_ids: Vec<str> = []
+    for pg in vm_flg.panels {
+        for r in pg.rows { flg_ids.push(r.row_id.clone()) }
+    }
+    assert flg_ids == ["tc", "ldl", "non_hdl", "apob", "tc_hdl", "tsh"]
+
+    // Alias query ("glycated" -> matches HbA1c via MarkerSpec.aliases)
+    let vm_alias: ReportViewModel = build_report_view(report, [], rows.view_of(), .Some(1i64), FilterState { query: "glycated" })
+    assert vm_alias.visible_rows == 1u64
+    assert vm_alias.panels[0u64].rows[0u64].row_id == "hba1c"
+
+    // Panel query ("Lipids") keeps all Lipid rows in exact canonical order.
+    let vm_panel: ReportViewModel = build_report_view(report, [], rows.view_of(), .Some(1i64), FilterState { query: "LIPIDS" })
+    assert vm_panel.panels.len() == 1u64
+    let lip_ids: Vec<str> = []
+    for r in vm_panel.panels[0u64].rows { lip_ids.push(r.row_id.clone()) }
+    assert lip_ids == ["tc", "ldl", "hdl", "trig", "non_hdl", "apob", "tg_hdl", "tc_hdl"]
+}
+
+test "build_history_view handles stale rail items, dashed gaps, mean±SD bands, 4-series overlay cap, scale modes, and matrix" {
+    // 4 draws:
+    // Draw 1 (2024-01-01): LDL=100, ApoB=80, HbA1c=5.2, TSH=2.0, VitD=32
+    // Draw 2 (2024-04-01): LDL=110, ApoB=85, HbA1c=5.3, TSH=2.2 (VitD skipped!)
+    // Draw 3 (2024-07-01): LDL=120, ApoB=90, HbA1c=5.4 (TSH skipped! VitD skipped!)
+    // Draw 4 (2025-01-01): LDL=105, ApoB=82, HbA1c=5.5, VitD=48 (TSH NOT measured on newest draw -> stale!)
+    let rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-01", "Quest", "ldl", "LDL-C", "lipids", .Some(100.0), "mg/dL", .Some(100.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2024-01-01", "Quest", "apob", "ApoB", "lipids", .Some(80.0), "mg/dL", .Some(80.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2024-01-01", "Quest", "hba1c", "HbA1c", "metabolic", .Some(5.2), "%", .Some(5.2), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2024-01-01", "Quest", "vit_d", "Vitamin D (25-OH)", "nutrients", .Some(32.0), "ng/mL", .Some(32.0), "ng/mL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2024-01-01", "Quest", "tsh", "TSH", "thyroid", .Some(2.0), "mIU/L", .Some(2.0), "mIU/L", .None, .None, .None, .None, .None, ""),
+
+        mk_row(6i64, 2i64, "2024-04-01", "Quest", "ldl", "LDL-C", "lipids", .Some(110.0), "mg/dL", .Some(110.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(7i64, 2i64, "2024-04-01", "Quest", "apob", "ApoB", "lipids", .Some(85.0), "mg/dL", .Some(85.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(8i64, 2i64, "2024-04-01", "Quest", "hba1c", "HbA1c", "metabolic", .Some(5.3), "%", .Some(5.3), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(9i64, 2i64, "2024-04-01", "Quest", "tsh", "TSH", "thyroid", .Some(2.2), "mIU/L", .Some(2.2), "mIU/L", .None, .None, .None, .None, .None, ""),
+
+        mk_row(10i64, 3i64, "2024-07-01", "Quest", "ldl", "LDL-C", "lipids", .Some(120.0), "mg/dL", .Some(120.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(11i64, 3i64, "2024-07-01", "Quest", "apob", "ApoB", "lipids", .Some(90.0), "mg/dL", .Some(90.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(12i64, 3i64, "2024-07-01", "Quest", "hba1c", "HbA1c", "metabolic", .Some(5.4), "%", .Some(5.4), "%", .None, .None, .None, .None, .None, ""),
+
+        mk_row(13i64, 4i64, "2025-01-01", "SYNLAB", "ldl", "LDL-C", "lipids", .Some(105.0), "mg/dL", .Some(2.72), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(14i64, 4i64, "2025-01-01", "SYNLAB", "apob", "ApoB", "lipids", .Some(82.0), "mg/dL", .Some(0.82), "g/L", .None, .None, .None, .None, .None, ""),
+        mk_row(15i64, 4i64, "2025-01-01", "SYNLAB", "hba1c", "HbA1c", "metabolic", .Some(5.5), "%", .Some(36.6), "mmol/mol", .None, .None, .None, .None, .None, ""),
+        mk_row(16i64, 4i64, "2025-01-01", "SYNLAB", "vit_d", "Vitamin D (25-OH)", "nutrients", .Some(48.0), "ng/mL", .Some(119.8), "nmol/L", .None, .None, .None, .None, .None, ""),
+    ]
+    let report: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
+
+    // 1. Focus VitD -> verify gap detection across skipped Draws 2 & 3!
+    let hvm_vitd: HistoryViewModel = build_history_view(report, rows.view_of(), .Some("vit_d"), [], FilterState {})
+    assert hvm_vitd.has_draws
+    assert hvm_vitd.newest_draw_date == "2025-01-01"
+    assert hvm_vitd.chart.scale_mode == .Direct
+    assert hvm_vitd.chart.series.len() == 1u64
+    let vpts: Vec<ChartPoint> = hvm_vitd.chart.series[0u64].points.clone()
+    assert vpts.len() == 2u64
+    assert vpts[0u64].is_gap_after
+    assert vpts[0u64].gap_draws_after == 2u64
+    assert vpts[0u64].gap_days_after == .Some(366i64)
+    assert !vpts[1u64].is_gap_after
+    assert vpts[1u64].was_converted && vpts[1u64].raw_display == "119.80 nmol/L"
+
+    // Shaded ref/opt bands and personal mean ± SD present in Direct mode.
+    assert hvm_vitd.chart.ref_band.is_some()
+    assert hvm_vitd.chart.opt_band.is_some()
+    assert hvm_vitd.chart.mean_y.is_some()
+    assert hvm_vitd.chart.sd_low_y.is_some() && hvm_vitd.chart.sd_high_y.is_some()
+
+    // Left rail stale-date indicator: TSH last measured 2024-04-01 != 2025-01-01 -> is_stale == true!
+    let thyroid_panel: HistoryRailPanel = hvm_vitd.rail_panels[3u64].clone()
+    assert thyroid_panel.panel == .Thyroid
+    assert thyroid_panel.items[0u64].row_id == "tsh"
+    assert thyroid_panel.items[0u64].is_stale
+    assert thyroid_panel.items[0u64].stale_label == "as of 2024-04-01"
+    // LDL measured on newest draw -> NOT stale.
+    assert !hvm_vitd.rail_panels[0u64].items[0u64].is_stale
+
+    // 2. Shared-unit overlay (LDL + ApoB, both mg/dL) -> stays in Direct mode!
+    let hvm_same: HistoryViewModel = build_history_view(report, rows.view_of(), .Some("ldl"), ["apob"], FilterState {})
+    assert hvm_same.chart.scale_mode == .Direct
+    assert hvm_same.chart.series.len() == 2u64
+    assert hvm_same.chart.series[0u64].row_id == "ldl" && hvm_same.chart.series[0u64].is_primary
+    assert hvm_same.chart.series[1u64].row_id == "apob" && !hvm_same.chart.series[1u64].is_primary
+
+    // 3. Mixed-unit overlay with 5 candidates -> caps at MAX_OVERLAY_SERIES (4) & switches to Normalized!
+    let hvm_mix: HistoryViewModel = build_history_view(
+        report,
+        rows.view_of(),
+        .Some("ldl"),
+        ["apob", "hba1c", "vit_d", "tsh"],
+        FilterState {},
+    )
+    assert hvm_mix.chart.scale_mode == .Normalized
+    assert hvm_mix.chart.series.len() == 4u64
+    assert hvm_mix.chart.pinned_ids == ["apob", "hba1c", "vit_d"]
+    // TSH was past the 4-series cap so its rail is_pinned must be false (matching chart.pinned_ids).
+    assert !hvm_mix.rail_panels[3u64].items[0u64].is_pinned
+    assert hvm_mix.rail_panels[2u64].items[0u64].is_pinned
+
+    // 4. Matrix has 4 draw columns oldest -> newest and "-" for absent draws (VitD on Draw 2 & 3).
+    assert hvm_vitd.matrix.draws.len() == 4u64
+    assert hvm_vitd.matrix.draws[0u64].draw_date == "2024-01-01"
+    assert hvm_vitd.matrix.draws[3u64].draw_date == "2025-01-01"
+    let vitd_mrow: MatrixRow = hvm_vitd.matrix.panels[2u64].rows[0u64].clone()
+    assert vitd_mrow.row_id == "vit_d"
+    assert vitd_mrow.cells.len() == 4u64
+    assert vitd_mrow.cells[0u64].has_value && vitd_mrow.cells[3u64].has_value
+    assert !vitd_mrow.cells[1u64].has_value && vitd_mrow.cells[1u64].value_text == "-"
+    // Derived ratio selection & shared-unit overlay (Non-HDL-C + LDL-C both mg/dL -> Direct mode)
+    let ratio_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-01", "Quest", "tc", "Total Cholesterol", "lipids", .Some(200.0), "mg/dL", .Some(200.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2024-01-01", "Quest", "hdl", "HDL-C", "lipids", .Some(60.0), "mg/dL", .Some(60.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2024-01-01", "Quest", "ldl", "LDL-C", "lipids", .Some(110.0), "mg/dL", .Some(110.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 2i64, "2024-07-01", "Quest", "tc", "Total Cholesterol", "lipids", .Some(185.0), "mg/dL", .Some(185.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 2i64, "2024-07-01", "Quest", "hdl", "HDL-C", "lipids", .Some(62.0), "mg/dL", .Some(62.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(6i64, 2i64, "2024-07-01", "Quest", "ldl", "LDL-C", "lipids", .Some(98.0), "mg/dL", .Some(98.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+    ]
+    let r_rep: AnalysisReport = analyze_measurements(ratio_rows.view_of(), .Us)
+    let hvm_ratio: HistoryViewModel = build_history_view(r_rep, ratio_rows.view_of(), .Some("non_hdl"), ["ldl"], FilterState {})
+    assert hvm_ratio.chart.has_selection && hvm_ratio.chart.primary_is_derived
+    assert hvm_ratio.chart.primary_id == "non_hdl"
+    assert hvm_ratio.chart.scale_mode == .Direct
+    assert hvm_ratio.chart.series.len() == 2u64
+    assert hvm_ratio.chart.mean_y.is_some() && hvm_ratio.chart.sd_low_y.is_some()
+
+    // Single-draw chart omits mean ± SD baseline lines (requires >= 2 numeric draws).
+    let one_row: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-01", "Quest", "ldl", "LDL-C", "lipids", .Some(95.0), "mg/dL", .Some(95.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+    ]
+    let one_rep: AnalysisReport = analyze_measurements(one_row.view_of(), .Us)
+    let hvm_one: HistoryViewModel = build_history_view(one_rep, one_row.view_of(), .Some("ldl"), [], FilterState {})
+    assert hvm_one.chart.mean_y.is_none() && hvm_one.chart.sd_low_y.is_none()
+}
+
+test "view models handle empty database and qualitative-only markers gracefully" {
+    let empty_report: AnalysisReport = analyze_measurements([], .Us)
+    let rvm: ReportViewModel = build_report_view(empty_report, [], [], .None, FilterState {})
+    assert !rvm.has_draws && rvm.panels.is_empty() && rvm.signals.is_empty()
+    let hvm: HistoryViewModel = build_history_view(empty_report, [], .None, [], FilterState {})
+    assert !hvm.has_draws && hvm.rail_panels.is_empty() && !hvm.chart.has_selection
+
+    let qrows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-03-01", "SYNLAB", "custom.anti_hcv", "Anti-HCV", "custom", .None, "", .None, "", .None, .Some("Reaktiv"), .None, .None, .Some("Negativ"), ""),
+    ]
+    let qrep: AnalysisReport = analyze_measurements(qrows.view_of(), .Si)
+    let qrvm: ReportViewModel = build_report_view(qrep, [], qrows.view_of(), .None, FilterState {})
+    assert qrvm.has_draws && qrvm.out_of_ref_count == 1u64
+    assert qrvm.signals.len() == 1u64 && qrvm.signals[0u64].tier == .OutOfRef
+    assert !qrvm.panels[0u64].rows[0u64].range_bar.has_bar
+
+    let qhvm: HistoryViewModel = build_history_view(qrep, qrows.view_of(), .None, [], FilterState {})
+    assert qhvm.chart.has_selection
+    assert qhvm.chart.series[0u64].points.is_empty()
+    assert qhvm.chart.table_rows.len() == 1u64
+    assert qhvm.chart.table_rows[0u64].status == "ABNORMAL"
+}
+
+test "stage 2 regressions: one-sided HbA1c US/SI parity, optimal-ref intersection, overlay magnitude guard, matrix trend tier, qualitative pin skip, hidden filter selection, and ratio alias search" {
+    // 1. One-sided HbA1c lab ref (<= 5.6%) must preserve exact RangeBarModel US <-> SI parity (#20 item 1).
+    let hba1c_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-10", "Quest", "hba1c", "HbA1c", "metabolic", .Some(7.5), "%", .Some(7.5), "%", .None, .None, .None, .Some(5.6), .None, "H"),
+    ]
+    let hba1c_us: ReportViewModel = build_report_view(analyze_measurements(hba1c_rows.view_of(), .Us), [], hba1c_rows.view_of(), .Some(1i64), FilterState {})
+    let hba1c_si: ReportViewModel = build_report_view(analyze_measurements(hba1c_rows.view_of(), .Si), [], hba1c_rows.view_of(), .Some(1i64), FilterState {})
+    let hb_bar_us: RangeBarModel = hba1c_us.panels[0u64].rows[0u64].range_bar.clone()
+    let hb_bar_si: RangeBarModel = hba1c_si.panels[0u64].rows[0u64].range_bar.clone()
+    assert approx_eq(hb_bar_us.value_pos, hb_bar_si.value_pos, 0.0001)
+    assert hb_bar_us.overflow_high == hb_bar_si.overflow_high
+    assert approx_eq(hb_bar_us.ref_end ?? 0.0, hb_bar_si.ref_end ?? 1.0, 0.0001)
+
+    // 2. Optimal bounds intersected with lab ref: never extend outside ref (#20 item 2) and drop disjoint/zero-width optimal (#19 item 2).
+    let glu_bar: RangeBarModel = compute_range_bar(.Some(73.0), .None, .Some(74.0), .Some(106.0), .Some(72.0), .Some(88.0))
+    assert glu_bar.has_bar
+    let g_rs: f64 = glu_bar.ref_start ?? 0.0
+    let g_os: f64 = glu_bar.opt_start ?? 0.0
+    assert g_os >= g_rs - 0.0001
+    assert glu_bar.value_pos < g_rs && glu_bar.value_pos < g_os
+
+    // Disjoint direct-EIA Free Testosterone (lab ref 8.4..25.4 vs equilibrium-dialysis opt 90..200) -> opt_start/opt_end must be .None!
+    let ft_bar: RangeBarModel = compute_range_bar(.Some(16.84), .None, .Some(8.4), .Some(25.4), .Some(90.0), .Some(200.0))
+    assert ft_bar.has_bar
+    assert ft_bar.opt_start.is_none() && ft_bar.opt_end.is_none()
+
+    // 3. Scale-mismatched / cross-panel overlays normalize cleanly in BOTH US and SI (#19 item 1).
+    let ov_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-01", "Lab", "ferritin", "Ferritin", "nutrients", .Some(166.0), "ng/mL", .Some(166.0), "ng/mL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2024-01-01", "Lab", "psa", "PSA", "screening", .Some(0.18), "ng/mL", .Some(0.18), "ng/mL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2024-01-01", "Lab", "testosterone", "Total Testosterone", "hormones", .Some(872.0), "ng/dL", .Some(872.0), "ng/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2024-01-01", "Lab", "free_t4", "Free T4", "thyroid", .Some(1.24), "ng/dL", .Some(1.24), "ng/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2024-01-01", "Lab", "glucose", "Glucose", "metabolic", .Some(84.0), "mg/dL", .Some(84.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(6i64, 1i64, "2024-01-01", "Lab", "creatinine", "Creatinine", "renal", .Some(1.12), "mg/dL", .Some(1.12), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(7i64, 1i64, "2024-01-01", "Lab", "hba1c", "HbA1c", "metabolic", .Some(5.5), "%", .Some(5.5), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(8i64, 1i64, "2024-01-01", "Lab", "hematocrit", "Hematocrit", "cbc", .Some(45.0), "%", .Some(45.0), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(9i64, 2i64, "2025-01-01", "Lab", "ferritin", "Ferritin", "nutrients", .Some(180.0), "ng/mL", .Some(180.0), "ng/mL", .None, .None, .None, .None, .None, ""),
+        mk_row(10i64, 2i64, "2025-01-01", "Lab", "psa", "PSA", "screening", .Some(0.15), "ng/mL", .Some(0.15), "ng/mL", .None, .None, .None, .None, .None, ""),
+        mk_row(11i64, 2i64, "2025-01-01", "Lab", "testosterone", "Total Testosterone", "hormones", .Some(810.0), "ng/dL", .Some(810.0), "ng/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(12i64, 2i64, "2025-01-01", "Lab", "free_t4", "Free T4", "thyroid", .Some(1.30), "ng/dL", .Some(1.30), "ng/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(13i64, 2i64, "2025-01-01", "Lab", "glucose", "Glucose", "metabolic", .Some(88.0), "mg/dL", .Some(88.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(14i64, 2i64, "2025-01-01", "Lab", "creatinine", "Creatinine", "renal", .Some(1.08), "mg/dL", .Some(1.08), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(15i64, 2i64, "2025-01-01", "Lab", "hba1c", "HbA1c", "metabolic", .Some(5.4), "%", .Some(5.4), "%", .None, .None, .None, .None, .None, ""),
+        mk_row(16i64, 2i64, "2025-01-01", "Lab", "hematocrit", "Hematocrit", "cbc", .Some(46.0), "%", .Some(46.0), "%", .None, .None, .None, .None, .None, ""),
+    ]
+    let ov_us: AnalysisReport = analyze_measurements(ov_rows.view_of(), .Us)
+    let ov_si: AnalysisReport = analyze_measurements(ov_rows.view_of(), .Si)
+    assert build_history_view(ov_us, ov_rows.view_of(), .Some("ferritin"), ["psa"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_si, ov_rows.view_of(), .Some("ferritin"), ["psa"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_us, ov_rows.view_of(), .Some("testosterone"), ["free_t4"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_si, ov_rows.view_of(), .Some("testosterone"), ["free_t4"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_us, ov_rows.view_of(), .Some("glucose"), ["creatinine"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_si, ov_rows.view_of(), .Some("glucose"), ["creatinine"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_us, ov_rows.view_of(), .Some("hba1c"), ["hematocrit"], FilterState {}).chart.scale_mode == .Normalized
+    assert build_history_view(ov_si, ov_rows.view_of(), .Some("hba1c"), ["hematocrit"], FilterState {}).chart.scale_mode == .Normalized
+
+    // 4. Matrix cells preserve TrendOrOutlier severity matching ChartPoint (#20 item 3).
+    let trend_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-01", "Quest", "apob", "ApoB", "lipids", .Some(72.0), "mg/dL", .Some(72.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 2i64, "2024-06-01", "Quest", "apob", "ApoB", "lipids", .Some(76.0), "mg/dL", .Some(76.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 3i64, "2025-01-01", "Quest", "apob", "ApoB", "lipids", .Some(80.0), "mg/dL", .Some(80.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+    ]
+    let tr_hvm: HistoryViewModel = build_history_view(analyze_measurements(trend_rows.view_of(), .Us), trend_rows.view_of(), .Some("apob"), [], FilterState {})
+    assert tr_hvm.chart.series[0u64].points[2u64].signal_tier == .Some(.TrendOrOutlier)
+    assert tr_hvm.matrix.panels[0u64].rows[0u64].cells[2u64].signal_tier == .Some(.TrendOrOutlier)
+
+    // 5. Qualitative-only pinned markers are skipped without stealing overlay slots or forcing Normalized (#20 item 4).
+    let qpin_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-01", "Quest", "ldl", "LDL-C", "lipids", .Some(100.0), "mg/dL", .Some(100.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2025-01-01", "Quest", "apob", "ApoB", "lipids", .Some(85.0), "mg/dL", .Some(85.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2025-01-01", "Quest", "tc", "Total Cholesterol", "lipids", .Some(195.0), "mg/dL", .Some(195.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2025-01-01", "Quest", "hdl", "HDL-C", "lipids", .Some(60.0), "mg/dL", .Some(60.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2025-01-01", "Quest", "custom.anti_hcv", "Anti-HCV", "custom", .None, "", .None, "", .None, .Some("Non-Reactive"), .None, .None, .Some("Non-Reactive"), ""),
+    ]
+    let qp_hvm: HistoryViewModel = build_history_view(
+        analyze_measurements(qpin_rows.view_of(), .Us),
+        qpin_rows.view_of(),
+        .Some("ldl"),
+        ["custom.anti_hcv", "apob", "tc", "hdl"],
+        FilterState {},
+    )
+    assert qp_hvm.chart.scale_mode == .Direct
+    assert qp_hvm.chart.ref_band.is_some()
+    assert qp_hvm.chart.pinned_ids == ["apob", "tc", "hdl"]
+    assert qp_hvm.chart.series.len() == 4u64
+
+    // 6. History with selected_id == .None and 0 visible filtered rows must NOT auto-select a hidden marker (#20 item 5).
+    let norm_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-01", "Quest", "glucose", "Glucose", "metabolic", .Some(82.0), "mg/dL", .Some(82.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+    ]
+    let hidden_hvm: HistoryViewModel = build_history_view(
+        analyze_measurements(norm_rows.view_of(), .Us),
+        norm_rows.view_of(),
+        .None,
+        [],
+        FilterState { mode: .OutOfRefOnly },
+    )
+    assert hidden_hvm.visible_rows == 0u64
+    assert !hidden_hvm.chart.has_selection
+
+    // 7. Ratio search matches canonical Stage 1 ratio aliases ("Chol/HDL Ratio", "De Ritis Ratio", "BUN/Creatinine Ratio") (#20 item 6).
+    let ra_rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2025-01-01", "Quest", "tc", "Total Cholesterol", "lipids", .Some(190.0), "mg/dL", .Some(190.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2025-01-01", "Quest", "hdl", "HDL-C", "lipids", .Some(60.0), "mg/dL", .Some(60.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2025-01-01", "Quest", "ast", "AST", "hepatic", .Some(24.0), "U/L", .Some(24.0), "U/L", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2025-01-01", "Quest", "alt", "ALT", "hepatic", .Some(20.0), "U/L", .Some(20.0), "U/L", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2025-01-01", "Quest", "bun", "BUN", "renal", .Some(15.0), "mg/dL", .Some(15.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(6i64, 1i64, "2025-01-01", "Quest", "creatinine", "Creatinine", "renal", .Some(1.0), "mg/dL", .Some(1.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+    ]
+    let ra_rep: AnalysisReport = analyze_measurements(ra_rows.view_of(), .Us)
+    let r_chol: ReportViewModel = build_report_view(ra_rep, [], ra_rows.view_of(), .Some(1i64), FilterState { query: "Chol/HDL Ratio" })
+    assert r_chol.visible_rows == 1u64 && r_chol.panels[0u64].rows[0u64].row_id == "tc_hdl"
+    let r_deritis: ReportViewModel = build_report_view(ra_rep, [], ra_rows.view_of(), .Some(1i64), FilterState { query: "De Ritis Ratio" })
+    assert r_deritis.visible_rows == 1u64 && r_deritis.panels[0u64].rows[0u64].row_id == "ast_alt"
+    let r_buncr: ReportViewModel = build_report_view(ra_rep, [], ra_rows.view_of(), .Some(1i64), FilterState { query: "BUN/Creatinine Ratio" })
+    assert r_buncr.visible_rows == 1u64 && r_buncr.panels[0u64].rows[0u64].row_id == "bun_cr"
+}
