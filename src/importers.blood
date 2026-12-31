@@ -1,0 +1,211 @@
+/// Stage 2b — Strict Allowlisted Stdio JSON External Importers.
+/// Reads an explicit allowlist ONLY from `$BLOODWORK_IMPORTERS_CONFIG` or `~/.config/bloodwork/importers.json`
+/// (NEVER cwd, NEVER auto-executing `PATH` or directory binaries). External plugins run ONLY when explicitly
+/// requested via `--importer <name>`, using non-blocking `std.sys.spawn_stdin` / `PipeChild` (`O(1)` single spawn).
+namespace bloodwork
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ImporterInputMode {
+    DocumentIr
+    Path
+    Stdin
+}
+
+@derive(std.Json, Eq)
+pub struct ImporterEntry {
+    pub name: str
+    pub command: Vec<str>
+    pub input_mode: ImporterInputMode = .Path
+    pub timeout_ms: u64 = 30000u64
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ImportersConfig {
+    pub importers: Vec<ImporterEntry> = []
+}
+
+priv fn resolve_importers_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if explicit is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if std.sys.Env.var("BLOODWORK_IMPORTERS_CONFIG") is .Some(env_p) && !env_p.trim().is_empty() {
+        return .Some(env_p.trim())
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return .Some(std.path.join(home, ".config/bloodwork/importers.json"))
+    }
+    .None
+}
+
+priv fn load_importers_config(explicit: Option<str>) -> (ImportersConfig, str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let .Some(cfg_path) = resolve_importers_config_path(explicit) else {
+        fail AppError {
+            message: "no importers allowlist configured (set BLOODWORK_IMPORTERS_CONFIG or create ~/.config/bloodwork/importers.json)",
+        }
+    }
+    let exists: bool = try { std.sys.Fs.exists(cfg_path)? } catch {
+        e => fail AppError { message: "failed checking importers config '$cfg_path': ${std.text.show(e)}" }
+    }
+    if !exists {
+        fail AppError {
+            message: "importers allowlist file not found at '$cfg_path' (external importers require an explicit allowlist)",
+        }
+    }
+    let text: str = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { kind, path } => fail AppError { message: "failed reading importers config '$cfg_path' ($path): ${std.text.show(kind)}" }
+        std.Malformed { .. } => fail AppError { message: "importers config '$cfg_path' is not valid UTF-8" }
+    }
+    let cfg: ImportersConfig = try { std.json.decode<ImportersConfig>(text)? } catch {
+        e => fail AppError { message: "invalid importers allowlist JSON in '$cfg_path': ${std.text.show(e)}" }
+    }
+    (cfg, cfg_path)
+}
+
+priv fn find_allowlisted_importer(cfg: ImportersConfig, name: str) -> Option<ImporterEntry> {
+    let target_trim: str = name.trim()
+    let target_key: str = normalize_key(name)
+    for entry in cfg.importers {
+        if entry.name.trim() == target_trim || (!target_key.is_empty() && normalize_key(entry.name) == target_key) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn run_pipe_stdin_cmd(
+    entry_name: str,
+    cmd: std.sys.Command,
+    stdin_bytes: [u8],
+) -> std.sys.Output needs { std.sys.Process } fails { AppError } {
+    let child: std.sys.PipeChild = try { std.sys.spawn_stdin(cmd)? } catch {
+        e => fail AppError { message: "failed spawning importer '$entry_name': ${std.text.show(e)}" }
+    }
+    if !stdin_bytes.is_empty() {
+        let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, stdin_bytes)
+        if write_res is .Err(e) {
+            if !(e.kind is .BrokenPipe) {
+                std.sys.PipeChild.abort(move child)
+                fail AppError { message: "failed writing stdin to importer '$entry_name': ${std.text.show(e)}" }
+            }
+        }
+    }
+    try {
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        e => fail AppError { message: "importer '$entry_name' failed during stdio exchange: ${std.text.show(e)}" }
+    }
+}
+
+priv fn run_importer_process(
+    entry: ImporterEntry,
+    file_path: str,
+    raw_bytes: [u8],
+    doc_ir: Option<DocumentIr>,
+) -> std.sys.Output needs { std.sys.Process } fails { AppError } {
+    if entry.command.is_empty() || entry.command[0u64].trim().is_empty() {
+        fail AppError { message: "allowlisted importer '${entry.name}' has an empty 'command' array" }
+    }
+    let prog: str = entry.command[0u64].trim()
+    let cmd: std.sys.Command = std.sys.command(prog)
+    if entry.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, entry.timeout_ms * 1000000u64)
+    }
+    for i in 1u64..entry.command.len() {
+        std.sys.arg(mut cmd, entry.command[i])
+    }
+
+    match entry.input_mode {
+        .DocumentIr => {
+            let .Some(doc) = doc_ir else {
+                fail AppError { message: "internal error: missing DocumentIr for importer '${entry.name}'" }
+            }
+            let payload: Vec<u8> = std.bytes.of_str(std.json.encode(doc))
+            run_pipe_stdin_cmd(entry.name, cmd, payload.view_of())?
+        }
+        .Stdin => {
+            run_pipe_stdin_cmd(entry.name, cmd, raw_bytes)?
+        }
+        .Path => {
+            if file_path.is_empty() || file_path == "-" {
+                run_pipe_stdin_cmd(entry.name, cmd, raw_bytes)?
+            } else {
+                std.sys.arg(mut cmd, file_path)
+                try {
+                    std.sys.Process.run_status(cmd)?
+                } catch {
+                    e => fail AppError { message: "failed running importer '${entry.name}' ('$prog'): ${std.text.show(e)}" }
+                }
+            }
+        }
+    }
+}
+
+/// Runs an explicitly allowlisted importer entry, returning decoded Canonical IR `RawReport`
+/// along with explicit `EXTERNAL_IMPORTER` sandbox and stderr warnings.
+priv fn run_allowlisted_importer_entry(
+    entry: ImporterEntry,
+    file_path: str,
+    raw_bytes: [u8],
+    doc_ir: Option<DocumentIr>,
+) -> (RawReport, Vec<str>) needs { std.sys.Process } fails { AppError } {
+    let prog: str = if entry.command.is_empty() { "" } else { entry.command[0u64].trim() }
+    let warnings: Vec<str> = [
+        "EXTERNAL_IMPORTER: running allowlisted external importer '${entry.name}' ('$prog') outside Blood's zero-network (.Net) sandbox",
+    ]
+
+    let out: std.sys.Output = run_importer_process(entry, file_path, raw_bytes, doc_ir)?
+
+    if !out.stderr.trim().is_empty() {
+        for line in out.stderr.lines() {
+            let t: str = line.trim()
+            if !t.is_empty() {
+                warnings.push("IMPORTER_STDERR(${entry.name}): $t")
+            }
+        }
+    }
+
+    let exit_ok: bool = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !exit_ok {
+        let diag: str = if !out.stderr.trim().is_empty() { ": ${out.stderr.trim()}" } else { "" }
+        fail AppError { message: "external importer '${entry.name}' exited with ${std.text.show(out.status)}$diag" }
+    }
+    if out.stdout.trim().is_empty() {
+        fail AppError { message: "external importer '${entry.name}' produced empty stdout (expected Canonical IR JSON)" }
+    }
+
+    let report: RawReport = decode_raw_report(out.stdout, "importer:${entry.name}")?
+    (report, warnings)
+}
+
+priv fn input_mode_label(m: ImporterInputMode) -> str {
+    match m {
+        .DocumentIr => "document_ir"
+        .Path => "path"
+        .Stdin => "stdin"
+    }
+}
+
+priv fn render_importers_list(cfg_path_opt: Option<str>, cfg_opt: Option<ImportersConfig>) -> str {
+    let path_disp: str = cfg_path_opt ?? "(none)"
+    let .Some(cfg) = cfg_opt else {
+        return "Allowlisted External Importers (config: $path_disp):\n  (no allowlist file found — create ~/.config/bloodwork/importers.json or set BLOODWORK_IMPORTERS_CONFIG)\n  Note: external importers NEVER auto-run; select one explicitly with 'bloodwork ingest <file> --importer <name>'.\n"
+    }
+    if cfg.importers.is_empty() {
+        return "Allowlisted External Importers (config: $path_disp):\n  (allowlist is empty)\n"
+    }
+    let out: str = "Allowlisted External Importers (${cfg.importers.len()}, config: $path_disp):\n\n"
+    out.push("Name             | Input Mode  | Timeout(ms) | Command\n")
+    out.push("-----------------+-------------+-------------+-----------------------------------------\n")
+    for e in cfg.importers {
+        let cmd_s: str = std.text.join(e.command, " ")
+        let desc_sfx: str = if e.description.trim().is_empty() { "" } else { "  # ${e.description.trim()}" }
+        out.push("${pad_right(e.name, 16u64)} | ${pad_right(input_mode_label(e.input_mode), 11u64)} | ${pad_right("${e.timeout_ms}", 11u64)} | $cmd_s$desc_sfx\n")
+    }
+    out.push("\nNote: external importers run outside Blood's zero-network (.Net) sandbox and ONLY when passed via '--importer <name>'.\n")
+    out
+}

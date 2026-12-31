@@ -1,5 +1,5 @@
 /// Ingestion pipeline orchestration glue:
-/// Stage 1 (`source.blood`) -> Stage 2 (`parsers.blood`) -> Stage 3 (`normalize.blood`).
+/// Stage 1 (`source.blood`) -> Stage 2 (`parsers.blood` / `importers.blood`) -> Stage 3 (`normalize.blood`).
 namespace bloodwork
 
 @derive(Copy, Eq, Show)
@@ -24,6 +24,7 @@ pub struct IngestOptions {
     pub format: InputFormat = .Auto
     pub allow_suspect: bool = false
     pub profile_id: Option<str> = .None
+    pub importer_name: Option<str> = .None
     pub ocr_langs: Option<str> = .None
 }
 
@@ -153,4 +154,34 @@ priv fn ingest_bytes_with_profiles(
         }
         .Auto => fail AppError { message: "internal format detection error" }
     }
+}
+
+/// Runs an explicitly allowlisted external importer entry and normalizes its Canonical IR output
+/// through Stage 3 (`normalize_report`).
+priv fn ingest_with_importer_entry(
+    entry: ImporterEntry,
+    file_path: str,
+    raw: [u8],
+    opts: IngestOptions,
+    profiles: [VendorProfile],
+) -> IngestResult needs { MacPdfOcr, std.sys.Env, std.sys.Process } fails { AppError } {
+    let ocr_langs: str = resolve_ocr_langs_for_opts(opts, profiles)
+    let doc_ir_opt: Option<DocumentIr> = if entry.input_mode is .DocumentIr {
+        .Some(acquire_document_ir(file_path, raw, ocr_langs, false)?)
+    } else {
+        .None
+    }
+
+    let (report, imp_warnings): (RawReport, Vec<str>) =
+        run_allowlisted_importer_entry(entry, file_path, raw, doc_ir_opt)?
+
+    let detect_text: str = match doc_ir_opt {
+        .Some(d) => d.plain_text
+        .None => std.text.from_utf8_slice(raw) ?? ""
+    }
+    let profile: VendorProfile = select_profile(profiles, opts.profile_id, detect_text, opts.default_lab)?
+    let res: IngestResult = normalize_report(report, profile, opts)?
+    let combined_warnings: Vec<str> = imp_warnings
+    for w in res.warnings { combined_warnings.push(w.clone()) }
+    IngestResult { warnings: combined_warnings, ..res }
 }

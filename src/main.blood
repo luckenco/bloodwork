@@ -9,6 +9,7 @@ pub enum CliAction {
     Text { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
     Inspect { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
     Profiles { validate_path: Option<str> }
+    Importers
     Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
     Pack { opts: PackOptions, last_draws: Option<u64>, since_date: Option<str>, db_path: str }
     Stats {
@@ -34,6 +35,7 @@ Commands:
   inspect <FILE>               Emit 2D spatial DocumentIr JSON for a PDF or text report
   text <FILE>                  Extract row-aligned text from a PDF (PDFKit native text first, OCR fallback)
   profiles [list|validate F]   List available vendor profiles or validate a profile JSON file
+  importers                    List allowlisted external stdio JSON importers
   pack                         Emit token-dense longitudinal context for piping to a local LLM
   stats [MARKER]               Show longitudinal summary (or full draw-by-draw history for MARKER)
   draws                        List stored blood draws in SQLite
@@ -45,6 +47,7 @@ Ingest options:
   -l, --lab <NAME>             Lab/vendor name (default: detected profile lab or 'Lab')
   -f, --format <FMT>           auto | csv | tsv | json | text | pdf (default: auto)
       --profile <ID|FILE.json> Vendor locale/alias profile (quest_us, synlab_de, labcorp_us, generic, or .json)
+      --importer <NAME>        Run an explicitly allowlisted external stdio JSON importer
       --ocr-lang <LANGS>       Comma-separated BCP-47 Vision OCR languages (e.g. 'de-DE,en-US')
       --fasted                 Mark draw as fasted (default)
       --unfasted               Mark draw as non-fasted
@@ -68,6 +71,7 @@ Pack & Stats options:
 Environment:
   BLOODWORK_DB                 Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
   BLOODWORK_PROFILES_DIR       Directory of custom *.json vendor profiles (fallback: ~/.config/bloodwork/profiles)
+  BLOODWORK_IMPORTERS_CONFIG   Explicit allowlist JSON for --importer (fallback: ~/.config/bloodwork/importers.json)
   BLOODWORK_PDF_CMD            Optional custom PDF extractor before PDFKit / pdftotext / blood-pdf / darkline
 "
 }
@@ -153,6 +157,7 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
         else if a == "-l" || a == "--lab" { opts.default_lab = require_flag_val(args, i, a)?; opts.lab_explicit = true; i += 1u64 }
         else if a == "-f" || a == "--format" { opts.format = parse_format_name(require_flag_val(args, i, a)?)?; i += 1u64 }
         else if a == "--profile" { opts.profile_id = .Some(require_flag_val(args, i, a)?); i += 1u64 }
+        else if a == "--importer" { opts.importer_name = .Some(require_flag_val(args, i, a)?); i += 1u64 }
         else if a == "--ocr-lang" { opts.ocr_langs = .Some(require_flag_val(args, i, a)?); i += 1u64 }
         else if a == "--fasted" { opts.fasted = true; opts.fasted_explicit = true }
         else if a == "--unfasted" { opts.fasted = false; opts.fasted_explicit = true }
@@ -298,6 +303,9 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
         parse_inspect_or_text_action(rest, false)?
     } else if subcmd == "profiles" {
         parse_profiles_action(rest)?
+    } else if subcmd == "importers" {
+        if !rest.is_empty() { fail AppError { message: "unknown importers option '${rest[0u64]}'" } }
+        .Importers
     } else if subcmd == "pack" {
         parse_pack_action(rest, db_path)?
     } else if subcmd == "stats" {
@@ -442,6 +450,15 @@ priv fn exec_ingest_pipeline(
     opts: IngestOptions,
 ) -> IngestResult needs { MacPdfOcr, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
     let (profiles, eff_opts): (Vec<VendorProfile>, IngestOptions) = prepare_profiles_for_ingest(opts)?
+    if eff_opts.importer_name is .Some(imp_name) && !imp_name.trim().is_empty() {
+        let (cfg, cfg_path): (ImportersConfig, str) = load_importers_config(.None)?
+        let .Some(entry) = find_allowlisted_importer(cfg, imp_name) else {
+            fail AppError {
+                message: "importer '$imp_name' is not in allowlist '$cfg_path' (add an explicit entry under 'importers' to permit execution)",
+            }
+        }
+        return ingest_with_importer_entry(entry, file_path, raw, eff_opts, profiles.view_of())?
+    }
     ingest_bytes_with_profiles(file_path, raw, eff_opts, profiles.view_of())?
 }
 
@@ -465,6 +482,17 @@ pub fn main() -> u8 {
                         let profiles: Vec<VendorProfile> = load_all_profiles()
                         write_stdout(render_profiles_list(profiles.view_of()))?
                     }
+                    return 0u8
+                }
+                .Importers => {
+                    let cfg_path_opt: Option<str> = resolve_importers_config_path(.None)
+                    let cfg_opt: Option<ImportersConfig> = if cfg_path_opt is .Some(cp) && ((try std.sys.Fs.exists(cp)).ok() ?? false) {
+                        let (cfg, _): (ImportersConfig, str) = load_importers_config(.Some(cp.clone()))?
+                        .Some(cfg)
+                    } else {
+                        .None
+                    }
+                    write_stdout(render_importers_list(cfg_path_opt, cfg_opt))?
                     return 0u8
                 }
                 .Inspect { file_path, ocr_langs, force_ocr } => {

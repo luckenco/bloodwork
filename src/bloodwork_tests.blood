@@ -1172,3 +1172,96 @@ LDL-C             118           105           mg/dL    <100
     assert_us_approx(cum_res.draws[1u64].items[1u64].us_value, 1.75, 0.01)
     assert_us_approx(cum_res.draws[1u64].items[2u64].us_value, 105.0, 0.01)
 }
+
+test "allowlisted --importer (document_ir + path modes) and fail-closed rejection of unlisted rogue importer" {
+    provide { std.sys.Host, MacPdfOcr } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodwork_importer_test")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let script_path: str = tmp.join("stub_importer.py")?
+        let sample_path: str = tmp.join("sample_report.txt")?
+        let cfg_path: str = tmp.join("importers.json")?
+
+        let py_script: str = "import json, sys
+mode = sys.argv[1]
+if mode == 'doc_ir':
+    doc = json.loads(sys.stdin.read())
+    assert 'Glucose' in doc['plain_text']
+    lab = 'DocIrImporter'
+else:
+    with open(sys.argv[2], 'r', encoding='utf-8') as f:
+        assert 'Glucose' in f.read()
+    lab = 'PathImporter'
+out = {
+    'extractor': lab,
+    'draws': [{
+        'date': '2026-03-18',
+        'lab': lab,
+        'measurements': [
+            {'name': 'hs-CRP', 'value': 0.5, 'comparator': '<', 'unit': 'mg/L', 'ref_range': '0.0-3.0'},
+            {'name': 'Hepatitis C Ab', 'text_value': 'Non-Reactive', 'ref_range': 'Non-Reactive'}
+        ]
+    }]
+}
+print(json.dumps(out))
+"
+        std.sys.write_text(script_path, py_script)?
+        std.sys.write_text(sample_path, "Collection Date: 2026-03-18\nGlucose 95 mg/dL 65-99\n")?
+
+        let cfg: ImportersConfig = ImportersConfig {
+            importers: [
+                ImporterEntry {
+                    name: "doc-ir-stub",
+                    command: ["python3", script_path.clone(), "doc_ir"],
+                    input_mode: .DocumentIr,
+                    timeout_ms: 15000u64,
+                    description: "DocumentIr stdin stub",
+                },
+                ImporterEntry {
+                    name: "path-stub",
+                    command: ["python3", script_path.clone(), "path"],
+                    input_mode: .Path,
+                    timeout_ms: 15000u64,
+                    description: "Path argv stub",
+                },
+            ],
+        }
+        std.sys.write_text(cfg_path, std.json.encode(cfg))?
+
+        let (loaded_cfg, _): (ImportersConfig, str) = load_importers_config(.Some(cfg_path.clone()))?
+        assert find_allowlisted_importer(loaded_cfg, "rogue-unlisted").is_none()
+
+        let raw_bytes: Vec<u8> = std.sys.Fs.read(sample_path)?
+        let profiles: Vec<VendorProfile> = bundled_profiles()
+
+        // 1. document_ir mode via PipeChild stdin
+        let .Some(doc_entry) = find_allowlisted_importer(loaded_cfg, "doc-ir-stub") else { assert false; return }
+        let res_ir: IngestResult = ingest_with_importer_entry(
+            doc_entry, sample_path, raw_bytes.view_of(), IngestOptions { source_file: sample_path.clone() }, profiles.view_of(),
+        )?
+        assert res_ir.draws.len() == 1u64 && res_ir.draws[0u64].lab_name == "DocIrImporter"
+        assert res_ir.draws[0u64].items.len() == 2u64
+        assert res_ir.draws[0u64].items[0u64].comparator == .Some("<")
+        assert res_ir.draws[0u64].items[1u64].us_value.is_none() && res_ir.draws[0u64].items[1u64].text_value == .Some("Non-Reactive")
+        assert !res_ir.warnings.is_empty() && res_ir.warnings[0u64].contains("EXTERNAL_IMPORTER")
+
+        // 2. path mode via argv
+        let .Some(path_entry) = find_allowlisted_importer(loaded_cfg, "path-stub") else { assert false; return }
+        let res_path: IngestResult = ingest_with_importer_entry(
+            path_entry, sample_path, raw_bytes.view_of(), IngestOptions { source_file: sample_path.clone() }, profiles.view_of(),
+        )?
+        assert res_path.draws.len() == 1u64 && res_path.draws[0u64].lab_name == "PathImporter"
+        assert !res_path.warnings.is_empty() && res_path.warnings[0u64].contains("EXTERNAL_IMPORTER")
+
+        // 3. Fail-closed rejection of unlisted rogue importer via exec_ingest_pipeline
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODWORK_IMPORTERS_CONFIG", cfg_path)
+            let rogue_res: Result<IngestResult, AppError> = try exec_ingest_pipeline(
+                sample_path,
+                raw_bytes.view_of(),
+                IngestOptions { importer_name: .Some("rogue-unlisted") },
+            )
+            assert rogue_res is .Err(AppError { message }) && message.contains("not in allowlist")
+        }
+    }
+}
