@@ -1,0 +1,526 @@
+/// Dark minimal clinical color palette, typography presets, and 2D vector canvas charts
+/// (`draw_range_bullet_bar`, `draw_mini_sparkline`, `draw_history_chart_canvas`) over `pkg/ui`.
+namespace bloodwork
+
+// ---------------------------------------------------------------------------
+// Clinical Dark Palette
+// ---------------------------------------------------------------------------
+
+priv fn col_window_bg() -> ui.Color { ui.Color.from_rgb(0x0D0F14u32, 1.0) }
+priv fn col_topbar_bg() -> ui.Color { ui.Color.from_rgb(0x12151Cu32, 1.0) }
+priv fn col_card_bg() -> ui.Color { ui.Color.from_rgb(0x141821u32, 1.0) }
+priv fn col_elevated_bg() -> ui.Color { ui.Color.from_rgb(0x1A1F2Cu32, 1.0) }
+priv fn col_row_hover() -> ui.Color { ui.Color.from_rgb(0x1C2230u32, 1.0) }
+priv fn col_row_highlight() -> ui.Color { ui.Color.from_rgb(0x1E293Bu32, 1.0) }
+priv fn col_hairline() -> ui.Color { ui.Color.from_rgb(0x232938u32, 1.0) }
+priv fn col_hairline_soft() -> ui.Color { ui.Color.from_rgb(0x1D2230u32, 1.0) }
+priv fn col_track_bg() -> ui.Color { ui.Color.from_rgb(0x242B3Bu32, 1.0) }
+priv fn col_ref_bar() -> ui.Color { ui.Color.from_rgb(0x475569u32, 1.0) }
+priv fn col_opt_bar() -> ui.Color { ui.Color.from_rgb(0x10B981u32, 0.42) }
+
+priv fn col_ink_primary() -> ui.Color { ui.Color.from_rgb(0xF1F5F9u32, 1.0) }
+priv fn col_ink_secondary() -> ui.Color { ui.Color.from_rgb(0x94A3B8u32, 1.0) }
+priv fn col_ink_muted() -> ui.Color { ui.Color.from_rgb(0x64748Bu32, 1.0) }
+
+priv fn col_accent() -> ui.Color { ui.Color.from_rgb(0x38BDF8u32, 1.0) }
+priv fn col_status_optimal() -> ui.Color { ui.Color.from_rgb(0x34D399u32, 1.0) }
+priv fn col_status_in_range() -> ui.Color { ui.Color.from_rgb(0x94A3B8u32, 1.0) }
+priv fn col_status_subopt() -> ui.Color { ui.Color.from_rgb(0xFBBF24u32, 1.0) }
+priv fn col_status_trend() -> ui.Color { ui.Color.from_rgb(0x60A5FAu32, 1.0) }
+priv fn col_status_out() -> ui.Color { ui.Color.from_rgb(0xF87171u32, 1.0) }
+
+priv fn ui_tier_color(tier: Option<SignalTier>, status: str) -> ui.Color {
+    match tier {
+        .Some(.OutOfRef) => col_status_out()
+        .Some(.TrendOrOutlier) => col_status_trend()
+        .Some(.Suboptimal) => col_status_subopt()
+        .None => if status == "OPTIMAL" { col_status_optimal() } else { col_status_in_range() }
+    }
+}
+
+priv fn ui_series_color(idx: u64) -> ui.Color {
+    match idx % 4u64 {
+        0u64 => ui.Color.from_rgb(0x38BDF8u32, 1.0)
+        1u64 => ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+        2u64 => ui.Color.from_rgb(0xA78BFAu32, 1.0)
+        _ => ui.Color.from_rgb(0x34D399u32, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typography Helpers (`ui.FACE_TABULAR_MONO` for all numbers/dates/ranges)
+// ---------------------------------------------------------------------------
+
+priv fn font_title(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+priv fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+priv fn font_body(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+priv fn font_num(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
+priv fn font_num_right(pt: f32) -> ui.Font { ui.Font.aligned(pt, ui.FACE_TABULAR_MONO, .Right) }
+priv fn font_num_center(pt: f32) -> ui.Font { ui.Font.aligned(pt, ui.FACE_TABULAR_MONO, .Center) }
+
+// ---------------------------------------------------------------------------
+// Canvas Geometry Helpers
+// ---------------------------------------------------------------------------
+
+priv fn paint_filled_rect(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    if !(x1 > x0) || !(y1 > y0) { return }
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y0)
+    let d = ui.canvas.Pt.new(x1, y1)
+    let e = ui.canvas.Pt.new(x0, y1)
+    c.tri_solid(a, b, d, ink, ui.engine.TRI_SHARP_CA)
+    c.tri_solid(a, d, e, ink, ui.engine.TRI_SHARP_AB)
+}
+
+priv fn paint_dot(mut c: ui.canvas.Ctx, cx: f32, cy: f32, radius: f32, fill: ui.Color, ring: ui.Color, hollow: bool) {
+    let tau: f32 = 6.2831855
+    if hollow {
+        c.arc(
+            ui.canvas.Pt.new(cx, cy),
+            radius,
+            0.0,
+            tau,
+            ui.canvas.StrokeStyle { width: 1.8, ink: fill, caps: ui.CAP_ROUND },
+        )
+        return
+    }
+    // Outer dark halo separates dot cleanly from bands/lines underneath.
+    c.arc(
+        ui.canvas.Pt.new(cx, cy),
+        radius + 1.0,
+        0.0,
+        tau,
+        ui.canvas.StrokeStyle { width: 2.0, ink: ring, caps: ui.CAP_ROUND },
+    )
+    // Solid inner dot via thick zero-length round-cap stroke.
+    c.line(
+        ui.canvas.Pt.new(cx, cy),
+        ui.canvas.Pt.new(cx + 0.01, cy),
+        ui.canvas.StrokeStyle { width: radius * 2.0, ink: fill, caps: ui.CAP_ROUND },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. Horizontal Range Bullet Bar (`v.canvas_static`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_range_bullet_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    bar: RangeBarModel,
+    status: str,
+    tier: Option<SignalTier>,
+    width: f32,
+    height: f32,
+) {
+    let dot_col: ui.Color = ui_tier_color(tier, status)
+    v.canvas_static(key, ui.Size.new(width, height)) { mut c =>
+        let pad_x: f32 = 9.0
+        let x_left: f32 = pad_x
+        let x_right: f32 = width - pad_x
+        let span: f32 = x_right - x_left
+        let cy: f32 = height * 0.5
+        if !(span > 4.0) { return }
+
+        if !bar.has_bar {
+            // Subtle baseline dash for unranged/qualitative rows.
+            c.line(
+                ui.canvas.Pt.new(x_left + span * 0.25, cy),
+                ui.canvas.Pt.new(x_right - span * 0.25, cy),
+                ui.canvas.StrokeStyle {
+                    width: 1.5,
+                    ink: col_hairline(),
+                    dash_period: 4.0,
+                    dash_duty: 0.5,
+                    caps: ui.CAP_DASH,
+                },
+            )
+            return
+        }
+
+        // Full track background pill.
+        c.line(
+            ui.canvas.Pt.new(x_left, cy),
+            ui.canvas.Pt.new(x_right, cy),
+            ui.canvas.StrokeStyle { width: 5.0, ink: col_track_bg(), caps: ui.CAP_ROUND },
+        )
+
+        // Lab reference band.
+        if bar.ref_start is .Some(rs) && bar.ref_end is .Some(re) {
+            let rx0: f32 = x_left + rs.to_f32() * span
+            let rx1: f32 = x_left + re.to_f32() * span
+            if rx1 > rx0 + 0.5 {
+                c.line(
+                    ui.canvas.Pt.new(rx0, cy),
+                    ui.canvas.Pt.new(rx1, cy),
+                    ui.canvas.StrokeStyle { width: 5.0, ink: col_ref_bar(), caps: ui.CAP_ROUND },
+                )
+            }
+            // Crisp vertical tick markers at reference edges (when interior).
+            let tick_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_ink_muted().with_alpha(0.75) }
+            if rs > 0.01 {
+                c.line(ui.canvas.Pt.new(rx0, cy - 4.5), ui.canvas.Pt.new(rx0, cy + 4.5), tick_st)
+            }
+            if re < 0.99 {
+                c.line(ui.canvas.Pt.new(rx1, cy - 4.5), ui.canvas.Pt.new(rx1, cy + 4.5), tick_st)
+            }
+        }
+
+        // Optimal sub-band (strictly intersected inside lab ref).
+        if bar.opt_start is .Some(os) && bar.opt_end is .Some(oe) {
+            let ox0: f32 = x_left + os.to_f32() * span
+            let ox1: f32 = x_left + oe.to_f32() * span
+            if ox1 > ox0 + 0.5 {
+                c.line(
+                    ui.canvas.Pt.new(ox0, cy),
+                    ui.canvas.Pt.new(ox1, cy),
+                    ui.canvas.StrokeStyle { width: 5.0, ink: col_opt_bar(), caps: ui.CAP_ROUND },
+                )
+            }
+        }
+
+        // Clamped value dot.
+        let vx: f32 = x_left + bar.value_pos.to_f32() * span
+        paint_dot(mut c, vx, cy, 4.0, dot_col, col_card_bg(), bar.is_censored)
+
+        // Out-of-track overflow chevrons (`<` / `>`).
+        let arrow_st = ui.canvas.StrokeStyle { width: 1.5, ink: col_status_out(), caps: ui.CAP_ROUND }
+        if bar.overflow_low {
+            c.line(ui.canvas.Pt.new(5.5, cy - 3.0), ui.canvas.Pt.new(2.0, cy), arrow_st)
+            c.line(ui.canvas.Pt.new(2.0, cy), ui.canvas.Pt.new(5.5, cy + 3.0), arrow_st)
+        }
+        if bar.overflow_high {
+            c.line(ui.canvas.Pt.new(width - 5.5, cy - 3.0), ui.canvas.Pt.new(width - 2.0, cy), arrow_st)
+            c.line(ui.canvas.Pt.new(width - 2.0, cy), ui.canvas.Pt.new(width - 5.5, cy + 3.0), arrow_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Calendar-Time Mini Sparkline (`v.canvas_static`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_mini_sparkline<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sp: SparklineModel,
+    accent: ui.Color,
+    width: f32,
+    height: f32,
+) {
+    v.canvas_static(key, ui.Size.new(width, height)) { mut c =>
+        let pad_x: f32 = 4.0
+        let pad_y: f32 = 4.0
+        let pw: f32 = width - pad_x * 2.0
+        let ph: f32 = height - pad_y * 2.0
+        if !(pw > 4.0) || !(ph > 4.0) || sp.points.is_empty() {
+            return
+        }
+
+        // Subtle reference band shading if both bounds present.
+        if sp.ref_low_y is .Some(rl) && sp.ref_high_y is .Some(rh) {
+            let y_top: f32 = pad_y + (1.0 - rh.to_f32()) * ph
+            let y_bot: f32 = pad_y + (1.0 - rl.to_f32()) * ph
+            paint_filled_rect(mut c, pad_x, y_top, width - pad_x, y_bot, col_ref_bar().with_alpha(0.16))
+        }
+
+        let n: u64 = sp.points.len()
+        let solid_st = ui.canvas.StrokeStyle { width: 1.4, ink: accent.with_alpha(0.85), caps: ui.CAP_ROUND }
+        let dashed_st = ui.canvas.StrokeStyle {
+            width: 1.2,
+            ink: accent.with_alpha(0.45),
+            dash_period: 5.0,
+            dash_duty: 0.45,
+            caps: ui.CAP_DASH | ui.CAP_ROUND,
+        }
+
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let p0: SparklinePoint = sp.points[i]
+            let p1: SparklinePoint = sp.points[i + 1u64]
+            let a = ui.canvas.Pt.new(pad_x + p0.x.to_f32() * pw, pad_y + (1.0 - p0.y.to_f32()) * ph)
+            let b = ui.canvas.Pt.new(pad_x + p1.x.to_f32() * pw, pad_y + (1.0 - p1.y.to_f32()) * ph)
+            c.line(a, b, if p0.is_gap_after { dashed_st } else { solid_st })
+            i += 1u64
+        }
+
+        let highlight_idx: u64 = sp.active_index ?? (n - 1u64)
+        for j in 0u64..n {
+            let p: SparklinePoint = sp.points[j]
+            let px: f32 = pad_x + p.x.to_f32() * pw
+            let py: f32 = pad_y + (1.0 - p.y.to_f32()) * ph
+            if j == highlight_idx {
+                paint_dot(mut c, px, py, 2.7, accent, col_card_bg(), false)
+            } else if n <= 8u64 {
+                c.line(
+                    ui.canvas.Pt.new(px, py),
+                    ui.canvas.Pt.new(px + 0.01, py),
+                    ui.canvas.StrokeStyle { width: 3.0, ink: accent.with_alpha(0.65), caps: ui.CAP_ROUND },
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Interactive Calendar-Time History Chart (`v.canvas_static` + `v.on_input`)
+// ---------------------------------------------------------------------------
+
+priv const CHART_PAD_X: f32 = 16.0
+priv const CHART_PAD_Y: f32 = 14.0
+
+/// Finds the nearest point's `draw_id` on the primary series to local pointer coordinates `(px, py)`.
+priv fn hit_test_chart_draw_id(chart: HistoryChartModel, px: f32, py: f32, width: f32, height: f32) -> Option<i64> {
+    if chart.series.is_empty() { return .None }
+    let primary: ChartSeries = chart.series[0u64].clone()
+    if primary.points.is_empty() { return .None }
+    let pw: f32 = width - CHART_PAD_X * 2.0
+    let ph: f32 = height - CHART_PAD_Y * 2.0
+    if !(pw > 4.0) || !(ph > 4.0) { return .None }
+
+    let best_id: Option<i64> = .None
+    let best_dist: f32 = 999999.0
+    for i in 0u64..primary.points.len() {
+        let pt: ChartPoint = primary.points[i].clone()
+        let x: f32 = CHART_PAD_X + pt.x.to_f32() * pw
+        let y: f32 = CHART_PAD_Y + (1.0 - pt.y.to_f32()) * ph
+        let dx: f32 = (px - x).abs()
+        let dy: f32 = (py - y).abs()
+        let score: f32 = dx + dy * 0.25
+        if dx <= 36.0 && score < best_dist {
+            best_dist = score
+            best_id = .Some(pt.draw_id)
+        }
+    }
+    best_id
+}
+
+priv fn draw_history_chart_canvas<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    chart: HistoryChartModel,
+    active_draw_id: Option<i64>,
+    width: f32,
+    height: f32,
+    on_hover: |Option<i64>| -> Msg,
+    on_select: |i64| -> Msg,
+) {
+    let plot_st = v.style(ui.Style {
+        bg: .Some(col_window_bg())
+        border: .Some(col_hairline())
+        border_w: 1.0
+        radius: 8.0
+    })
+
+    // Resolve active point index on the primary series from stable `draw_id`.
+    let active_pt_idx: Option<u64> = if active_draw_id is .Some(ad) && !chart.series.is_empty() {
+        for i in 0u64..chart.series[0u64].points.len() {
+            if chart.series[0u64].points[i].draw_id == ad {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    v.canvas_static_styled(key, ui.Size.new(width, height), plot_st) { mut c =>
+        let pw: f32 = width - CHART_PAD_X * 2.0
+        let ph: f32 = height - CHART_PAD_Y * 2.0
+        if !(pw > 8.0) || !(ph > 8.0) { return }
+
+        // 1. Shaded lab reference & optimal Y bands (Direct mode).
+        if chart.ref_band is .Some(rb) {
+            let y_top: f32 = CHART_PAD_Y + (1.0 - rb.high_norm.to_f32()) * ph
+            let y_bot: f32 = CHART_PAD_Y + (1.0 - rb.low_norm.to_f32()) * ph
+            paint_filled_rect(mut c, CHART_PAD_X, y_top, width - CHART_PAD_X, y_bot, col_ref_bar().with_alpha(0.14))
+        }
+        if chart.opt_band is .Some(ob) {
+            let y_top: f32 = CHART_PAD_Y + (1.0 - ob.high_norm.to_f32()) * ph
+            let y_bot: f32 = CHART_PAD_Y + (1.0 - ob.low_norm.to_f32()) * ph
+            paint_filled_rect(mut c, CHART_PAD_X, y_top, width - CHART_PAD_X, y_bot, col_status_optimal().with_alpha(0.14))
+        }
+
+        // 2. Subtle horizontal Y gridlines (<= 5 strokes).
+        let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_hairline().with_alpha(0.55) }
+        for yt in chart.y_ticks {
+            let gy: f32 = CHART_PAD_Y + (1.0 - yt.y_norm.to_f32()) * ph
+            c.line(ui.canvas.Pt.new(CHART_PAD_X, gy), ui.canvas.Pt.new(width - CHART_PAD_X, gy), grid_st)
+        }
+
+        // 3. Calendar-time vertical tick hairlines, thinned to <= 8 strokes to preserve stroke budget.
+        let xgrid_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_hairline().with_alpha(0.28) }
+        let xn: u64 = chart.x_ticks.len()
+        if xn <= 8u64 {
+            for xt in chart.x_ticks {
+                let gx: f32 = CHART_PAD_X + xt.x.to_f32() * pw
+                c.line(ui.canvas.Pt.new(gx, CHART_PAD_Y), ui.canvas.Pt.new(gx, height - CHART_PAD_Y), xgrid_st)
+            }
+        } else {
+            let x_step: u64 = (xn - 1u64) / 7u64
+            let xi: u64 = 0u64
+            while xi < xn {
+                let gx: f32 = CHART_PAD_X + chart.x_ticks[xi].x.to_f32() * pw
+                c.line(ui.canvas.Pt.new(gx, CHART_PAD_Y), ui.canvas.Pt.new(gx, height - CHART_PAD_Y), xgrid_st)
+                if xi + x_step >= xn && xi + 1u64 < xn {
+                    let gx_last: f32 = CHART_PAD_X + chart.x_ticks[xn - 1u64].x.to_f32() * pw
+                    c.line(ui.canvas.Pt.new(gx_last, CHART_PAD_Y), ui.canvas.Pt.new(gx_last, height - CHART_PAD_Y), xgrid_st)
+                    break
+                }
+                xi += x_step
+            }
+        }
+
+        // 4. Personal mean ± 1 SD dashed guides (Direct mode, >= 2 numeric draws).
+        if chart.mean_y is .Some(my) {
+            let y_m: f32 = CHART_PAD_Y + (1.0 - my.to_f32()) * ph
+            c.line(
+                ui.canvas.Pt.new(CHART_PAD_X, y_m),
+                ui.canvas.Pt.new(width - CHART_PAD_X, y_m),
+                ui.canvas.StrokeStyle {
+                    width: 1.2,
+                    ink: col_accent().with_alpha(0.55),
+                    dash_period: 8.0,
+                    dash_duty: 0.5,
+                    caps: ui.CAP_DASH,
+                },
+            )
+        }
+        let sd_st = ui.canvas.StrokeStyle {
+            width: 1.0,
+            ink: col_accent().with_alpha(0.26),
+            dash_period: 5.0,
+            dash_duty: 0.35,
+            caps: ui.CAP_DASH,
+        }
+        if chart.sd_low_y is .Some(sy_lo) {
+            let y_s: f32 = CHART_PAD_Y + (1.0 - sy_lo.to_f32()) * ph
+            c.line(ui.canvas.Pt.new(CHART_PAD_X, y_s), ui.canvas.Pt.new(width - CHART_PAD_X, y_s), sd_st)
+        }
+        if chart.sd_high_y is .Some(sy_hi) {
+            let y_s: f32 = CHART_PAD_Y + (1.0 - sy_hi.to_f32()) * ph
+            c.line(ui.canvas.Pt.new(CHART_PAD_X, y_s), ui.canvas.Pt.new(width - CHART_PAD_X, y_s), sd_st)
+        }
+
+        // 5. Active crosshair line at hovered/selected primary point.
+        if active_pt_idx is .Some(hidx) && !chart.series.is_empty() && hidx < chart.series[0u64].points.len() {
+            let hp: ChartPoint = chart.series[0u64].points[hidx].clone()
+            let hx: f32 = CHART_PAD_X + hp.x.to_f32() * pw
+            c.line(
+                ui.canvas.Pt.new(hx, CHART_PAD_Y),
+                ui.canvas.Pt.new(hx, height - CHART_PAD_Y),
+                ui.canvas.StrokeStyle { width: 1.0, ink: col_ink_secondary().with_alpha(0.45) },
+            )
+        }
+
+        // 6. Compute stroke budget so dense multi-draw (20+ draws x 4 series) charts NEVER overflow
+        //    `CTX_STROKES = 256` and NEVER drop primary series points.
+        let total_pts: u64 = 0u64
+        for s in chart.series { total_pts += s.points.len() }
+        let compact_dots: bool = total_pts > 24u64
+        let skip_overlay_mid_dots: bool = total_pts > 52u64
+
+        // Draw overlay series back-to-front so primary series (index 0) sits cleanly on top.
+        let s_count: u64 = chart.series.len()
+        let rev: u64 = s_count
+        while rev > 0u64 {
+            rev -= 1u64
+            let s: ChartSeries = chart.series[rev].clone()
+            let scol: ui.Color = ui_series_color(s.series_index)
+            let n: u64 = s.points.len()
+            let lw: f32 = if s.is_primary { 2.2 } else { 1.6 }
+            let solid_st = ui.canvas.StrokeStyle { width: lw, ink: scol, caps: ui.CAP_ROUND }
+            let gap_st = ui.canvas.StrokeStyle {
+                width: lw * 0.85,
+                ink: scol.with_alpha(0.55),
+                dash_period: 8.0,
+                dash_duty: 0.45,
+                caps: ui.CAP_DASH | ui.CAP_ROUND,
+            }
+
+            // Line segments (downsample extreme >40-draw series if ever needed to stay under CTX_STROKES).
+            let seg_stride: u64 = if total_pts > 160u64 && n > 20u64 { std.num.max<u64>(n / 20u64, 1u64) } else { 1u64 }
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                let nxt: u64 = if i + seg_stride < n { i + seg_stride } else { n - 1u64 }
+                let p0: ChartPoint = s.points[i].clone()
+                let p1: ChartPoint = s.points[nxt].clone()
+                let a = ui.canvas.Pt.new(CHART_PAD_X + p0.x.to_f32() * pw, CHART_PAD_Y + (1.0 - p0.y.to_f32()) * ph)
+                let b = ui.canvas.Pt.new(CHART_PAD_X + p1.x.to_f32() * pw, CHART_PAD_Y + (1.0 - p1.y.to_f32()) * ph)
+                if c.len() + 2u64 < ui.canvas.CTX_STROKES {
+                    c.line(a, b, if p0.is_gap_after { gap_st } else { solid_st })
+                }
+                i = nxt
+            }
+
+            // Point markers: primary series ALWAYS draws every dot (full halo on active/latest, 1-stroke crisp dot when dense);
+            // non-primary overlays use 1-stroke dots (endpoints-only when >52 total points) so CTX_STROKES never overflows.
+            for j in 0u64..n {
+                let p: ChartPoint = s.points[j].clone()
+                let px: f32 = CHART_PAD_X + p.x.to_f32() * pw
+                let py: f32 = CHART_PAD_Y + (1.0 - p.y.to_f32()) * ph
+                let is_active: bool = s.is_primary && (active_pt_idx == .Some(j))
+                let is_latest: bool = j + 1u64 == n
+                let dot_c: ui.Color = if s.is_primary && p.signal_tier is .Some(.OutOfRef) {
+                    col_status_out()
+                } else {
+                    scol
+                }
+                if !s.is_primary {
+                    if skip_overlay_mid_dots && j > 0u64 && !is_latest {
+                        continue
+                    }
+                    if c.len() + 1u64 < ui.canvas.CTX_STROKES {
+                        c.line(
+                            ui.canvas.Pt.new(px, py),
+                            ui.canvas.Pt.new(px + 0.01, py),
+                            ui.canvas.StrokeStyle { width: 5.2, ink: dot_c, caps: ui.CAP_ROUND },
+                        )
+                    }
+                } else if is_active || !compact_dots || (is_latest && c.len() + 2u64 < ui.canvas.CTX_STROKES) {
+                    let r: f32 = if is_active { 5.2 } else { 3.6 }
+                    if c.len() + 2u64 <= ui.canvas.CTX_STROKES {
+                        paint_dot(mut c, px, py, r, dot_c, col_window_bg(), p.comparator.is_some())
+                    }
+                } else if c.len() + 1u64 <= ui.canvas.CTX_STROKES {
+                    c.line(
+                        ui.canvas.Pt.new(px, py),
+                        ui.canvas.Pt.new(px + 0.01, py),
+                        ui.canvas.StrokeStyle { width: 6.4, ink: dot_c, caps: ui.CAP_ROUND },
+                    )
+                }
+            }
+        }
+    }
+
+    // Attach pointer hover/click inspection to the chart canvas (keyed by stable `draw_id`).
+    let chart_copy: HistoryChartModel = chart.clone()
+    v.on_input(|move ev| {
+        match ev.kind {
+            .Move => {
+                let hit: Option<i64> = hit_test_chart_draw_id(chart_copy, ev.x, ev.y, ev.rect.w, ev.rect.h)
+                if hit != active_draw_id {
+                    .Send(on_hover(hit))
+                } else {
+                    .Pass
+                }
+            }
+            .Leave => {
+                if active_draw_id.is_some() {
+                    .Send(on_hover(.None))
+                } else {
+                    .Pass
+                }
+            }
+            .Down { button: .Left, .. } => {
+                if hit_test_chart_draw_id(chart_copy, ev.x, ev.y, ev.rect.w, ev.rect.h) is .Some(did) {
+                    .Send(on_select(did))
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}

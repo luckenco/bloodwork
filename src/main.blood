@@ -22,6 +22,7 @@ pub enum CliAction {
         db_path: str
     }
     Draws { db_path: str }
+    Ui { units: UnitSystem, db_path: str }
 }
 
 priv fn usage_text() -> str {
@@ -39,6 +40,7 @@ Commands:
   pack                         Emit token-dense longitudinal context for piping to a local LLM
   stats [MARKER]               Show longitudinal summary (or full draw-by-draw history for MARKER)
   draws                        List stored blood draws in SQLite
+  ui [--units us|si]           Launch native macOS desktop UI (local-first, zero network)
   convert <M> <V> [U]          Convert biomarker M value V from unit U between US Conventional and SI
   markers                      List built-in canonical biomarkers, units, and reference/optimal ranges
 
@@ -313,6 +315,19 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
     } else if subcmd == "draws" {
         if !rest.is_empty() { fail AppError { message: "unknown draws option '${rest[0u64]}'" } }
         .Draws { db_path }
+    } else if subcmd == "ui" {
+        let units: UnitSystem = .Us
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "-u" || a == "--units" {
+                units = parse_units_flag(require_flag_val(rest, i, a)?)?
+                i += 2u64
+            } else {
+                fail AppError { message: "unknown ui option '$a'" }
+            }
+        }
+        .Ui { units, db_path }
     } else if subcmd == "convert" {
         for r in rest {
             if is_cli_flag_token(r) { fail AppError { message: "unknown convert option '$r'" } }
@@ -566,10 +581,19 @@ pub fn main() -> u8 {
                     }
                     p.clone()
                 }
+                .Ui { db_path: p, .. } => {
+                    ensure_db_parent_dir(p)?
+                    p.clone()
+                }
             }
             try {
                 provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
                     match action {
+                        .Ui { units, .. } => {
+                            provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+                                return run_desktop_ui(db_path, units)?
+                            }
+                        }
                         .Ingest { .. } => {
                             if ingested_opt is .Some(res) {
                                 init_db()?

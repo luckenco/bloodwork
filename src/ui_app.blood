@@ -1,0 +1,1779 @@
+/// Native Blood `pkg/ui` + `pkg/ui.app` + `pkg/ui.desktop` desktop application for `bloodwork ui`.
+/// Pure view-model driven (`src/view_model.blood`), zero network capability, dark macOS minimal design.
+namespace bloodwork
+
+@derive(Copy, Eq, Show)
+pub enum UiTab {
+    Report
+    History
+}
+
+@derive(Copy, Eq, Show)
+pub enum HistorySubMode {
+    Detail
+    Matrix
+}
+
+@derive(Copy, Eq, Show)
+pub enum BannerTone {
+    Ok
+    Warn
+    Error
+}
+
+@derive(Eq)
+pub struct StatusBanner {
+    pub tone: BannerTone
+    pub is_error: bool
+    pub text: str
+}
+
+pub enum UiMsg {
+    SetTab { tab: UiTab }
+    SetHistorySub { sub: HistorySubMode }
+    SetUnits { units: UnitSystem }
+    SetFilterMode { mode: FilterMode }
+    SearchChanged { change: ui.FieldChange }
+    FocusSearch
+    ClearOrBlurSearch
+    StepDraw { delta: i64 }
+    ScrollReport { dy: f32, viewport_h: f32, win_w: f32 = 0.0, win_h: f32 = 0.0 }
+    ToggleSignalsExpanded { win_w: f32 = 0.0, win_h: f32 = 0.0 }
+    TogglePanelCollapse { panel_key: str }
+    JumpToSignal { row_id: str, panel_key: str, win_w: f32 = 0.0, win_h: f32 = 0.0 }
+    OpenInHistory { row_id: str }
+    SelectHistoryRow { row_id: str }
+    TogglePinOverlay { row_id: str }
+    ClearOverlays
+    HoverChartPoint { draw_id: Option<i64> }
+    SelectChartPoint { draw_id: i64 }
+    RequestImport
+    DismissBanner
+}
+
+@derive(Copy, Eq)
+priv enum ReportListItem {
+    PanelHeader { panel_idx: u64, expanded: bool }
+    MarkerRow { panel_idx: u64, row_idx: u64, is_last: bool }
+    PanelGap
+    EmptyNotice
+}
+
+pub struct UiState {
+    pub db_path: str
+    pub units: UnitSystem = .Us
+    pub active_tab: UiTab = .Report
+    pub history_sub: HistorySubMode = .Detail
+    pub filter_mode: FilterMode = .All
+    pub search_field: ui.TextField = ui.TextField {}
+    pub selected_draw_id: Option<i64> = .None
+    pub report_scroll_y: f32 = 0.0
+    pub report_viewport_h: f32 = 0.0
+    pub report_win_w: f32 = 1280.0
+    pub report_win_h: f32 = 840.0
+    pub signals_expanded: bool = false
+    pub collapsed_panels: Set<str> = Set.new()
+    pub highlighted_row_id: Option<str> = .None
+    pub selected_history_id: Option<str> = .None
+    pub pinned_overlay_ids: Vec<str> = []
+    pub hovered_point_draw_id: Option<i64> = .None
+    pub selected_point_draw_id: Option<i64> = .None
+    pub status_banner: Option<StatusBanner> = .None
+    pub draws_meta: Vec<DrawSummaryRow> = []
+    pub raw_rows: Vec<StoredMeasurement> = []
+    pub report: AnalysisReport = AnalysisReport { units: .Us, draws: [], markers: [], ratios: [] }
+    pub report_vm: ReportViewModel = ReportViewModel {
+        has_draws: false,
+        units: .Us,
+        draw: .None,
+        all_draws: [],
+        marker_count: 0u64,
+        ratio_count: 0u64,
+        total_rows_unfiltered: 0u64,
+        visible_rows: 0u64,
+        flagged_count: 0u64,
+        out_of_ref_count: 0u64,
+        signals: [],
+        panels: [],
+    }
+    pub history_vm: HistoryViewModel = HistoryViewModel {
+        has_draws: false,
+        units: .Us,
+        newest_draw_date: "",
+        draw_count: 0u64,
+        total_rows_unfiltered: 0u64,
+        visible_rows: 0u64,
+        rail_panels: [],
+        chart: HistoryChartModel {
+            has_selection: false,
+            primary_id: "",
+            primary_name: "",
+            primary_panel: .Custom,
+            primary_is_derived: false,
+            primary_unit: "",
+            primary_decimals: 1u64,
+            primary_ref_text: "-",
+            primary_opt_text: "-",
+            primary_latest_text: "-",
+            primary_status: "UNRANGED",
+            primary_signal_tier: .None,
+            primary_flags: [],
+            scale_mode: .Direct,
+            pinned_ids: [],
+            span_days: 0i64,
+            x_ticks: [],
+            y_min: 0.0,
+            y_max: 1.0,
+            y_ticks: [],
+            ref_band: .None,
+            opt_band: .None,
+            mean_val: .None,
+            sd_val: .None,
+            mean_y: .None,
+            sd_low_y: .None,
+            sd_high_y: .None,
+            series: [],
+            table_rows: [],
+        },
+        matrix: HistoryMatrixModel { draws: [], panels: [], visible_rows: 0u64 },
+    }
+}
+
+priv const REPORT_HDR_COLLAPSED_H: f32 = 44.0
+priv const REPORT_HDR_EXPANDED_H: f32 = 66.0
+priv const REPORT_ROW_H: f32 = 42.0
+priv const REPORT_GAP_H: f32 = 12.0
+priv const REPORT_EMPTY_H: f32 = 72.0
+
+priv fn search_field_id() -> ui.Id {
+    ui.key("root").child("topbar").child("search_wrap").child("search_field")
+}
+
+priv fn report_row_id(row_id: str) -> ui.Id {
+    ui.key("root")
+        .child("report_body")
+        .child("report_list_wrap")
+        .child("report_scroll")
+        .child("row_$row_id")
+}
+
+priv fn report_item_height(item: ReportListItem) -> f32 {
+    match item {
+        .PanelHeader { expanded, .. } => if expanded { REPORT_HDR_EXPANDED_H } else { REPORT_HDR_COLLAPSED_H }
+        .MarkerRow { .. } => REPORT_ROW_H
+        .PanelGap => REPORT_GAP_H
+        .EmptyNotice => REPORT_EMPTY_H
+    }
+}
+
+priv fn build_report_list_items(s: UiState) -> Vec<ReportListItem> {
+    let items: Vec<ReportListItem> = []
+    if s.report_vm.panels.is_empty() {
+        items.push(.EmptyNotice)
+        return items
+    }
+    let n_panels: u64 = s.report_vm.panels.len()
+    for pi in 0u64..n_panels {
+        let pg: ReportPanelGroup = s.report_vm.panels[pi].clone()
+        let expanded: bool = !s.collapsed_panels.contains(pg.panel_key)
+        items.push(.PanelHeader { panel_idx: pi, expanded })
+        if expanded {
+            let nr: u64 = pg.rows.len()
+            for ri in 0u64..nr {
+                items.push(.MarkerRow { panel_idx: pi, row_idx: ri, is_last: ri + 1u64 == nr })
+            }
+        }
+        if pi + 1u64 < n_panels {
+            items.push(.PanelGap)
+        }
+    }
+    items
+}
+
+priv fn report_total_content_height(s: UiState) -> f32 {
+    let total: f32 = 0.0
+    for it in build_report_list_items(s) {
+        total += report_item_height(it)
+    }
+    total
+}
+
+priv fn report_target_scroll_y(s: UiState, target_row_id: str) -> Option<f32> {
+    let y: f32 = 0.0
+    for it in build_report_list_items(s) {
+        if it is .MarkerRow { panel_idx, row_idx, .. } {
+            if panel_idx < s.report_vm.panels.len() && row_idx < s.report_vm.panels[panel_idx].rows.len() {
+                if s.report_vm.panels[panel_idx].rows[row_idx].row_id == target_row_id {
+                    let lead: f32 = (y - 68.0).max(0.0)
+                    return .Some(lead)
+                }
+            }
+        }
+        y += report_item_height(it)
+    }
+    .None
+}
+
+priv fn report_estimated_viewport_h(s: UiState, win_w: f32, win_h: f32) -> f32 {
+    let per_row: u64 = if win_w < 1140.0 { 3u64 } else { 4u64 }
+    let sig_total: u64 = s.report_vm.signals.len()
+    let sig_shown: u64 = if sig_total == 0u64 {
+        0u64
+    } else if s.signals_expanded || sig_total <= per_row {
+        sig_total
+    } else {
+        per_row
+    }
+    let sig_rows: u64 = if sig_shown == 0u64 { 0u64 } else { (sig_shown + per_row - 1u64) / per_row }
+    let has_notes: bool = if s.report_vm.draw is .Some(dm) { !dm.notes.is_empty() } else { false }
+    let pinned_h: f32 = 53.0
+        + (if s.status_banner.is_some() { 38.0 } else { 0.0 })
+        + 22.0
+        + (if has_notes { 70.0 } else { 48.0 })
+        + (if sig_rows > 0u64 { 10.0 + 38.0 + sig_rows.to_f32() * 32.0 } else { 0.0 })
+        + 24.0
+    (win_h - pinned_h).max(160.0)
+}
+
+priv fn sync_report_window_dims(mut s: UiState, win_w: f32, win_h: f32) {
+    if std.f32.is_finite(win_w) && win_w > 100.0 && std.f32.is_finite(win_h) && win_h > 100.0 {
+        if (win_w - s.report_win_w).abs() > 1.0 || (win_h - s.report_win_h).abs() > 1.0 {
+            s.report_win_w = win_w
+            s.report_win_h = win_h
+            s.report_viewport_h = 0.0
+        }
+    }
+}
+
+priv fn effective_report_viewport_h(s: UiState) -> f32 {
+    if s.report_viewport_h > 40.0 {
+        s.report_viewport_h
+    } else {
+        report_estimated_viewport_h(s, s.report_win_w, s.report_win_h)
+    }
+}
+
+priv fn clamp_report_scroll(s: UiState, raw_y: f32) -> f32 {
+    if !std.f32.is_finite(raw_y) || raw_y <= 0.0 {
+        return 0.0
+    }
+    let total_h: f32 = report_total_content_height(s)
+    let vp_h: f32 = effective_report_viewport_h(s)
+    let max_y: f32 = (total_h - vp_h).max(0.0)
+    if raw_y > max_y { max_y } else { raw_y }
+}
+
+priv fn is_numeric_overlay_candidate(report: AnalysisReport, row_id: str) -> bool {
+    for m in report.markers {
+        if m.marker_id == row_id {
+            return m.numeric_count > 0u64
+        }
+    }
+    for r in report.ratios {
+        if r.id == row_id {
+            return !r.points.is_empty()
+        }
+    }
+    false
+}
+
+priv fn sanitize_pinned_overlays(
+    report: AnalysisReport,
+    primary_id: Option<str>,
+    raw_pins: [str],
+) -> Vec<str> {
+    let max_extra: u64 = if MAX_OVERLAY_SERIES > 1u64 { MAX_OVERLAY_SERIES - 1u64 } else { 0u64 }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pid in raw_pins {
+        if out.len() >= max_extra { break }
+        if primary_id is .Some(prim) && prim == pid { continue }
+        if seen.contains(pid) { continue }
+        if !is_numeric_overlay_candidate(report, pid) { continue }
+        seen.insert(pid.clone())
+        out.push(pid.clone())
+    }
+    out
+}
+
+priv fn primary_series_has_draw_id(chart: HistoryChartModel, draw_id: i64) -> bool {
+    if chart.series.is_empty() { return false }
+    for pt in chart.series[0u64].points {
+        if pt.draw_id == draw_id { return true }
+    }
+    false
+}
+
+priv fn current_filter(s: UiState) -> FilterState {
+    FilterState { mode: s.filter_mode, query: s.search_field.value.clone() }
+}
+
+priv fn recompute_view_models(mut s: UiState) {
+    s.report = analyze_measurements(s.raw_rows.view_of(), s.units)
+    let filter: FilterState = current_filter(s)
+    s.report_vm = build_report_view(
+        s.report,
+        s.draws_meta.view_of(),
+        s.raw_rows.view_of(),
+        s.selected_draw_id,
+        filter,
+    )
+    if s.report_vm.draw is .Some(dm) {
+        s.selected_draw_id = .Some(dm.draw_id)
+    } else {
+        s.selected_draw_id = .None
+    }
+    s.report_scroll_y = clamp_report_scroll(s, s.report_scroll_y)
+
+    s.pinned_overlay_ids = sanitize_pinned_overlays(
+        s.report,
+        s.selected_history_id,
+        s.pinned_overlay_ids.view_of(),
+    )
+    s.history_vm = build_history_view(
+        s.report,
+        s.raw_rows.view_of(),
+        s.selected_history_id,
+        s.pinned_overlay_ids.view_of(),
+        filter,
+    )
+    if s.selected_history_id.is_none() && s.history_vm.chart.has_selection {
+        s.selected_history_id = .Some(s.history_vm.chart.primary_id.clone())
+        s.pinned_overlay_ids = sanitize_pinned_overlays(
+            s.report,
+            s.selected_history_id,
+            s.pinned_overlay_ids.view_of(),
+        )
+    }
+    if s.hovered_point_draw_id is .Some(hd) && !primary_series_has_draw_id(s.history_vm.chart, hd) {
+        s.hovered_point_draw_id = .None
+    }
+    if s.selected_point_draw_id is .Some(sd) && !primary_series_has_draw_id(s.history_vm.chart, sd) {
+        s.selected_point_draw_id = .None
+    }
+}
+
+priv fn ui_state_from_data(
+    db_path: str,
+    units: UnitSystem,
+    move draws_meta: Vec<DrawSummaryRow>,
+    move raw_rows: Vec<StoredMeasurement>,
+) -> UiState {
+    let s = UiState {
+        db_path: db_path.clone(),
+        units,
+        draws_meta: move draws_meta,
+        raw_rows: move raw_rows,
+    }
+    recompute_view_models(mut s)
+    s
+}
+
+priv fn ui_load_from_db(db_path: str, units: UnitSystem) -> UiState needs { sql.Db } fails { AppError } {
+    init_db()?
+    let metas: Vec<DrawSummaryRow> = list_draws()?
+    let rows: Vec<StoredMeasurement> = load_measurements(.None, .None)?
+    ui_state_from_data(db_path, units, move metas, move rows)
+}
+
+priv fn ui_reload_state_from_db(mut s: UiState, select_newest: bool) needs { sql.Db } fails { AppError } {
+    init_db()?
+    s.draws_meta = list_draws()?
+    s.raw_rows = load_measurements(.None, .None)?
+    if select_newest {
+        s.selected_draw_id = .None
+    }
+    recompute_view_models(mut s)
+}
+
+priv fn path_basename(p: str) -> str {
+    let parts: Vec<str> = p.split("/")
+    if parts.is_empty() { return p.clone() }
+    let last: str = parts[parts.len() - 1u64].clone()
+    if last.is_empty() { p.clone() } else { last }
+}
+
+/// Runs native file picker (`ui.desktop.open_files`), ingests selected PDF/CSV/TSV/JSON/TXT files
+/// through `exec_ingest_pipeline` + `save_draw`, surfaces any ingestion warnings and failures,
+/// and reloads SQLite live into `s`.
+priv fn ui_perform_import(mut s: UiState) needs { sql.Db, ui.desktop.Host, MacPdfOcr, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Import Bloodwork Report"),
+        prompt: .Some("Import"),
+        can_choose_files: true,
+        can_choose_directories: false,
+        allows_multiple: true,
+        allowed_extensions: ["pdf", "csv", "tsv", "json", "txt"],
+    }
+    let picked_opt: Option<Vec<str>> = match try ui.desktop.open_files(opts) {
+        .Ok(res) => res
+        .Err(err) => {
+            s.status_banner = .Some(StatusBanner {
+                tone: .Error,
+                is_error: true,
+                text: "File dialog failed: ${std.text.show(err)}",
+            })
+            return
+        }
+    }
+    let .Some(paths) = picked_opt else { return }
+    if paths.is_empty() { return }
+
+    let total_draws: u64 = 0u64
+    let total_markers: u64 = 0u64
+    let all_warnings: Vec<str> = []
+    let failed_details: Vec<str> = []
+    let pending_draws: Vec<NewDraw> = []
+
+    for p in paths {
+        match try {
+            let raw: Vec<u8> = match try std.sys.Fs.read(p) {
+                .Ok(b) => b
+                .Err(e) => fail AppError { message: "failed reading '$p': ${std.text.show(e)}" }
+            }
+            let ing_opts = IngestOptions { source_file: p.clone() }
+            exec_ingest_pipeline(p, raw.view_of(), ing_opts)?
+        } {
+            .Ok(res) => {
+                for w in res.warnings {
+                    all_warnings.push(w.clone())
+                }
+                for d in res.draws {
+                    total_draws += 1u64
+                    total_markers += d.items.len()
+                    pending_draws.push(d.clone())
+                }
+            }
+            .Err(AppError { message }) => {
+                failed_details.push("${path_basename(p)}: $message")
+            }
+        }
+    }
+
+    if !pending_draws.is_empty() {
+        match try {
+            init_db()?
+            for d in pending_draws {
+                let _ = save_draw(d)?
+            }
+            ui_reload_state_from_db(mut s, true)?
+        } {
+            .Ok(_) => {
+                let msg: str = "Imported $total_draws draw(s), $total_markers measurement(s)"
+                if !all_warnings.is_empty() {
+                    let w_first: str = all_warnings[0u64].clone()
+                    let w_more: str = if all_warnings.len() > 1u64 { " (+${all_warnings.len() - 1u64} more)" } else { "" }
+                    msg.push(" · ${all_warnings.len()} warning(s): $w_first$w_more")
+                }
+                if !failed_details.is_empty() {
+                    msg.push(" · ${failed_details.len()} failed: ${std.text.join(failed_details, "; ")}")
+                }
+                let tone: BannerTone = if !failed_details.is_empty() {
+                    .Error
+                } else if !all_warnings.is_empty() {
+                    .Warn
+                } else {
+                    .Ok
+                }
+                s.status_banner = .Some(StatusBanner {
+                    tone,
+                    is_error: tone is .Error,
+                    text: msg,
+                })
+            }
+            .Err(AppError { message }) => {
+                s.status_banner = .Some(StatusBanner { tone: .Error, is_error: true, text: message })
+            }
+        }
+    } else if !failed_details.is_empty() {
+        s.status_banner = .Some(StatusBanner {
+            tone: .Error,
+            is_error: true,
+            text: "Import failed (${failed_details.len()}): ${std.text.join(failed_details, "; ")}",
+        })
+    }
+}
+
+/// Pure UI state reducer (returns `true` if caller should execute `ui_perform_import`).
+priv fn ui_reduce(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> bool {
+    match move msg {
+        .SetTab { tab } => {
+            s.active_tab = tab
+        }
+        .SetHistorySub { sub } => {
+            s.history_sub = sub
+        }
+        .SetUnits { units } => {
+            if s.units != units {
+                s.units = units
+                recompute_view_models(mut s)
+            }
+        }
+        .SetFilterMode { mode } => {
+            if s.filter_mode != mode {
+                s.filter_mode = mode
+                recompute_view_models(mut s)
+            }
+        }
+        .SearchChanged { change } => {
+            let _ = s.search_field.apply_change(change)
+            recompute_view_models(mut s)
+        }
+        .FocusSearch => {
+            cmds.focus(search_field_id())
+        }
+        .ClearOrBlurSearch => {
+            if !s.search_field.value.is_empty() {
+                s.search_field.set("")
+                recompute_view_models(mut s)
+            } else {
+                s.highlighted_row_id = .None
+                s.status_banner = .None
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .StepDraw { delta } => {
+            if s.active_tab is .Report && !s.report_vm.all_draws.is_empty() {
+                let n: u64 = s.report_vm.all_draws.len()
+                let cur: u64 = match s.report_vm.draw {
+                    .Some(dm) => dm.draw_index
+                    .None => n - 1u64
+                }
+                let next_idx: u64 = if delta < 0i64 {
+                    if cur > 0u64 { cur - 1u64 } else { 0u64 }
+                } else if cur + 1u64 < n {
+                    cur + 1u64
+                } else {
+                    n - 1u64
+                }
+                if next_idx != cur {
+                    s.selected_draw_id = .Some(s.report_vm.all_draws[next_idx].draw_id)
+                    recompute_view_models(mut s)
+                }
+            }
+        }
+        .ScrollReport { dy, viewport_h, win_w, win_h } => {
+            sync_report_window_dims(mut s, win_w, win_h)
+            if std.f32.is_finite(viewport_h) && viewport_h > 40.0 {
+                s.report_viewport_h = viewport_h
+            }
+            // Re-clamp current offset to the live viewport before applying delta so no dead overscroll accumulates.
+            let cur_y: f32 = clamp_report_scroll(s, s.report_scroll_y)
+            s.report_scroll_y = clamp_report_scroll(s, cur_y + dy)
+        }
+        .ToggleSignalsExpanded { win_w, win_h } => {
+            sync_report_window_dims(mut s, win_w, win_h)
+            s.signals_expanded = !s.signals_expanded
+            s.report_viewport_h = 0.0
+            s.report_scroll_y = clamp_report_scroll(s, s.report_scroll_y)
+        }
+        .TogglePanelCollapse { panel_key: pk } => {
+            if s.collapsed_panels.contains(pk) {
+                let _ = s.collapsed_panels.remove(pk)
+            } else {
+                let _ = s.collapsed_panels.insert(pk)
+            }
+            s.report_scroll_y = clamp_report_scroll(s, s.report_scroll_y)
+        }
+        .JumpToSignal { row_id: rid, panel_key: pk, win_w, win_h } => {
+            sync_report_window_dims(mut s, win_w, win_h)
+            s.active_tab = .Report
+            let _ = s.collapsed_panels.remove(pk)
+            s.highlighted_row_id = .Some(rid.clone())
+            // Ensure target row is visible even if an active filter/search hid it.
+            let is_visible: bool = for pg in s.report_vm.panels {
+                let found: bool = for r in pg.rows {
+                    if r.row_id == rid { break true }
+                } else { false }
+                if found { break true }
+            } else { false }
+            if !is_visible {
+                s.filter_mode = .All
+                s.search_field.set("")
+                recompute_view_models(mut s)
+            }
+            if report_target_scroll_y(s, rid) is .Some(ty) {
+                if win_h > 100.0 || s.report_viewport_h > 40.0 {
+                    s.report_scroll_y = clamp_report_scroll(s, ty)
+                } else {
+                    // Programmatic dispatch before live viewport dimensions are known: let VList clamp against live vp().h.
+                    let max_row_y: f32 = (report_total_content_height(s) - REPORT_ROW_H).max(0.0)
+                    s.report_scroll_y = if ty > max_row_y { max_row_y } else { ty }
+                }
+            }
+            cmds.focus(report_row_id(rid))
+        }
+        .OpenInHistory { row_id: rid } => {
+            let from_report: bool = s.active_tab is .Report
+            s.active_tab = .History
+            s.history_sub = .Detail
+            s.selected_history_id = .Some(rid)
+            s.hovered_point_draw_id = .None
+            // Preserve the Report draw when navigating from Report; default to latest when clicking from Matrix.
+            s.selected_point_draw_id = if from_report { s.selected_draw_id } else { .None }
+            recompute_view_models(mut s)
+        }
+        .SelectHistoryRow { row_id: rid } => {
+            s.selected_history_id = .Some(rid)
+            s.hovered_point_draw_id = .None
+            recompute_view_models(mut s)
+        }
+        .TogglePinOverlay { row_id: rid } => {
+            // Cannot pin the active primary series onto itself or pin qualitative-only markers.
+            if s.selected_history_id is .Some(prim) && prim == rid {
+                return false
+            }
+            if !is_numeric_overlay_candidate(s.report, rid) {
+                return false
+            }
+            let max_extra: u64 = if MAX_OVERLAY_SERIES > 1u64 { MAX_OVERLAY_SERIES - 1u64 } else { 0u64 }
+            let next: Vec<str> = []
+            let removed: bool = false
+            for p in s.pinned_overlay_ids {
+                if p == rid {
+                    removed = true
+                } else {
+                    next.push(p.clone())
+                }
+            }
+            if !removed && next.len() < max_extra {
+                next.push(rid)
+            }
+            s.pinned_overlay_ids = next
+            recompute_view_models(mut s)
+        }
+        .ClearOverlays => {
+            if !s.pinned_overlay_ids.is_empty() {
+                s.pinned_overlay_ids = []
+                recompute_view_models(mut s)
+            }
+        }
+        .HoverChartPoint { draw_id } => {
+            s.hovered_point_draw_id = draw_id
+        }
+        .SelectChartPoint { draw_id } => {
+            s.selected_point_draw_id = .Some(draw_id)
+        }
+        .RequestImport => {
+            return true
+        }
+        .DismissBanner => {
+            s.status_banner = .None
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Native UI Views
+// ---------------------------------------------------------------------------
+
+priv fn status_pill_label(status: str) -> str {
+    match status {
+        "HIGH" => "HIGH"
+        "LOW" => "LOW"
+        "ABNORMAL" => "ABNORMAL"
+        "SUBOPT_HIGH" => "SUBOPT ↑"
+        "SUBOPT_LOW" => "SUBOPT ↓"
+        "OPTIMAL" => "OPTIMAL"
+        "IN_RANGE" => "IN RANGE"
+        "QUALITATIVE" => "QUAL"
+        _ => "UNRANGED"
+    }
+}
+
+priv fn draw_status_pill(mut v: ui.View<UiMsg>, key: str, label: str, col: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(col.with_alpha(0.14))
+        border: .Some(col.with_alpha(0.32))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        let tst = v.style(ui.Style { font: font_medium(10.5), color: .Some(col) })
+        v.text("lbl", label, tst)
+    }
+}
+
+priv fn draw_topbar(s: UiState, mut v: ui.View<UiMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_topbar_bg())
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    v.row("topbar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center }) { mut v =>
+        // Brand title
+        let brand_st = v.style(ui.Style { font: font_title(14.5), color: .Some(col_ink_primary()) })
+        v.text("brand", "bloodwork", brand_st)
+
+        // Report | History switcher (1 / 2)
+        let tab_ix: u64 = match s.active_tab { .Report => 0u64, .History => 1u64 }
+        ui.kit.segments(mut v, "tab_seg", ["Report", "History"], tab_ix, 156.0, .Dark) { ix =>
+            .SetTab { tab: if ix == 0u64 { .Report } else { .History } }
+        }
+
+        // US | SI unit switcher
+        let unit_ix: u64 = match s.units { .Us => 0u64, .Si => 1u64 }
+        ui.kit.segments(mut v, "unit_seg", ["US", "SI"], unit_ix, 90.0, .Dark) { ix =>
+            .SetUnits { units: if ix == 0u64 { .Us } else { .Si } }
+        }
+
+        // All | Flagged | Out of Ref filter (260pt = ~85pt/seg so "Out of Ref" never overflows)
+        let flt_ix: u64 = match s.filter_mode { .All => 0u64, .FlaggedOnly => 1u64, .OutOfRefOnly => 2u64 }
+        ui.kit.segments(mut v, "flt_seg", ["All", "Flagged", "Out of Ref"], flt_ix, 260.0, .Dark) { ix =>
+            let mode: FilterMode = if ix == 0u64 { .All } else if ix == 1u64 { .FlaggedOnly } else { .OutOfRefOnly }
+            .SetFilterMode { mode }
+        }
+
+        // Live search input (Cmd+K or /)
+        v.row("search_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, min_w: 150.0, align: .Center }) { mut v =>
+            let fld_id = v.scope_id().child("search_field")
+            let fld_st = v.style(ui.Style {
+                bg: .Some(col_window_bg())
+                border: .Some(col_hairline())
+                border_w: 1.0
+                radius: 7.0
+                pad: ui.Insets.xy(10.0, 5.0)
+                font: font_body(12.0)
+                color: .Some(col_ink_primary())
+                focus_for: fld_id
+            })
+            v.text_field(
+                "search_field",
+                "Search markers… (⌘K)",
+                s.search_field,
+                ui.FieldSpec { style: fld_st, w: .Fill, h: .Fixed { pt: 30.0 } },
+                |move change| UiMsg.SearchChanged { change: move change },
+            )
+        }
+
+        // + Import button (Cmd+O) — crisp clinical sky-blue accent so red stays 100% reserved for Out-of-Ref alerts
+        let imp_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x0284C7u32, 1.0))
+            hover_bg: .Some(ui.Color.from_rgb(0x0369A1u32, 1.0))
+            pressed_bg: .Some(ui.Color.from_rgb(0x075985u32, 1.0))
+            radius: 7.0
+            pad: ui.Insets.xy(12.0, 5.0)
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+            color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 1.0))
+        })
+        v.button_box("import_btn", "+ Import", .Hug, .Fixed { pt: 28.0 }, imp_st, .RequestImport)
+    }
+
+    // Bottom divider under topbar
+    let div_st = v.style(ui.Style { bg: .Some(col_hairline()) })
+    v.rect("topbar_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+priv fn draw_status_banner(s: UiState, mut v: ui.View<UiMsg>) {
+    let .Some(b) = s.status_banner else { return }
+    let tint: ui.Color = match b.tone {
+        .Ok => col_status_optimal()
+        .Warn => col_status_subopt()
+        .Error => col_status_out()
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(tint.with_alpha(0.12))
+        border: .Some(tint.with_alpha(0.30))
+        border_w: 1.0
+        pad: ui.Insets.xy(16.0, 7.0)
+    })
+    v.row("banner", ui.Box { style: st, w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        let tst = v.style(ui.Style { font: font_medium(12.0), color: .Some(tint) })
+        v.text_box("banner_txt", b.text, .Fill, .Hug, tst)
+        ui.kit.button(
+            mut v,
+            "banner_close",
+            "Dismiss",
+            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 },
+            .Dark,
+            .DismissBanner,
+        )
+    }
+}
+
+priv fn draw_empty_state(s: UiState, mut v: ui.View<UiMsg>) {
+    v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let card_st = v.style(ui.Style {
+            bg: .Some(col_card_bg())
+            border: .Some(col_hairline())
+            border_w: 1.0
+            radius: 12.0
+            pad: ui.Insets.all(28.0)
+        })
+        v.col("empty_card", ui.Box { style: card_st, w: .Fixed { pt: 460.0 }, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+            let h_st = v.style(ui.Style { font: font_title(17.0), color: .Some(col_ink_primary()) })
+            let body_st = v.style(ui.Style { font: font_body(13.0), color: .Some(col_ink_secondary()) })
+            let path_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(col_ink_muted()) })
+            v.text("empty_title", "No bloodwork draws stored yet", h_st)
+            v.text(
+                "empty_desc",
+                "Import a lab PDF, CSV, TSV, JSON, or text report locally. Zero network access — all records stay in your local SQLite database.",
+                body_st,
+            )
+            v.text("empty_path", s.db_path, path_st)
+            v.spacer("sp1", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+            let imp_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x0284C7u32, 1.0))
+                hover_bg: .Some(ui.Color.from_rgb(0x0369A1u32, 1.0))
+                pressed_bg: .Some(ui.Color.from_rgb(0x075985u32, 1.0))
+                radius: 8.0
+                pad: ui.Insets.xy(16.0, 8.0)
+                font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+                color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 1.0))
+            })
+            v.button_box("empty_import", "+ Import Lab Report (⌘O)", .Hug, .Fixed { pt: 36.0 }, imp_st, .RequestImport)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View 1: Single-Draw Lab Report Viewer (Pinned Header/Signals + Virtualized List)
+// ---------------------------------------------------------------------------
+
+priv fn draw_report_header(vm: ReportViewModel, mut v: ui.View<UiMsg>) {
+    let .Some(dm) = vm.draw else { return }
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_hairline())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    v.col("draw_header", ui.Box { style: hdr_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("draw_top_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("stepper_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "prev_draw",
+                    "←",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: dm.draw_index == 0u64 },
+                    .Dark,
+                    .StepDraw { delta: -1i64 },
+                )
+                let date_st = v.style(ui.Style { font: font_num(15.5), color: .Some(col_ink_primary()) })
+                v.text("draw_date", dm.draw_date, date_st)
+                ui.kit.button(
+                    mut v,
+                    "next_draw",
+                    "→",
+                    ui.kit.ButtonStyle {
+                        kind: .Secondary,
+                        size: .Sm,
+                        radius: 6.0,
+                        disabled: dm.draw_index + 1u64 >= dm.draw_count,
+                    },
+                    .Dark,
+                    .StepDraw { delta: 1i64 },
+                )
+
+                let idx_st = v.style(ui.Style { font: font_num(11.5), color: .Some(col_ink_muted()) })
+                v.text("draw_idx", "${dm.draw_index + 1u64} / ${dm.draw_count}", idx_st)
+
+                ui.kit.badge(mut v, "lab_badge", dm.lab_name, .Neutral, .Dark)
+                ui.kit.badge(
+                    mut v,
+                    "fasted_badge",
+                    if dm.fasted { "Fasted" } else { "Non-fasted" },
+                    if dm.fasted { .Ok } else { .Warn },
+                    .Dark,
+                )
+                if dm.specimen is .Some(sp) && !sp.is_empty() {
+                    ui.kit.badge(mut v, "spec_badge", sp, .Neutral, .Dark)
+                }
+            }
+
+            v.row("counts_right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let cnt_st = v.style(ui.Style { font: font_num(12.0), color: .Some(col_ink_secondary()) })
+                v.text("m_cnt", "${vm.marker_count} markers · ${vm.ratio_count} ratios", cnt_st)
+                if vm.out_of_ref_count > 0u64 {
+                    draw_status_pill(mut v, "oor_cnt", "${vm.out_of_ref_count} Out of Ref", col_status_out())
+                }
+                if vm.flagged_count > vm.out_of_ref_count {
+                    let other_f: u64 = vm.flagged_count - vm.out_of_ref_count
+                    draw_status_pill(mut v, "flg_cnt", "$other_f Shift / Subopt", col_status_subopt())
+                }
+            }
+        }
+
+        if !dm.notes.is_empty() {
+            let note_st = v.style(ui.Style { font: font_body(11.5), color: .Some(col_ink_secondary()) })
+            v.text("draw_notes", "Notes: ${dm.notes}", note_st)
+        }
+    }
+}
+
+priv fn draw_key_signals_strip(s: UiState, vm: ReportViewModel, mut v: ui.View<UiMsg>) {
+    if vm.signals.is_empty() { return }
+    let vp_w: f32 = v.vp().w
+    let vp_h: f32 = v.vp().h
+    let per_row: u64 = if vp_w < 1140.0 { 3u64 } else { 4u64 }
+    let total: u64 = vm.signals.len()
+    let collapsed_limit: u64 = per_row
+    let shown: u64 = if s.signals_expanded || total <= collapsed_limit { total } else { collapsed_limit }
+    let hidden_count: u64 = if total > shown { total - shown } else { 0u64 }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_hairline())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    v.col("signals_card", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+        v.row("sig_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let title_st = v.style(ui.Style { font: font_medium(11.0), color: .Some(col_ink_secondary()) })
+            v.text("sig_title", "KEY SIGNALS ($total) — click to jump to panel", title_st)
+            v.row("sig_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let leg_st = v.style(ui.Style { font: font_body(10.5), color: .Some(col_ink_muted()) })
+                v.text("sig_leg", "Out of Ref → Trend / Z → Suboptimal", leg_st)
+                if total > collapsed_limit {
+                    let tog_lbl: str = if s.signals_expanded { "Show less" } else { "+$hidden_count more" }
+                    let tog_st = v.style(ui.Style {
+                        bg: .Some(col_elevated_bg())
+                        hover_bg: .Some(col_row_hover())
+                        border: .Some(col_hairline())
+                        border_w: 1.0
+                        radius: 5.0
+                        pad: ui.Insets.xy(8.0, 2.0)
+                        font: font_medium(10.5)
+                        color: .Some(col_accent())
+                    })
+                    v.button_box(
+                        "sig_more",
+                        tog_lbl,
+                        .Hug,
+                        .Fixed { pt: 22.0 },
+                        tog_st,
+                        .ToggleSignalsExpanded { win_w: vp_w, win_h: vp_h },
+                    )
+                }
+            }
+        }
+
+        let start: u64 = 0u64
+        let row_ix: u64 = 0u64
+        while start < shown {
+            let end: u64 = if start + per_row < shown { start + per_row } else { shown }
+            v.row_ix(row_ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                for i in start..end {
+                    let sig: KeySignal = vm.signals[i].clone()
+                    let col: ui.Color = ui_tier_color(.Some(sig.tier), sig.status)
+                    let chip_st = v.style(ui.Style {
+                        bg: .Some(col.with_alpha(0.11))
+                        hover_bg: .Some(col.with_alpha(0.20))
+                        pressed_bg: .Some(col.with_alpha(0.26))
+                        border: .Some(col.with_alpha(0.32))
+                        border_w: 1.0
+                        radius: 7.0
+                        pad: ui.Insets.xy(9.0, 4.0)
+                    })
+                    v.row("sig_${sig.row_id}", ui.Box { style: chip_st, w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        let name_st = v.style(ui.Style { font: font_medium(11.5), color: .Some(col_ink_primary()) })
+                        let val_st = v.style(ui.Style { font: font_num(11.5), color: .Some(col) })
+                        let tag_st = v.style(ui.Style { font: font_medium(10.0), color: .Some(col.with_alpha(0.90)) })
+                        v.text("n", sig.display_name, name_st)
+                        v.text("v", sig.value_text, val_st)
+                        v.text("t", sig.summary_tag, tag_st)
+                    }
+                    v.on_click(.JumpToSignal { row_id: sig.row_id, panel_key: sig.panel_key, win_w: vp_w, win_h: vp_h })
+                }
+            }
+            start = end
+            row_ix += 1u64
+        }
+    }
+}
+
+priv fn draw_report_panel_header_item(pg: ReportPanelGroup, expanded: bool, mut v: ui.View<UiMsg>) {
+    let h: f32 = if expanded { REPORT_HDR_EXPANDED_H } else { REPORT_HDR_COLLAPSED_H }
+    let radii = if expanded {
+        ui.CornerRadii.new(10.0, 10.0, 0.0, 0.0)
+    } else {
+        ui.CornerRadii.new(10.0, 10.0, 10.0, 10.0)
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_hairline())
+        border_w: 1.0
+        radii: .Some(radii)
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    v.col("phcard_${pg.panel_key}", ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: h }, gap: 5.0 }) { mut v =>
+        let ph_st = v.style(ui.Style {
+            hover_bg: .Some(col_row_hover())
+            radius: 6.0
+            pad: ui.Insets.xy(4.0, 3.0)
+        })
+        v.row("ph", ui.Box { style: ph_st, w: .Fill, h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("ph_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let chev_st = v.style(ui.Style { font: font_medium(12.5), color: .Some(col_ink_muted()) })
+                v.text("chev", if expanded { "▾" } else { "▸" }, chev_st)
+                let pt_st = v.style(ui.Style { font: font_title(13.0), color: .Some(col_ink_primary()) })
+                v.text("title", pg.title, pt_st)
+                let pc_st = v.style(ui.Style { font: font_num(11.0), color: .Some(col_ink_muted()) })
+                v.text("cnt", "${pg.rows.len()}", pc_st)
+            }
+            v.row("ph_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if pg.out_of_ref_count > 0u64 {
+                    draw_status_pill(mut v, "p_oor", "${pg.out_of_ref_count} Out of Ref", col_status_out())
+                } else if pg.flagged_count > 0u64 {
+                    draw_status_pill(mut v, "p_flg", "${pg.flagged_count} Flagged", col_status_subopt())
+                }
+            }
+        }
+        v.on_click(.TogglePanelCollapse { panel_key: pg.panel_key.clone() })
+
+        if expanded {
+            let col_hdr_st = v.style(ui.Style { font: font_medium(10.5), color: .Some(col_ink_muted()) })
+            let col_hdr_r = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Right), color: .Some(col_ink_muted()) })
+            let col_hdr_c = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Center), color: .Some(col_ink_muted()) })
+            v.row("col_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 13.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("ch_m", "BIOMARKER", .Fill, .Hug, col_hdr_st)
+                v.text_box("ch_v", "RESULT", .Fixed { pt: 126.0 }, .Hug, col_hdr_r)
+                v.text_box("ch_b", "RANGE", .Fixed { pt: 132.0 }, .Hug, col_hdr_c)
+                v.text_box("ch_r", "REF", .Fixed { pt: 90.0 }, .Hug, col_hdr_r)
+                v.text_box("ch_d", "ΔPREV", .Fixed { pt: 64.0 }, .Hug, col_hdr_r)
+                v.text_box("ch_s", "TREND", .Fixed { pt: 70.0 }, .Hug, col_hdr_c)
+            }
+        }
+    }
+}
+
+priv fn draw_report_row(s: UiState, r: ReportRow, is_last: bool, mut v: ui.View<UiMsg>) {
+    let accent_col: ui.Color = ui_tier_color(r.signal_tier, r.status)
+    let is_highlighted: bool = if s.highlighted_row_id is .Some(hid) { hid == r.row_id } else { false }
+    let base_bg: ui.Color = if is_highlighted { col_row_highlight() } else { col_card_bg() }
+    let radii = if is_last {
+        ui.CornerRadii.new(0.0, 0.0, 10.0, 10.0)
+    } else {
+        ui.CornerRadii.zero()
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(base_bg)
+        hover_bg: .Some(col_row_hover())
+        pressed_bg: .Some(col_elevated_bg())
+        border: .Some(if is_highlighted { accent_col.with_alpha(0.65) } else { col_hairline_soft() })
+        border_w: 1.0
+        radii: .Some(radii)
+        pad: ui.Insets { left: 14.0, top: 5.0, right: 24.0, bottom: 5.0 }
+    })
+
+    v.row("row_${r.row_id}", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: REPORT_ROW_H }, gap: 10.0, align: .Center }) { mut v =>
+        // 3px left status accent bar
+        let bar_col: ui.Color = if r.actionable || r.status == "OPTIMAL" {
+            accent_col
+        } else {
+            col_hairline()
+        }
+        let acc_st = v.style(ui.Style { bg: .Some(bar_col), radius: 2.0 })
+        v.rect("acc", ui.Box { style: acc_st, w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 24.0 } })
+
+        // Marker name (+ optional raw conversion subtitle)
+        let name_pad_l: f32 = if r.is_derived { 10.0 } else { 0.0 }
+        v.col(
+            "name_col",
+            ui.Box { w: .Fill, h: .Hug, min_w: 150.0, pad: ui.Insets { left: name_pad_l, top: 0.0, right: 0.0, bottom: 0.0 } },
+        ) { mut v =>
+            let n_col: ui.Color = if r.is_derived { col_ink_secondary() } else { col_ink_primary() }
+            let n_st = v.style(ui.Style { font: if r.is_derived { font_body(12.5) } else { font_medium(12.5) }, color: .Some(n_col) })
+            v.text("name", r.display_name, n_st)
+            if r.was_converted && !r.raw_display.is_empty() {
+                let raw_st = v.style(ui.Style { font: font_num(10.0), color: .Some(col_ink_muted()) })
+                v.text("raw", "raw ${r.raw_display}", raw_st)
+            }
+        }
+
+        // Tabular Value + Unit
+        let val_col: ui.Color = if r.signal_tier.is_some() { accent_col } else { col_ink_primary() }
+        v.row("val_box", ui.Box { w: .Fixed { pt: 126.0 }, h: .Hug, gap: 4.0, align: .Baseline, justify: .End }) { mut v =>
+            let v_st = v.style(ui.Style { font: font_num_right(13.0), color: .Some(val_col) })
+            v.text("val", r.value_text, v_st)
+            if !r.unit.is_empty() {
+                let u_st = v.style(ui.Style { font: font_body(10.5), color: .Some(col_ink_muted()) })
+                v.text("unit", r.unit, u_st)
+            }
+        }
+
+        // Horizontal Range Bullet Bar (132pt)
+        if r.range_bar.has_bar {
+            draw_range_bullet_bar(mut v, "bar", r.range_bar, r.status, r.signal_tier, 132.0, 22.0)
+        } else {
+            v.row("qual_slot", ui.Box { w: .Fixed { pt: 132.0 }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                draw_status_pill(mut v, "qpill", status_pill_label(r.status), accent_col)
+            }
+        }
+
+        // Reference range text (90pt right-aligned)
+        let ref_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(col_ink_secondary()) })
+        v.text_box("ref", r.ref_text, .Fixed { pt: 90.0 }, .Hug, ref_st)
+
+        // ΔPrev (64pt right-aligned)
+        let d_col: ui.Color = match r.delta_pct {
+            .Some(dp) => if dp.abs() >= 10.0 { col_status_trend() } else { col_ink_secondary() }
+            .None => col_ink_muted()
+        }
+        let d_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(d_col) })
+        v.text_box("delta", r.delta_text, .Fixed { pt: 64.0 }, .Hug, d_st)
+
+        // Inline mini sparkline (70pt)
+        draw_mini_sparkline(mut v, "spark", r.sparkline, accent_col, 70.0, 22.0)
+    }
+    v.on_click(.OpenInHistory { row_id: r.row_id.clone() })
+}
+
+priv fn draw_report_view(s: UiState, mut v: ui.View<UiMsg>) {
+    let vm: ReportViewModel = s.report_vm.clone()
+    let win_w: f32 = v.vp().w
+    let win_h: f32 = v.vp().h
+    let est_vp_h: f32 = report_estimated_viewport_h(s, win_w, win_h)
+    let dims_match: bool = (win_w - s.report_win_w).abs() <= 1.0 && (win_h - s.report_win_h).abs() <= 1.0
+    let vp_h: f32 = if dims_match && s.report_viewport_h > 40.0 && (s.report_viewport_h - est_vp_h).abs() < 96.0 {
+        s.report_viewport_h
+    } else {
+        est_vp_h
+    }
+    let items: Vec<ReportListItem> = build_report_list_items(s)
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for it in items {
+        heights.push(ui.engine.units(report_item_height(it)))
+        heads.push(false)
+    }
+    let vl = ui.VList.from(std.num.max<u64>(items.len(), 1u64), 0u64, heights, heads, vp_h, 160.0)
+    let _ = vl.scroll_to(ui.engine.units(s.report_scroll_y))
+    let la: ui.ListAt = vl.shown()
+
+    v.col("report_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Pinned Draw Header & Key Signals strip stay accessible while scrolling long reports!
+        v.col("report_pinned", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 8.0 } }) { mut v =>
+            draw_report_header(vm, mut v)
+            draw_key_signals_strip(s, vm, mut v)
+        }
+
+        // Virtualized declarative panel/row list with wheel handling & exact JumpToSignal scrolling!
+        v.col("report_list_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 20.0, top: 4.0, right: 20.0, bottom: 14.0 } }) { mut v =>
+            v.list("report_scroll", ui.Box { w: .Fill, h: .Fill }, la) { mut v =>
+                for idx in la.first..la.end {
+                    if idx >= items.len() { break }
+                    match items[idx] {
+                        .PanelHeader { panel_idx, expanded } => {
+                            let pg: ReportPanelGroup = vm.panels[panel_idx].clone()
+                            draw_report_panel_header_item(pg, expanded, mut v)
+                        }
+                        .MarkerRow { panel_idx, row_idx, is_last } => {
+                            let r: ReportRow = vm.panels[panel_idx].rows[row_idx].clone()
+                            draw_report_row(s, r, is_last, mut v)
+                        }
+                        .PanelGap => {
+                            v.spacer("gap_$idx", .Fill, .Fixed { pt: REPORT_GAP_H })
+                        }
+                        .EmptyNotice => {
+                            let empty_st = v.style(ui.Style {
+                                bg: .Some(col_card_bg())
+                                border: .Some(col_hairline())
+                                border_w: 1.0
+                                radius: 10.0
+                                pad: ui.Insets.all(22.0)
+                            })
+                            v.col("no_match", ui.Box { style: empty_st, w: .Fill, h: .Fixed { pt: REPORT_EMPTY_H }, align: .Center, justify: .Center }) { mut v =>
+                                let mst = v.style(ui.Style { font: font_body(13.0), color: .Some(col_ink_secondary()) })
+                                v.text("nm_txt", "No biomarkers match the active filter or search query.", mst)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.ScrollReport {
+                    dy,
+                    viewport_h: (ev.rect.h - 18.0).max(120.0),
+                    win_w,
+                    win_h,
+                })
+                _ => .Pass
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View 2: Longitudinal History (Detail Master-Detail + Comparison Matrix)
+// ---------------------------------------------------------------------------
+
+priv fn draw_history_subbar(s: UiState, mut v: ui.View<UiMsg>) {
+    let sub_st = v.style(ui.Style {
+        bg: .Some(col_topbar_bg())
+        pad: ui.Insets.xy(20.0, 8.0)
+    })
+    v.row("hist_subbar", ui.Box { style: sub_st, w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("hs_left", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            let sub_ix: u64 = match s.history_sub { .Detail => 0u64, .Matrix => 1u64 }
+            ui.kit.segments(mut v, "hist_seg", ["Detail", "Matrix"], sub_ix, 156.0, .Dark) { ix =>
+                .SetHistorySub { sub: if ix == 0u64 { .Detail } else { .Matrix } }
+            }
+            let info_st = v.style(ui.Style { font: font_num(12.0), color: .Some(col_ink_secondary()) })
+            v.text("hs_info", "${s.history_vm.draw_count} draws · ${s.history_vm.visible_rows} biomarkers", info_st)
+        }
+
+        if !s.history_vm.chart.pinned_ids.is_empty() && (s.history_sub is .Detail) {
+            v.row("hs_pins", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let mode_lbl: str = match s.history_vm.chart.scale_mode {
+                    .Direct => "Shared Axis"
+                    .Normalized => "Normalized 0–100%"
+                }
+                ui.kit.badge(mut v, "scale_badge", mode_lbl, .Link, .Dark)
+                ui.kit.button(
+                    mut v,
+                    "clr_pins",
+                    "Clear Overlays",
+                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+                    .Dark,
+                    .ClearOverlays,
+                )
+            }
+        }
+    }
+    let div_st = v.style(ui.Style { bg: .Some(col_hairline()) })
+    v.rect("hs_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+priv fn draw_history_rail(s: UiState, mut v: ui.View<UiMsg>) {
+    let rail_st = v.style(ui.Style { bg: .Some(col_topbar_bg()) })
+    v.col("rail_wrap", ui.Box { style: rail_st, w: .Fixed { pt: 296.0 }, h: .Fill }) { mut v =>
+        v.scroll("history_rail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+            v.col("rail_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                if s.history_vm.rail_panels.is_empty() {
+                    let est = v.style(ui.Style { font: font_body(12.0), color: .Some(col_ink_muted()) })
+                    v.text("rail_empty", "No matching biomarkers.", est)
+                } else {
+                    for rp in s.history_vm.rail_panels {
+                        v.col("rp_${rp.panel_key}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                            let hdr_st = v.style(ui.Style {
+                                font: font_medium(10.5),
+                                color: .Some(col_ink_muted()),
+                                pad: ui.Insets.xy(8.0, 3.0),
+                            })
+                            v.text("rph", rp.title, hdr_st)
+
+                            for item in rp.items {
+                                let col: ui.Color = ui_tier_color(item.signal_tier, item.status)
+                                let item_bg: ui.Color = if item.is_selected { col_row_highlight() } else { ui.Color.clear() }
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(item_bg)
+                                    hover_bg: .Some(col_row_hover())
+                                    border: if item.is_selected { .Some(col_accent().with_alpha(0.45)) } else { .None }
+                                    border_w: if item.is_selected { 1.0 } else { 0.0 }
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(8.0, 6.0)
+                                })
+                                v.row("ri_${item.row_id}", ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    let dot_st = v.style(ui.Style { bg: .Some(col), corners: .Circle })
+                                    v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+
+                                    v.col("ri_info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                        let n_st = v.style(ui.Style {
+                                            font: if item.is_selected { font_medium(12.0) } else { font_body(12.0) },
+                                            color: .Some(if item.is_selected { col_ink_primary() } else { col_ink_secondary() }),
+                                        })
+                                        v.text("nm", item.display_name, n_st)
+                                        if item.is_stale {
+                                            let st_st = v.style(ui.Style { font: font_num(10.0), color: .Some(col_ink_muted()) })
+                                            v.text("stale", item.stale_label, st_st)
+                                        }
+                                    }
+
+                                    draw_mini_sparkline(mut v, "sp", item.sparkline, col, 40.0, 18.0)
+
+                                    let v_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(col_ink_primary()) })
+                                    v.text_box("val", item.latest_value_text, .Fixed { pt: 46.0 }, .Hug, v_st)
+
+                                    // Show pin button only for non-primary numeric rows (cannot pin primary or qualitative-only)
+                                    let can_pin: bool = !item.is_selected && !item.sparkline.points.is_empty()
+                                    if can_pin {
+                                        let pin_col: ui.Color = if item.is_pinned { col_accent() } else { col_ink_muted() }
+                                        let pin_st = v.style(ui.Style {
+                                            bg: .Some(if item.is_pinned { col_accent().with_alpha(0.18) } else { col_elevated_bg().with_alpha(0.6) })
+                                            hover_bg: .Some(col_elevated_bg())
+                                            border: .Some(if item.is_pinned { col_accent().with_alpha(0.45) } else { col_hairline() })
+                                            border_w: 1.0
+                                            radius: 5.0
+                                            pad: ui.Insets.zero()
+                                            font: font_num_center(11.5)
+                                            color: .Some(pin_col)
+                                        })
+                                        v.button_box(
+                                            "pin",
+                                            if item.is_pinned { "●" } else { "+" },
+                                            .Fixed { pt: 22.0 },
+                                            .Fixed { pt: 22.0 },
+                                            pin_st,
+                                            .TogglePinOverlay { row_id: item.row_id.clone() },
+                                        )
+                                    } else {
+                                        v.spacer("pin_sp", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 })
+                                    }
+                                }
+                                v.on_click(.SelectHistoryRow { row_id: item.row_id.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let div_st = v.style(ui.Style { bg: .Some(col_hairline()) })
+    v.rect("rail_div", ui.Box { style: div_st, w: .Fixed { pt: 1.0 }, h: .Fill })
+}
+
+priv fn draw_point_inspector(chart: HistoryChartModel, active_draw_id: Option<i64>, mut v: ui.View<UiMsg>) {
+    if chart.series.is_empty() || chart.series[0u64].points.is_empty() { return }
+    let pts: Vec<ChartPoint> = chart.series[0u64].points.clone()
+    let idx: u64 = if active_draw_id is .Some(ad) {
+        for i in 0u64..pts.len() {
+            if pts[i].draw_id == ad { break i }
+        } else {
+            pts.len() - 1u64
+        }
+    } else {
+        pts.len() - 1u64
+    }
+    let pt: ChartPoint = pts[idx].clone()
+    let col: ui.Color = ui_tier_color(pt.signal_tier, pt.status)
+    let box_st = v.style(ui.Style {
+        bg: .Some(col_elevated_bg())
+        border: .Some(col_hairline())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row("inspector", ui.Box { style: box_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("ins_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let d_st = v.style(ui.Style { font: font_num(12.0), color: .Some(col_ink_primary()) })
+            let l_st = v.style(ui.Style { font: font_body(11.5), color: .Some(col_ink_secondary()) })
+            v.text("dt", pt.draw_date, d_st)
+            v.text("lab", pt.lab_name, l_st)
+            let v_st = v.style(ui.Style { font: font_num(13.0), color: .Some(col) })
+            let val_u: str = if pt.unit.is_empty() { pt.value_text.clone() } else { "${pt.value_text} ${pt.unit}" }
+            v.text("val", val_u, v_st)
+            draw_status_pill(mut v, "st", status_pill_label(pt.status), col)
+        }
+        v.row("ins_r", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let m_st = v.style(ui.Style { font: font_num(11.0), color: .Some(col_ink_secondary()) })
+            if !pt.raw_display.is_empty() {
+                v.text("raw", "Raw: ${pt.raw_display}", m_st)
+            }
+            if pt.delta_text != "-" {
+                v.text("dp", "Δ ${pt.delta_text}", m_st)
+            }
+            if pt.z_text != "-" {
+                v.text("pz", "Z ${pt.z_text}", m_st)
+            }
+        }
+    }
+}
+
+priv fn draw_history_detail_pane(s: UiState, mut v: ui.View<UiMsg>) {
+    let chart: HistoryChartModel = s.history_vm.chart.clone()
+    let active_draw: Option<i64> = match s.hovered_point_draw_id {
+        .Some(did) => .Some(did)
+        .None => s.selected_point_draw_id
+    }
+    let vp_w: f32 = v.vp().w
+    let chart_w: f32 = ((vp_w - 296.0 - 1.0 - 32.0 - 28.0 - 58.0).max(340.0)).min(1100.0)
+    let chart_h: f32 = 244.0
+
+    v.scroll("history_detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+        v.col("hd_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            if !chart.has_selection {
+                let est = v.style(ui.Style {
+                    bg: .Some(col_card_bg())
+                    border: .Some(col_hairline())
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.all(24.0)
+                })
+                v.col("hd_none", ui.Box { style: est, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    let tst = v.style(ui.Style { font: font_body(13.0), color: .Some(col_ink_secondary()) })
+                    v.text("hd_nt", "No biomarker selected or matching current filter.", tst)
+                }
+                return
+            }
+
+            // 1. Selected marker header + legend + chart + inspector
+            let hdr_st = v.style(ui.Style {
+                bg: .Some(col_card_bg())
+                border: .Some(col_hairline())
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(14.0, 12.0)
+            })
+            v.col("hd_card", ui.Box { style: hdr_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.row("hd_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.col("hd_titles", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("hd_trow", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let t_st = v.style(ui.Style { font: font_title(16.0), color: .Some(col_ink_primary()) })
+                            v.text("name", chart.primary_name, t_st)
+                            let pcol: ui.Color = ui_tier_color(chart.primary_signal_tier, chart.primary_status)
+                            draw_status_pill(mut v, "pst", status_pill_label(chart.primary_status), pcol)
+                        }
+                        let sub_st = v.style(ui.Style { font: font_body(11.5), color: .Some(col_ink_muted()) })
+                        v.text("meta", "${panel_title(chart.primary_panel)}  ·  Ref ${chart.primary_ref_text}  ·  Optimal ${chart.primary_opt_text}", sub_st)
+                    }
+
+                    v.row("hd_val", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Baseline }) { mut v =>
+                        let lv_st = v.style(ui.Style { font: font_num(21.0), color: .Some(col_ink_primary()) })
+                        v.text("lv", chart.primary_latest_text, lv_st)
+                        if !chart.primary_unit.is_empty() {
+                            let lu_st = v.style(ui.Style { font: font_body(12.0), color: .Some(col_ink_secondary()) })
+                            v.text("lu", chart.primary_unit, lu_st)
+                        }
+                    }
+                }
+
+                // Series legend pills
+                v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("leg_series", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        for ser in chart.series {
+                            let sc: ui.Color = ui_series_color(ser.series_index)
+                            v.row("ls_${ser.row_id}", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                let sw_st = v.style(ui.Style { bg: .Some(sc), radius: 2.0 })
+                                v.rect("sw", ui.Box { style: sw_st, w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 3.0 } })
+                                let ln_st = v.style(ui.Style { font: font_medium(11.5), color: .Some(col_ink_secondary()) })
+                                v.text("ln", ser.display_name, ln_st)
+                                if !ser.is_primary {
+                                    let rm_st = v.style(ui.Style {
+                                        bg: .Some(col_elevated_bg())
+                                        hover_bg: .Some(col_row_hover())
+                                        border: .Some(col_hairline())
+                                        border_w: 1.0
+                                        radius: 4.0
+                                        pad: ui.Insets.zero()
+                                        font: font_num_center(10.5)
+                                        color: .Some(col_ink_secondary())
+                                    })
+                                    v.button_box("rm", "×", .Fixed { pt: 18.0 }, .Fixed { pt: 18.0 }, rm_st, .TogglePinOverlay { row_id: ser.row_id.clone() })
+                                }
+                            }
+                        }
+                    }
+                    v.row("leg_guides", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        let g_st = v.style(ui.Style { font: font_num(10.5), color: .Some(col_ink_muted()) })
+                        if chart.mean_val is .Some(mv) && chart.sd_val is .Some(sv) {
+                            v.text("msd", "μ±σ ${format_num(mv, chart.primary_decimals)}±${format_num(sv, chart.primary_decimals)}", g_st)
+                        }
+                        if chart.span_days > 0i64 {
+                            v.text("span", "${chart.span_days}d calendar span", g_st)
+                        }
+                    }
+                }
+
+                // 2. Interactive Calendar-Time Chart (Y-axis ticks column + canvas + X-axis date strip)
+                v.row("chart_row", ui.Box { w: .Fill, h: .Fixed { pt: chart_h }, gap: 6.0, align: .Start }) { mut v =>
+                    v.col("y_axis", ui.Box { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: chart_h }, justify: .SpaceBetween }) { mut v =>
+                        let yt_st = v.style(ui.Style { font: font_num_right(10.5), color: .Some(col_ink_muted()) })
+                        let yi: u64 = chart.y_ticks.len()
+                        while yi > 0u64 {
+                            yi -= 1u64
+                            v.text_box("yt_$yi", chart.y_ticks[yi].label, .Fill, .Hug, yt_st)
+                        }
+                    }
+
+                    draw_history_chart_canvas(
+                        mut v,
+                        "hist_canvas",
+                        chart,
+                        active_draw,
+                        chart_w,
+                        chart_h,
+                        |did| UiMsg.HoverChartPoint { draw_id: did },
+                        |did| UiMsg.SelectChartPoint { draw_id: did },
+                    )
+                }
+
+                // X-axis date ticks (calendar-proportional positioning matching vertical tick hairlines)
+                if !chart.x_ticks.is_empty() {
+                    let nt: u64 = chart.x_ticks.len()
+                    let xt_l = v.style(ui.Style { font: font_num(10.5), color: .Some(col_ink_muted()) })
+                    let xt_c = v.style(ui.Style { font: font_num_center(10.5), color: .Some(col_ink_muted()) })
+                    let xt_r = v.style(ui.Style { font: font_num_right(10.5), color: .Some(col_ink_muted()) })
+                    let label_w: f32 = 76.0
+                    let plot_inner_w: f32 = (chart_w - CHART_PAD_X * 2.0).max(160.0)
+                    v.stack(
+                        "x_axis",
+                        ui.Box {
+                            w: .Fixed { pt: chart_w },
+                            h: .Fixed { pt: 16.0 },
+                            pad: ui.Insets { left: 56.0, top: 0.0, right: 0.0, bottom: 0.0 },
+                        },
+                    ) { mut v =>
+                        v.row("x_ends", ui.Box { w: .Fixed { pt: chart_w }, h: .Fixed { pt: 16.0 }, justify: .SpaceBetween }) { mut v =>
+                            v.text_box("x_first", chart.x_ticks[0u64].draw_date, .Fixed { pt: label_w }, .Hug, xt_l)
+                            if nt >= 2u64 {
+                                v.text_box("x_last", chart.x_ticks[nt - 1u64].draw_date, .Fixed { pt: label_w }, .Hug, xt_r)
+                            }
+                        }
+                        if nt >= 3u64 {
+                            let mid: u64 = nt / 2u64
+                            let mid_x: f32 = chart.x_ticks[mid].x.to_f32()
+                            if mid_x > 0.16 && mid_x < 0.84 {
+                                let left_sp: f32 = (CHART_PAD_X + mid_x * plot_inner_w - label_w * 0.5).max(label_w)
+                                v.row("x_mid_row", ui.Box { w: .Fixed { pt: chart_w }, h: .Fixed { pt: 16.0 } }) { mut v =>
+                                    v.spacer("xm_sp", .Fixed { pt: left_sp }, .Fixed { pt: 1.0 })
+                                    v.text_box("x_mid", chart.x_ticks[mid].draw_date, .Fixed { pt: label_w }, .Hug, xt_c)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Hover / Selected Point Inspector Strip
+                draw_point_inspector(chart, active_draw, mut v)
+            }
+
+            // 4. Draw-by-Draw Detail Table Card (compact widths fitting cleanly even at 980px min width!)
+            let tbl_st = v.style(ui.Style {
+                bg: .Some(col_card_bg())
+                border: .Some(col_hairline())
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(14.0, 12.0)
+            })
+            v.col("tbl_card", ui.Box { style: tbl_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                let th_st = v.style(ui.Style { font: font_title(12.5), color: .Some(col_ink_primary()) })
+                v.text("tbl_title", "Draw-by-Draw Measurements (${chart.table_rows.len()})", th_st)
+
+                let ch_l = v.style(ui.Style { font: font_medium(10.0), color: .Some(col_ink_muted()) })
+                let ch_r = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, .Right), color: .Some(col_ink_muted()) })
+                v.row("tbl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(6.0, 3.0) }) { mut v =>
+                    v.text_box("c0", "DATE", .Fixed { pt: 78.0 }, .Hug, ch_l)
+                    v.text_box("c1", "LAB", .Fill, .Hug, ch_l)
+                    v.text_box("c2", "VALUE", .Fixed { pt: 88.0 }, .Hug, ch_r)
+                    v.text_box("c3", "RAW", .Fixed { pt: 94.0 }, .Hug, ch_r)
+                    v.text_box("c4", "REF", .Fixed { pt: 72.0 }, .Hug, ch_r)
+                    v.text_box("c5", "ΔPREV", .Fixed { pt: 54.0 }, .Hug, ch_r)
+                    v.text_box("c6", "STATUS", .Fixed { pt: 74.0 }, .Hug, ch_r)
+                }
+                let d_st = v.style(ui.Style { bg: .Some(col_hairline_soft()) })
+                v.rect("tdiv", ui.Box { style: d_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+                for i in 0u64..chart.table_rows.len() {
+                    let tr: HistoryTableRow = chart.table_rows[i].clone()
+                    let col: ui.Color = ui_tier_color(tr.signal_tier, tr.status)
+                    let is_sel_row: bool = active_draw == .Some(tr.draw_id)
+                    let r_st = v.style(ui.Style {
+                        bg: if is_sel_row { .Some(col_row_highlight()) } else { .None }
+                        hover_bg: .Some(col_row_hover())
+                        radius: 5.0
+                        pad: ui.Insets.xy(6.0, 5.0)
+                    })
+                    v.row_ix(i, ui.Box { style: r_st, w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        let dt_st = v.style(ui.Style { font: font_num(11.5), color: .Some(col_ink_primary()) })
+                        let lb_st = v.style(ui.Style { font: font_body(11.5), color: .Some(col_ink_secondary()) })
+                        let vl_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(col) })
+                        let rw_st = v.style(ui.Style { font: font_num_right(11.0), color: .Some(col_ink_muted()) })
+                        let rf_st = v.style(ui.Style { font: font_num_right(11.0), color: .Some(col_ink_secondary()) })
+                        let dp_st = v.style(ui.Style { font: font_num_right(11.0), color: .Some(col_ink_secondary()) })
+                        let st_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Right), color: .Some(col) })
+
+                        v.text_box("d", tr.draw_date, .Fixed { pt: 78.0 }, .Hug, dt_st)
+                        v.text_box("l", tr.lab_name, .Fill, .Hug, lb_st)
+                        let vu: str = if tr.unit.is_empty() { tr.value_text.clone() } else { "${tr.value_text} ${tr.unit}" }
+                        v.text_box("v", vu, .Fixed { pt: 88.0 }, .Hug, vl_st)
+                        let raw_s: str = if tr.raw_display.is_empty() { "-" } else { tr.raw_display }
+                        v.text_box("rw", raw_s, .Fixed { pt: 94.0 }, .Hug, rw_st)
+                        v.text_box("rf", tr.ref_text, .Fixed { pt: 72.0 }, .Hug, rf_st)
+                        v.text_box("dp", tr.delta_text, .Fixed { pt: 54.0 }, .Hug, dp_st)
+                        v.text_box("st", status_pill_label(tr.status), .Fixed { pt: 74.0 }, .Hug, st_st)
+                    }
+                    v.on_click(.SelectChartPoint { draw_id: tr.draw_id })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_history_matrix(s: UiState, mut v: ui.View<UiMsg>) {
+    let mat: HistoryMatrixModel = s.history_vm.matrix.clone()
+    let total_draws: u64 = mat.draws.len()
+    let max_cols: u64 = 6u64
+    let col_start: u64 = if total_draws > max_cols { total_draws - max_cols } else { 0u64 }
+
+    v.scroll("matrix_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+        v.col("mat_col", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+            if total_draws > max_cols {
+                let cap_st = v.style(ui.Style { font: font_body(11.5), color: .Some(col_ink_muted()) })
+                v.text("mat_cap", "Showing latest $max_cols of $total_draws draws (oldest → newest). Click any row for full history.", cap_st)
+            }
+            if mat.panels.is_empty() {
+                let est = v.style(ui.Style {
+                    bg: .Some(col_card_bg())
+                    border: .Some(col_hairline())
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.all(24.0)
+                })
+                v.col("mat_empty", ui.Box { style: est, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    let tst = v.style(ui.Style { font: font_body(13.0), color: .Some(col_ink_secondary()) })
+                    v.text("me_txt", "No biomarkers match the active filter or search query.", tst)
+                }
+                return
+            }
+
+            let hdr_l = v.style(ui.Style { font: font_medium(10.5), color: .Some(col_ink_muted()) })
+            let hdr_r = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_TABULAR_MONO, .Right), color: .Some(col_ink_muted()) })
+            let hdr_c = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Center), color: .Some(col_ink_muted()) })
+
+            for mp in mat.panels {
+                let card_st = v.style(ui.Style {
+                    bg: .Some(col_card_bg())
+                    border: .Some(col_hairline())
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                })
+                v.col("mp_${mp.panel_key}", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    let pt_st = v.style(ui.Style { font: font_title(12.5), color: .Some(col_ink_primary()) })
+                    v.text("mpt", mp.title, pt_st)
+
+                    v.row("mh", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                        v.text_box("m0", "BIOMARKER", .Fill, .Hug, hdr_l)
+                        v.text_box("m1", "REF", .Fixed { pt: 76.0 }, .Hug, hdr_r)
+                        v.text_box("m2", "TREND", .Fixed { pt: 56.0 }, .Hug, hdr_c)
+                        for ci in col_start..total_draws {
+                            v.text_box("md_$ci", mat.draws[ci].draw_date, .Fixed { pt: 76.0 }, .Hug, hdr_r)
+                        }
+                        v.text_box("m3", "ΔPREV", .Fixed { pt: 56.0 }, .Hug, hdr_r)
+                        v.text_box("m4", "Z", .Fixed { pt: 46.0 }, .Hug, hdr_r)
+                    }
+                    let d_st = v.style(ui.Style { bg: .Some(col_hairline_soft()) })
+                    v.rect("mdiv", ui.Box { style: d_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+                    for r in mp.rows {
+                        let col: ui.Color = ui_tier_color(r.signal_tier, r.status)
+                        let r_st = v.style(ui.Style {
+                            hover_bg: .Some(col_row_hover())
+                            radius: 5.0
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        v.row("mr_${r.row_id}", ui.Box { style: r_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let n_st = v.style(ui.Style {
+                                font: if r.is_derived { font_body(12.0) } else { font_medium(12.0) },
+                                color: .Some(if r.is_derived { col_ink_secondary() } else { col_ink_primary() }),
+                            })
+                            v.text_box("nm", r.display_name, .Fill, .Hug, n_st)
+
+                            let rf_st = v.style(ui.Style { font: font_num_right(11.0), color: .Some(col_ink_muted()) })
+                            v.text_box("rf", r.ref_text, .Fixed { pt: 76.0 }, .Hug, rf_st)
+
+                            draw_mini_sparkline(mut v, "sp", r.sparkline, col, 56.0, 18.0)
+
+                            for ci in col_start..total_draws {
+                                let cell: MatrixCell = r.cells[ci].clone()
+                                let c_col: ui.Color = if !cell.has_value {
+                                    col_ink_muted()
+                                } else if cell.signal_tier.is_some() {
+                                    ui_tier_color(cell.signal_tier, cell.status)
+                                } else {
+                                    col_ink_primary()
+                                }
+                                let c_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(c_col) })
+                                v.text_box("c_$ci", cell.value_text, .Fixed { pt: 76.0 }, .Hug, c_st)
+                            }
+
+                            let dp_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(col_ink_secondary()) })
+                            v.text_box("dp", r.delta_text, .Fixed { pt: 56.0 }, .Hug, dp_st)
+
+                            let z_col: ui.Color = if r.z_text != "-" { col_status_trend() } else { col_ink_muted() }
+                            let z_st = v.style(ui.Style { font: font_num_right(11.5), color: .Some(z_col) })
+                            v.text_box("z", r.z_text, .Fixed { pt: 46.0 }, .Hug, z_st)
+                        }
+                        v.on_click(.OpenInHistory { row_id: r.row_id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_history_view(s: UiState, mut v: ui.View<UiMsg>) {
+    v.col("history_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_history_subbar(s, mut v)
+        match s.history_sub {
+            .Detail => {
+                v.row("hist_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_history_rail(s, mut v)
+                    draw_history_detail_pane(s, mut v)
+                }
+            }
+            .Matrix => draw_history_matrix(s, mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root View + Shortcuts + Desktop Runner Entry
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
+    // Window-level shortcuts. Note: Blood 0.0.28 keeps a focused editable `v.text_field`'s
+    // typing/erase/caret keys ahead of `v.key` shortcuts automatically, while Cmd+K, Cmd+O,
+    // and Escape remain active globally.
+    let no_mods = ui.Mods {}
+    let cmd_mod = ui.Mods { cmd: true }
+    v.key(.Char { ch: '1' }, no_mods, .SetTab { tab: .Report })
+    v.key(.Char { ch: '2' }, no_mods, .SetTab { tab: .History })
+    v.key(.Left, no_mods, .StepDraw { delta: -1i64 })
+    v.key(.Right, no_mods, .StepDraw { delta: 1i64 })
+    v.key(.Char { ch: '[' }, no_mods, .StepDraw { delta: -1i64 })
+    v.key(.Char { ch: ']' }, no_mods, .StepDraw { delta: 1i64 })
+    v.key(.Char { ch: '/' }, no_mods, .FocusSearch)
+    v.key(.Char { ch: 'k' }, cmd_mod, .FocusSearch)
+    v.key(.Char { ch: 'o' }, cmd_mod, .RequestImport)
+    v.key(.Escape, no_mods, .ClearOrBlurSearch)
+
+    let root_st = v.style(ui.Style { bg: .Some(col_window_bg()) })
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        draw_topbar(s, mut v)
+        draw_status_banner(s, mut v)
+        if !s.report_vm.has_draws {
+            draw_empty_state(s, mut v)
+        } else {
+            match s.active_tab {
+                .Report => draw_report_view(s, mut v)
+                .History => draw_history_view(s, mut v)
+            }
+        }
+    }
+}
+
+priv fn run_desktop_ui(db_path: str, units: UnitSystem) -> u8 needs { sql.Db, ui.WindowHost, ui.desktop.Host, MacPdfOcr, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
+    let state: UiState = ui_load_from_db(db_path, units)?
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size.new(1280.0, 840.0),
+            min: .Some(ui.Size.new(980.0, 640.0)),
+        },
+        theme: .Dark,
+    }
+    let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer r.close()
+
+    while r.next(
+        mut state,
+        |_s, mut sh| {
+            sh.window_with(ui.app.MAIN, "bloodwork", spec)
+        },
+        |_win, s, mut v| {
+            ui_draw(s, mut v)
+        },
+        |mut s, move msg, mut cmds| {
+            if ui_reduce(mut s, move msg, mut cmds) {
+                ui_perform_import(mut s)
+            }
+        },
+    ) {}
+    0u8
+}

@@ -1,12 +1,13 @@
 # bloodwork
 
-Local-first bloodwork ingestion, bidirectional US/SI unit conversion, longitudinal personal baseline statistics, derived clinical ratios, and token-dense LLM context packing — written in [Blood](https://blood-lang.org/) (`0.0.28`).
+Local-first bloodwork ingestion, bidirectional US/SI unit conversion, longitudinal personal baseline statistics, derived clinical ratios, native macOS desktop viewer, and token-dense LLM context packing — written in [Blood](https://blood-lang.org/) (`0.0.28`).
 
 - **Zero network capability:** `package.blood` omits `.Net`, statically guaranteeing at compile time that neither `bloodwork` nor any dependency can open a network socket.
 - **US Conventional canonical view (with instant SI switching):** Normalizes mixed lab reports (`mg/dL`, `mmol/L`, `g/L`, `µmol/L`, `nmol/L`, `pmol/L`, `%` vs `mmol/mol` HbA1c, `µIU/mL`, `µkat/L`, etc.) into canonical US units (`--units us`, default) or SI (`--units si`).
 - **67 built-in biomarkers across 11+1 canonical panels** (Lipids, Metabolic, Inflammation, Renal, Electrolytes, Hepatic, CBC, Nutrients, Thyroid, Hormones, Screening, plus Custom — with inline derived clinical ratios and clean canonical aliases) + automatic `custom.<slug>` preservation for specialty markers, censored comparators (`<0.5`), and nullable qualitative results (`Non-Reactive`).
 - **10 pre-computed clinical ratios:** `Non-HDL-C`, `TG/HDL`, `TC/HDL`, `ApoB/ApoA1`, `HOMA-IR`, `Neutrophil/Lymphocyte (NLR)`, `BUN/Creatinine`, `AST/ALT`, `Transferrin Saturation %`, and `Free Testosterone %`.
 - **Personal baseline stats & OCR guardrails:** Computes personal mean ± SD, prior-draw **Personal Z-scores**, 3-draw monotonic trend streaks (`RISING_3X` / `FALLING_3X`), and catches dropped-decimal OCR errors against physiological sanity bounds while safely excluding qualitative rows from numeric math.
+- **Native macOS desktop UI (`bloodwork ui`):** Built natively in Blood with `pkg/ui`, `pkg/ui.app`, and `pkg/ui.desktop` (still zero `.Net` capability): single-draw Lab Report Viewer (horizontal range bullet bars, tiered Key Signals, draw stepper), calendar-time-proportional Longitudinal History charts (with ref/optimal bands, personal mean ± SD, up to 4 overlays, comparison matrix), and `⌘O` native file import directly into SQLite.
 - **Staged PDF/text ingestion with lazy digital-first acquisition:** Cascades lazily through `$BLOODWORK_PDF_CMD` → native **macOS `PDFKit` 2D spatial extraction** (emits `DocumentIr` with normalized `(x, y, w, h)` blocks and tab-preserved rows; falls back per-page to 300-DPI Apple `Vision` OCR only when selectable text is absent) → `pdftotext -layout` → pure-Blood `pkg/pdf` → `darkline` → forced Vision OCR.
 - **Data-only JSON Vendor Profiles & Allowlisted External Importers:** Locale settings (`date_order`, `decimal_style`, `ocr_languages`), vendor aliases, and OCR unit rewrites live in data-only JSON profiles (`quest_us`, `synlab_de`, `labcorp_us`, `generic`, plus user `~/.config/bloodwork/profiles/*.json`). External VLM/FHIR/custom-vendor stdio JSON plugins run **only** when explicitly allowlisted in `~/.config/bloodwork/importers.json` and selected via `--importer <name>`.
 
@@ -48,6 +49,10 @@ blood build bloodwork.main --release -o ./bloodwork
 
 # 6. Pipe token-optimal longitudinal context directly into a local LLM
 ./bloodwork pack --last 5 --prompt "Review my cardiovascular, glycemic, and hormone trends and suggest follow-up questions." | ollama run qwen2.5:32b
+
+# 7. Launch the native dark macOS desktop viewer (Report Viewer + Calendar-Time History + ⌘O Import)
+./bloodwork ui
+./bloodwork ui --units si
 ```
 
 ## Vendor Profiles (`~/.config/bloodwork/profiles/*.json`)

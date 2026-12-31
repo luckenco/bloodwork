@@ -1,0 +1,690 @@
+/// Headless UI tests for Stage 3 (`src/ui_app.blood` + `src/ui_charts.blood`) using
+/// `ui.Scene.open`, `ui.FakeShell`, `ui.OutlineText`, `ui.Window.headless(.Dark)`, and
+/// `ui.desktop.Host.Memory` (`MemoryDesktopCtrl`).
+namespace bloodwork
+
+priv fn ui_test_sample_data() -> (Vec<DrawSummaryRow>, Vec<StoredMeasurement>) {
+    let metas: Vec<DrawSummaryRow> = [
+        DrawSummaryRow {
+            id: 1i64,
+            draw_date: "2024-01-10",
+            lab_name: "Quest Diagnostics",
+            fasted: 1i64,
+            notes: "Annual baseline",
+            source_file: "quest_2024.pdf",
+            specimen: .Some("QD-1001"),
+            marker_count: 6i64,
+        },
+        DrawSummaryRow {
+            id: 2i64,
+            draw_date: "2024-06-15",
+            lab_name: "Quest Diagnostics",
+            fasted: 1i64,
+            notes: "Mid-year follow-up",
+            source_file: "quest_2024_mid.pdf",
+            specimen: .Some("QD-2002"),
+            marker_count: 7i64,
+        },
+        DrawSummaryRow {
+            id: 3i64,
+            draw_date: "2025-01-10",
+            lab_name: "SYNLAB",
+            fasted: 1i64,
+            notes: "EU comprehensive panel",
+            source_file: "synlab_2025.pdf",
+            specimen: .Some("SL-3003"),
+            marker_count: 9i64,
+        },
+    ]
+    let rows: Vec<StoredMeasurement> = [
+        mk_row(1i64, 1i64, "2024-01-10", "Quest Diagnostics", "tc", "Total Cholesterol", "lipids", .Some(195.0), "mg/dL", .Some(195.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(2i64, 1i64, "2024-01-10", "Quest Diagnostics", "ldl", "LDL-C", "lipids", .Some(95.0), "mg/dL", .Some(95.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(3i64, 1i64, "2024-01-10", "Quest Diagnostics", "hdl", "HDL-C", "lipids", .Some(58.0), "mg/dL", .Some(58.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(4i64, 1i64, "2024-01-10", "Quest Diagnostics", "trig", "Triglycerides", "lipids", .Some(92.0), "mg/dL", .Some(92.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(5i64, 1i64, "2024-01-10", "Quest Diagnostics", "apob", "ApoB", "lipids", .Some(74.0), "mg/dL", .Some(74.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(6i64, 1i64, "2024-01-10", "Quest Diagnostics", "glucose", "Glucose", "metabolic", .Some(84.0), "mg/dL", .Some(84.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(7i64, 1i64, "2024-01-10", "Quest Diagnostics", "tsh", "TSH", "thyroid", .Some(2.1), "mIU/L", .Some(2.1), "mIU/L", .None, .None, .None, .None, .None, ""),
+
+        mk_row(8i64, 2i64, "2024-06-15", "Quest Diagnostics", "tc", "Total Cholesterol", "lipids", .Some(204.0), "mg/dL", .Some(204.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(9i64, 2i64, "2024-06-15", "Quest Diagnostics", "ldl", "LDL-C", "lipids", .Some(104.0), "mg/dL", .Some(104.0), "mg/dL", .None, .None, .None, .None, .None, "H"),
+        mk_row(10i64, 2i64, "2024-06-15", "Quest Diagnostics", "hdl", "HDL-C", "lipids", .Some(56.0), "mg/dL", .Some(56.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(11i64, 2i64, "2024-06-15", "Quest Diagnostics", "trig", "Triglycerides", "lipids", .Some(108.0), "mg/dL", .Some(108.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(12i64, 2i64, "2024-06-15", "Quest Diagnostics", "apob", "ApoB", "lipids", .Some(79.0), "mg/dL", .Some(79.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(13i64, 2i64, "2024-06-15", "Quest Diagnostics", "glucose", "Glucose", "metabolic", .Some(88.0), "mg/dL", .Some(88.0), "mg/dL", .None, .None, .None, .None, .None, ""),
+        mk_row(14i64, 2i64, "2024-06-15", "Quest Diagnostics", "hba1c", "HbA1c", "metabolic", .Some(5.3), "%", .Some(5.3), "%", .None, .None, .None, .None, .None, ""),
+
+        mk_row(15i64, 3i64, "2025-01-10", "SYNLAB", "tc", "Total Cholesterol", "lipids", .Some(212.0), "mg/dL", .Some(5.48), "mmol/L", .None, .None, .None, .None, .None, "H"),
+        mk_row(16i64, 3i64, "2025-01-10", "SYNLAB", "ldl", "LDL-C", "lipids", .Some(114.0), "mg/dL", .Some(2.95), "mmol/L", .None, .None, .None, .None, .None, "H"),
+        mk_row(17i64, 3i64, "2025-01-10", "SYNLAB", "hdl", "HDL-C", "lipids", .Some(60.0), "mg/dL", .Some(1.55), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(18i64, 3i64, "2025-01-10", "SYNLAB", "trig", "Triglycerides", "lipids", .Some(96.0), "mg/dL", .Some(1.08), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(19i64, 3i64, "2025-01-10", "SYNLAB", "apob", "ApoB", "lipids", .Some(85.0), "mg/dL", .Some(0.85), "g/L", .None, .None, .None, .None, .None, ""),
+        mk_row(20i64, 3i64, "2025-01-10", "SYNLAB", "glucose", "Glucose", "metabolic", .Some(93.0), "mg/dL", .Some(5.16), "mmol/L", .None, .None, .None, .None, .None, ""),
+        mk_row(21i64, 3i64, "2025-01-10", "SYNLAB", "hba1c", "HbA1c", "metabolic", .Some(5.4), "%", .Some(35.5), "mmol/mol", .None, .None, .None, .None, .None, ""),
+        mk_row(22i64, 3i64, "2025-01-10", "SYNLAB", "hscrp", "hs-CRP", "inflammation", .Some(0.4), "mg/L", .Some(0.4), "mg/L", .Some("<"), .None, .None, .Some(3.0), .None, ""),
+        mk_row(23i64, 3i64, "2025-01-10", "SYNLAB", "tsh", "TSH", "thyroid", .Some(4.9), "mIU/L", .Some(4.9), "mIU/L", .None, .None, .None, .None, .None, "H"),
+    ]
+    (metas, rows)
+}
+
+priv fn step_headless(mut scene: ui.Scene<UiMsg>, mut state: UiState, mut sh: ui.FakeShell) {
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, ui_draw)
+}
+
+priv fn send_input_headless(
+    mut scene: ui.Scene<UiMsg>,
+    mut state: UiState,
+    mut sh: ui.FakeShell,
+    ev: ui.Input,
+) {
+    let text = ui.OutlineText {}
+    scene.input_with(
+        mut state,
+        ev,
+        ui_draw,
+        |mut s, move m, move cmds| {
+            let _ = ui_reduce(mut s, move m, mut cmds)
+            cmds
+        },
+    )
+    let _ = scene.step_with(state, mut sh, text, ui_draw)
+}
+
+priv fn dispatch_headless(
+    mut scene: ui.Scene<UiMsg>,
+    mut state: UiState,
+    mut sh: ui.FakeShell,
+    move msg: UiMsg,
+) {
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        move msg,
+        ui_draw,
+        |mut s, move m, move cmds| {
+            let _ = ui_reduce(mut s, move m, mut cmds)
+            cmds
+        },
+    )
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, ui_draw)
+}
+
+test "headless UI renders Report, History Detail, History Matrix, and Empty DB cleanly" {
+    // 1. Empty DB state renders without panics and shows empty state card.
+    let empty_state: UiState = ui_state_from_data("/tmp/empty.sqlite", .Us, [], [])
+    let scene_e = ui.Scene.open<UiMsg>(256u64, 1280.0, 840.0)
+    let sh_e = ui.FakeShell {}
+    step_headless(mut scene_e, mut empty_state, mut sh_e)
+    assert sh_e.presented == 1u64
+    assert sh_e.runs > 0u64 && sh_e.quads > 0u64
+
+    // 2. Populated Report view renders bullet bars, sparklines, Key Signals, and panels.
+    let (metas, rows) = ui_test_sample_data()
+    let state: UiState = ui_state_from_data("/tmp/sample.sqlite", .Us, move metas, move rows)
+    let scene = ui.Scene.open<UiMsg>(512u64, 1280.0, 840.0)
+    let sh = ui.FakeShell {}
+    step_headless(mut scene, mut state, mut sh)
+    assert sh.presented == 1u64
+    assert sh.strokes > 10u64
+    assert state.active_tab == .Report
+    assert state.selected_draw_id == .Some(3i64)
+
+    // 3. Switch to History Detail ('2') -> renders Calendar-Time chart with strokes & triangles.
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '2' } })
+    assert state.active_tab == .History && state.history_sub == .Detail
+    assert sh.strokes > 5u64
+
+    // 4. Switch to History Matrix -> renders multi-draw comparison grid.
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_reduce(mut state, .SetHistorySub { sub: .Matrix }, mut cmds)
+    step_headless(mut scene, mut state, mut sh)
+    assert state.history_sub == .Matrix
+    assert sh.runs > 20u64
+
+    // 5. Headless ui.Window.headless(.Dark) smoke render.
+    let win = ui.Window.headless(.Dark)
+    assert !win.is_open()
+}
+
+test "headless UI shortcuts: draw stepping, Key Signals jump, US/SI toggle, and search-field shortcut gating" {
+    let (metas, rows) = ui_test_sample_data()
+    let state: UiState = ui_state_from_data("/tmp/keys.sqlite", .Us, move metas, move rows)
+    let scene = ui.Scene.open<UiMsg>(512u64, 1280.0, 840.0)
+    let sh = ui.FakeShell {}
+    step_headless(mut scene, mut state, mut sh)
+
+    // Draw stepping with Left / [ and Right / ]
+    assert state.selected_draw_id == .Some(3i64)
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Left })
+    assert state.selected_draw_id == .Some(2i64)
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '[' } })
+    assert state.selected_draw_id == .Some(1i64)
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: ']' } })
+    assert state.selected_draw_id == .Some(2i64)
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Right })
+    assert state.selected_draw_id == .Some(3i64)
+
+    // Collapse thyroid panel, then JumpToSignal for TSH -> auto-expands panel and highlights row!
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_reduce(mut state, .TogglePanelCollapse { panel_key: "thyroid" }, mut cmds)
+    assert state.collapsed_panels.contains("thyroid")
+    let _ = ui_reduce(mut state, .JumpToSignal { row_id: "tsh", panel_key: "thyroid" }, mut cmds)
+    assert !state.collapsed_panels.contains("thyroid")
+    assert state.highlighted_row_id == .Some("tsh")
+
+    // US -> SI toggle updates Report and History view models cleanly.
+    let _ = ui_reduce(mut state, .SetUnits { units: .Si }, mut cmds)
+    assert state.units == .Si
+    assert state.report_vm.units == .Si
+    assert state.history_vm.units == .Si
+
+    // Focus search via Cmd+K, then type '1', '2', '[', ']', '/', Left -> MUST edit search field
+    // and NEVER switch tabs or step draws!
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '2' } })
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '[' } })
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '/' } })
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Left })
+    assert state.active_tab == .Report
+    assert state.selected_draw_id == .Some(3i64)
+    assert state.search_field.value == "2[/"
+
+    // Escape clears search text first, then second Escape blurs so '2' switches to History again!
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Escape })
+    assert state.search_field.value == ""
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Escape })
+    send_input_headless(mut scene, mut state, mut sh, .Key { key: .Char { ch: '2' } })
+    assert state.active_tab == .History
+}
+
+test "in-app Cmd+O import via ui.desktop.Host.Memory ingests CSV into SQLite and reloads UI state" {
+    provide { std.sys.Host, MacPdfOcr, ui.desktop.Host.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bw_ui_import_")?
+        defer { let _ = try tmp.close() }
+        let db_path: str = std.path.join(tmp.path(), "ui_test.sqlite")
+        let csv_path: str = std.path.join(tmp.path(), "lab.csv")
+        let csv_body: str = "date,lab,marker,value,unit,ref_low,ref_high\n2025-02-01,Quest,LDL-C,118,mg/dL,0,100\n2025-02-01,Quest,HDL-C,62,mg/dL,40,100\n2025-02-01,Quest,Total Cholesterol,205,mg/dL,0,200\n"
+        std.sys.write_text(csv_path, csv_body)?
+
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            let state: UiState = ui_load_from_db(db_path, .Us)?
+            assert !state.report_vm.has_draws
+
+            // Queue synthetic file dialog selection via MemoryDesktopCtrl and invoke Cmd+O import path.
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([csv_path.clone()]))
+            let cmds = ui.Cmds.new<UiMsg>()
+            let should_import: bool = ui_reduce(mut state, .RequestImport, mut cmds)
+            assert should_import
+            ui_perform_import(mut state)
+
+            // Verify dialog options, SQLite persistence, live reload, and non-error banner!
+            let calls: Vec<ui.desktop.OpenFileOptions> = ui.desktop.MemoryDesktopCtrl.open_calls()
+            assert calls.len() == 1u64
+            assert calls[0u64].allows_multiple
+            assert calls[0u64].allowed_extensions.contains("pdf")
+            assert calls[0u64].allowed_extensions.contains("csv")
+            assert state.report_vm.has_draws
+            assert state.report_vm.marker_count == 3u64
+            assert state.report_vm.ratio_count >= 2u64
+            if state.status_banner is .Some(b) {
+                assert !b.is_error
+                assert b.text.contains("Imported 1 draw(s)")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "History overlays cap at 4, pin hygiene rejects primary/qualitative, and OpenInHistory preserves draw" {
+    let (metas, rows) = ui_test_sample_data()
+    // Add a qualitative-only custom marker on Draw 3 to verify pin hygiene.
+    rows.push(mk_row(
+        99i64,
+        3i64,
+        "2025-01-10",
+        "SYNLAB",
+        "custom.anti_hcv",
+        "Anti-HCV",
+        "custom",
+        .None,
+        "",
+        .None,
+        "",
+        .None,
+        .Some("Non-reactive"),
+        .None,
+        .None,
+        .None,
+        "",
+    ))
+    let state: UiState = ui_state_from_data("/tmp/hist.sqlite", .Us, move metas, move rows)
+    let cmds = ui.Cmds.new<UiMsg>()
+
+    // Step Report to Draw 1 (2024-01-10), then OpenInHistory -> preserves Draw 1 as selected_point_draw_id!
+    let _ = ui_reduce(mut state, .StepDraw { delta: -1i64 }, mut cmds)
+    let _ = ui_reduce(mut state, .StepDraw { delta: -1i64 }, mut cmds)
+    assert state.selected_draw_id == .Some(1i64)
+    let _ = ui_reduce(mut state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+    assert state.active_tab == .History && state.history_sub == .Detail
+    assert state.history_vm.chart.primary_id == "ldl"
+    assert state.selected_point_draw_id == .Some(1i64)
+
+    // Pinning primary ("ldl") or qualitative-only ("custom.anti_hcv") must be rejected.
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "ldl" }, mut cmds)
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "custom.anti_hcv" }, mut cmds)
+    assert state.pinned_overlay_ids.is_empty()
+    assert state.history_vm.chart.series.len() == 1u64
+
+    // Pin 3 non-primary numeric markers -> 4 total series; 4th extra pin ("tc") is rejected by cap.
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "apob" }, mut cmds)
+    assert state.history_vm.chart.series.len() == 2u64
+    assert state.history_vm.chart.scale_mode == .Direct
+
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "hdl" }, mut cmds)
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "trig" }, mut cmds)
+    assert state.pinned_overlay_ids.len() == 3u64
+    assert state.history_vm.chart.series.len() == 4u64
+
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "tc" }, mut cmds)
+    assert state.pinned_overlay_ids.len() == 3u64
+    assert !state.pinned_overlay_ids.contains("tc")
+
+    // Selecting "apob" as primary prunes it from pinned_overlay_ids, freeing a slot for "glucose".
+    let _ = ui_reduce(mut state, .SelectHistoryRow { row_id: "apob" }, mut cmds)
+    assert !state.pinned_overlay_ids.contains("apob")
+    assert state.pinned_overlay_ids.len() == 2u64
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "glucose" }, mut cmds)
+    assert state.pinned_overlay_ids.len() == 3u64
+    assert state.history_vm.chart.series.len() == 4u64
+
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "hba1c" }, mut cmds)
+    assert state.pinned_overlay_ids.len() == 3u64
+
+    let _ = ui_reduce(mut state, .ClearOverlays, mut cmds)
+    assert state.history_vm.chart.series.len() == 1u64
+    assert state.history_vm.chart.scale_mode == .Direct
+}
+
+test "stable draw_id selection survives older-draw import and import surfaces warnings cleanly" {
+    provide { std.sys.Host, MacPdfOcr, ui.desktop.Host.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bw_ui_warn_")?
+        defer { let _ = try tmp.close() }
+        let db_path: str = std.path.join(tmp.path(), "warn_test.sqlite")
+
+        // Seed 2 draws (2024-06-15 and 2025-01-10) in SQLite.
+        let seed_csv: str = std.path.join(tmp.path(), "seed.csv")
+        std.sys.write_text(
+            seed_csv,
+            "date,lab,marker,value,unit,ref_low,ref_high\n2024-06-15,Quest,LDL-C,104,mg/dL,0,100\n2025-01-10,SYNLAB,LDL-C,114,mg/dL,0,100\n",
+        )?
+        // Older draw (2023-05-01) with FLAG_MISMATCH warning (LDL 85 mg/dL in 0-100 flagged H).
+        let old_warn_csv: str = std.path.join(tmp.path(), "older_warn.csv")
+        std.sys.write_text(
+            old_warn_csv,
+            "date,lab,marker,value,unit,ref_low,ref_high,flag\n2023-05-01,LabCorp,LDL-C,85,mg/dL,0,100,H\n",
+        )?
+
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            let state: UiState = ui_load_from_db(db_path, .Us)?
+            let cmds = ui.Cmds.new<UiMsg>()
+
+            // 1. Import seed draws.
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([seed_csv.clone()]))
+            assert ui_reduce(mut state, .RequestImport, mut cmds)
+            ui_perform_import(mut state)
+            assert state.report_vm.all_draws.len() == 2u64
+
+            // Select the 2024-06-15 draw by stable draw_id in History Detail.
+            let mid_draw_id: i64 = state.report_vm.all_draws[0u64].draw_id
+            assert state.report_vm.all_draws[0u64].draw_date == "2024-06-15"
+            let _ = ui_reduce(mut state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+            let _ = ui_reduce(mut state, .SelectChartPoint { draw_id: mid_draw_id }, mut cmds)
+            assert state.selected_point_draw_id == .Some(mid_draw_id)
+
+            // 2. Import an OLDER draw (2023-05-01) containing a FLAG_MISMATCH warning!
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([old_warn_csv.clone()]))
+            assert ui_reduce(mut state, .RequestImport, mut cmds)
+            ui_perform_import(mut state)
+
+            // Selection MUST still point to 2024-06-15 (now at chart point index 1, NOT index 0!).
+            assert state.selected_point_draw_id == .Some(mid_draw_id)
+            assert state.history_vm.chart.series[0u64].points.len() == 3u64
+            assert state.history_vm.chart.series[0u64].points[0u64].draw_date == "2023-05-01"
+            assert state.history_vm.chart.series[0u64].points[1u64].draw_id == mid_draw_id
+            assert state.history_vm.chart.series[0u64].points[1u64].draw_date == "2024-06-15"
+
+            // Status banner MUST surface the warning with .Warn tone!
+            if state.status_banner is .Some(b) {
+                assert b.tone == .Warn
+                assert !b.is_error
+                assert b.text.contains("warning(s)")
+                assert b.text.contains("FLAG_MISMATCH")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+priv fn assert_no_layout_overflow<Msg>(scene: ui.Scene<Msg>, label: str) {
+    let findings: Vec<ui.LayoutFinding> = ui.lint_layout(scene, ui.LayoutLintConfig {})
+    let bad: Vec<str> = []
+    for f in findings {
+        if f.rule == .ContentOverflow || f.rule == .CanvasOverflow {
+            bad.push("$label [${f.rule.slug()}]: ${f.detail}")
+        }
+    }
+    let expected: Vec<str> = []
+    assert bad == expected
+}
+
+test "dense 20-draw x 4-series chart never overflows CTX_STROKES and layout has zero overflow at 1280x840 & 980x640" {
+    // 1. Build 20 monthly draws x 4 numeric markers (LDL, ApoB, HDL, Trig).
+    let metas: Vec<DrawSummaryRow> = []
+    let rows: Vec<StoredMeasurement> = []
+    let row_id_seq: i64 = 1i64
+    for d in 1i64..=20i64 {
+        let yr: i64 = 2024i64 + (d - 1i64) / 12i64
+        let mo: i64 = ((d - 1i64) % 12i64) + 1i64
+        let mo_s: str = if mo < 10i64 { "0$mo" } else { "$mo" }
+        let dt: str = "$yr-$mo_s-10"
+        metas.push(DrawSummaryRow {
+            id: d,
+            draw_date: dt.clone(),
+            lab_name: "Quest Diagnostics",
+            fasted: 1i64,
+            notes: "",
+            source_file: "m_$d.csv",
+            specimen: .None,
+            marker_count: 4i64,
+        })
+        let df: f64 = d.to_f64()
+        rows.push(mk_row(row_id_seq, d, dt, "Quest Diagnostics", "ldl", "LDL-C", "lipids", .Some(92.0 + df * 1.4), "mg/dL", .Some(92.0 + df * 1.4), "mg/dL", .None, .None, .None, .None, .None, if d > 15i64 { "H" } else { "" }))
+        row_id_seq += 1i64
+        rows.push(mk_row(row_id_seq, d, dt, "Quest Diagnostics", "apob", "ApoB", "lipids", .Some(72.0 + df * 1.1), "mg/dL", .Some(72.0 + df * 1.1), "mg/dL", .None, .None, .None, .None, .None, ""))
+        row_id_seq += 1i64
+        rows.push(mk_row(row_id_seq, d, dt, "Quest Diagnostics", "hdl", "HDL-C", "lipids", .Some(56.0 + (df % 5.0)), "mg/dL", .Some(56.0 + (df % 5.0)), "mg/dL", .None, .None, .None, .None, .None, ""))
+        row_id_seq += 1i64
+        rows.push(mk_row(row_id_seq, d, dt, "Quest Diagnostics", "trig", "Triglycerides", "lipids", .Some(88.0 + df * 0.9), "mg/dL", .Some(88.0 + df * 0.9), "mg/dL", .None, .None, .None, .None, .None, ""))
+        row_id_seq += 1i64
+    }
+
+    let state: UiState = ui_state_from_data("/tmp/dense.sqlite", .Us, move metas, move rows)
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_reduce(mut state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "apob" }, mut cmds)
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "hdl" }, mut cmds)
+    let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "trig" }, mut cmds)
+    assert state.history_vm.chart.series.len() == 4u64
+    assert state.history_vm.chart.series[0u64].points.len() == 20u64
+
+    let sh_d = ui.FakeShell {}
+    let scene_1280 = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    step_headless(mut scene_1280, mut state, mut sh_d)
+    assert_no_layout_overflow(scene_1280, "dense_history_1280")
+
+    let scene_980 = ui.Scene.open<UiMsg>(1024u64, 980.0, 640.0)
+    step_headless(mut scene_980, mut state, mut sh_d)
+    assert_no_layout_overflow(scene_980, "dense_history_980")
+
+    // 2. Also verify Report, History Detail, and History Matrix on sample data at BOTH 1280x840 and 980x640!
+    let (s_metas, s_rows) = ui_test_sample_data()
+    let s_state: UiState = ui_state_from_data("/tmp/layout.sqlite", .Us, move s_metas, move s_rows)
+    let sh_s = ui.FakeShell {}
+
+    let r1280 = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    step_headless(mut r1280, mut s_state, mut sh_s)
+    assert_no_layout_overflow(r1280, "report_1280")
+
+    let r980 = ui.Scene.open<UiMsg>(1024u64, 980.0, 640.0)
+    step_headless(mut r980, mut s_state, mut sh_s)
+    assert_no_layout_overflow(r980, "report_980")
+
+    let _ = ui_reduce(mut s_state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+    let _ = ui_reduce(mut s_state, .TogglePinOverlay { row_id: "apob" }, mut cmds)
+    let h1280 = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    step_headless(mut h1280, mut s_state, mut sh_s)
+    assert_no_layout_overflow(h1280, "history_detail_1280")
+
+    let h980 = ui.Scene.open<UiMsg>(1024u64, 980.0, 640.0)
+    step_headless(mut h980, mut s_state, mut sh_s)
+    assert_no_layout_overflow(h980, "history_detail_980")
+
+    let _ = ui_reduce(mut s_state, .SetHistorySub { sub: .Matrix }, mut cmds)
+    let m1280 = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    step_headless(mut m1280, mut s_state, mut sh_s)
+    assert_no_layout_overflow(m1280, "history_matrix_1280")
+
+    let m980 = ui.Scene.open<UiMsg>(1024u64, 980.0, 640.0)
+    step_headless(mut m980, mut s_state, mut sh_s)
+    assert_no_layout_overflow(m980, "history_matrix_980")
+}
+
+test "JumpToSignal scrolls offscreen lower-panel row into viewport, >15 signals expand, wheel & StepDraw preserve scroll" {
+    let metas: Vec<DrawSummaryRow> = [
+        DrawSummaryRow { id: 1i64, draw_date: "2024-06-01", lab_name: "Quest", fasted: 1i64, notes: "", source_file: "d1.csv", specimen: .None, marker_count: 18i64 },
+        DrawSummaryRow { id: 2i64, draw_date: "2025-01-10", lab_name: "SYNLAB", fasted: 1i64, notes: "", source_file: "d2.csv", specimen: .None, marker_count: 18i64 },
+    ]
+    // 18 out-of-range markers spanning Lipids -> Metabolic -> Liver -> Kidney -> CBC -> Thyroid -> Hormones (SHBG at bottom!).
+    let specs: Vec<(str, str, str, f64, str)> = [
+        ("tc", "Total Cholesterol", "lipids", 265.0, "mg/dL"),
+        ("ldl", "LDL-C", "lipids", 168.0, "mg/dL"),
+        ("hdl", "HDL-C", "lipids", 32.0, "mg/dL"),
+        ("trig", "Triglycerides", "lipids", 220.0, "mg/dL"),
+        ("apob", "ApoB", "lipids", 132.0, "mg/dL"),
+        ("glucose", "Glucose", "metabolic", 122.0, "mg/dL"),
+        ("hba1c", "HbA1c", "metabolic", 6.2, "%"),
+        ("insulin", "Fasting Insulin", "metabolic", 28.0, "uIU/mL"),
+        ("alt", "ALT", "liver", 75.0, "U/L"),
+        ("ast", "AST", "liver", 68.0, "U/L"),
+        ("ggt", "GGT", "liver", 85.0, "U/L"),
+        ("creatinine", "Creatinine", "kidney", 1.65, "mg/dL"),
+        ("bun", "BUN", "kidney", 28.0, "mg/dL"),
+        ("uric_acid", "Uric Acid", "kidney", 8.8, "mg/dL"),
+        ("wbc", "WBC", "cbc", 13.5, "10^3/uL"),
+        ("hemoglobin", "Hemoglobin", "cbc", 11.2, "g/dL"),
+        ("tsh", "TSH", "thyroid", 6.8, "mIU/L"),
+        ("shbg", "SHBG", "hormones", 88.0, "nmol/L"),
+    ]
+    let rows: Vec<StoredMeasurement> = []
+    let rid_seq: i64 = 1i64
+    for d in 1i64..=2i64 {
+        let dt: str = if d == 1i64 { "2024-06-01" } else { "2025-01-10" }
+        let lab: str = if d == 1i64 { "Quest" } else { "SYNLAB" }
+        for (mid, name, pnl, val, unit) in specs {
+            rows.push(mk_row(rid_seq, d, dt, lab, mid, name, pnl, .Some(val), unit, .Some(val), unit, .None, .None, .None, .None, .None, "H"))
+            rid_seq += 1i64
+        }
+    }
+
+    let state: UiState = ui_state_from_data("/tmp/long.sqlite", .Us, move metas, move rows)
+    assert state.report_vm.signals.len() >= 16u64
+
+    let scene = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    step_headless(mut scene, mut state, mut sh)
+    assert state.report_scroll_y == 0.0
+
+    // Expand Key Signals -> all >15 signals are rendered without silent truncation.
+    dispatch_headless(mut scene, mut state, mut sh, .ToggleSignalsExpanded {})
+    assert state.signals_expanded
+
+    // Find SHBG's Key Signal chip in the rendered scene and click it with real pointer events!
+    let shbg_sig_idx: u64 = for i in 0u64..state.report_vm.signals.len() {
+        if state.report_vm.signals[i].row_id == "shbg" { break i }
+    } else {
+        0u64
+    }
+    let sig_row_ix: u64 = shbg_sig_idx / 4u64
+    let sig_chip_id = ui.key("root")
+        .child("report_body")
+        .child("report_pinned")
+        .child("signals_card")
+        .index(sig_row_ix)
+        .child("sig_shbg")
+    let chip_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene, [sig_chip_id])
+    assert chip_snaps.len() == 1u64
+    let cx: f32 = chip_snaps[0u64].rect.x + chip_snaps[0u64].rect.w * 0.5
+    let cy: f32 = chip_snaps[0u64].rect.y + chip_snaps[0u64].rect.h * 0.5
+
+    // Real pointer Down + Up on the SHBG Key Signal chip triggers JumpToSignal and scrolls SHBG into view!
+    send_input_headless(mut scene, mut state, mut sh, .Down { x: cx, y: cy })
+    send_input_headless(mut scene, mut state, mut sh, .Up { x: cx, y: cy })
+    assert state.report_scroll_y > 200.0
+    assert state.highlighted_row_id == .Some("shbg")
+    let saved_scroll: f32 = state.report_scroll_y
+
+    let snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene, [report_row_id("shbg")])
+    assert snaps.len() == 1u64
+    assert snaps[0u64].rect.y >= 0.0 && snaps[0u64].rect.y + snaps[0u64].rect.h <= 840.0
+
+    // Stepping to previous draw preserves scroll position!
+    dispatch_headless(mut scene, mut state, mut sh, .StepDraw { delta: -1i64 })
+    assert state.selected_draw_id == .Some(1i64)
+    assert (state.report_scroll_y - saved_scroll).abs() < 1.0
+
+    // Real mouse wheel input over the report list updates report_scroll_y!
+    send_input_headless(mut scene, mut state, mut sh, .Wheel { x: 400.0, y: 650.0, dy: -120.0, precise: true })
+    assert state.report_scroll_y < saved_scroll
+
+    // 980x640 compact window regression (#33): expanding >15 signals and jumping to bottom row ("shbg")
+    // MUST land row_shbg strictly inside [pinned_bottom..640.0] for BOTH programmatic dispatch and real click!
+    let state_980: UiState = ui_state_from_data("/tmp/long980.sqlite", .Us, state.draws_meta.clone(), state.raw_rows.clone())
+    let scene_980 = ui.Scene.open<UiMsg>(2048u64, 980.0, 640.0)
+    scene_980.prefer(.Instant)
+    let sh_980 = ui.FakeShell {}
+    step_headless(mut scene_980, mut state_980, mut sh_980)
+
+    // (a) Programmatic dispatch before any wheel/click at 980x640 (no win_w/win_h passed).
+    dispatch_headless(mut scene_980, mut state_980, mut sh_980, .ToggleSignalsExpanded {})
+    dispatch_headless(mut scene_980, mut state_980, mut sh_980, .JumpToSignal { row_id: "shbg", panel_key: "hormones" })
+    let pinned_id = ui.key("root").child("report_body").child("report_pinned")
+    let pin_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene_980, [pinned_id])
+    assert pin_snaps.len() == 1u64
+    let pinned_bot: f32 = pin_snaps[0u64].rect.y + pin_snaps[0u64].rect.h
+    let shbg_980_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene_980, [report_row_id("shbg")])
+    assert shbg_980_snaps.len() == 1u64
+    assert shbg_980_snaps[0u64].rect.y >= pinned_bot && shbg_980_snaps[0u64].rect.y + shbg_980_snaps[0u64].rect.h <= 640.0
+
+    // (b) Reset to top, then real pointer click on sig_shbg chip at 980x640 (3 chips/row -> row_ix = idx / 3).
+    state_980.report_scroll_y = 0.0
+    dispatch_headless(mut scene_980, mut state_980, mut sh_980, .SetTab { tab: .Report })
+    let sig_row_ix_980: u64 = shbg_sig_idx / 3u64
+    let chip_980_id = ui.key("root")
+        .child("report_body")
+        .child("report_pinned")
+        .child("signals_card")
+        .index(sig_row_ix_980)
+        .child("sig_shbg")
+    let chip_980_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene_980, [chip_980_id])
+    assert chip_980_snaps.len() == 1u64
+    let c980_x: f32 = chip_980_snaps[0u64].rect.x + chip_980_snaps[0u64].rect.w * 0.5
+    let c980_y: f32 = chip_980_snaps[0u64].rect.y + chip_980_snaps[0u64].rect.h * 0.5
+    send_input_headless(mut scene_980, mut state_980, mut sh_980, .Down { x: c980_x, y: c980_y })
+    send_input_headless(mut scene_980, mut state_980, mut sh_980, .Up { x: c980_x, y: c980_y })
+    let shbg_click_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene_980, [report_row_id("shbg")])
+    assert shbg_click_snaps.len() == 1u64
+    assert shbg_click_snaps[0u64].rect.y >= pinned_bot && shbg_click_snaps[0u64].rect.y + shbg_click_snaps[0u64].rect.h <= 640.0
+
+    // (c) Immediate upward wheel at 980x640 moves row_shbg visually on the first event (zero dead overscroll).
+    let y_before_up: f32 = shbg_click_snaps[0u64].rect.y
+    send_input_headless(mut scene_980, mut state_980, mut sh_980, .Wheel { x: 400.0, y: 500.0, dy: -80.0, precise: true })
+    let shbg_after_up: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene_980, [report_row_id("shbg")])
+    assert shbg_after_up.len() == 1u64
+    assert shbg_after_up[0u64].rect.y > y_before_up + 30.0
+}
+
+test "Report wheel scrolling clamps at real viewport bottom with zero dead overscroll, and Matrix OpenInHistory defaults to latest" {
+    let (metas, rows) = ui_test_sample_data()
+    let state: UiState = ui_state_from_data("/tmp/overscroll.sqlite", .Us, move metas, move rows)
+    let scene = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    step_headless(mut scene, mut state, mut sh)
+
+    let total_h: f32 = report_total_content_height(state)
+    // Scroll down aggressively (10 × 120pt = 1200pt) well past the bottom of the report.
+    for _ in 0u64..10u64 {
+        send_input_headless(mut scene, mut state, mut sh, .Wheel { x: 640.0, y: 500.0, dy: 120.0, precise: true })
+    }
+    assert state.report_viewport_h > 400.0
+    let max_real_scroll: f32 = (total_h - state.report_viewport_h).max(0.0)
+    assert state.report_scroll_y <= max_real_scroll + 1.0
+    let at_bottom_y: f32 = state.report_scroll_y
+    let before_up_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene, [report_row_id("tsh")])
+    assert before_up_snaps.len() == 1u64
+
+    // Immediately scroll up 200pt -> MUST move visually on the very first upward scroll (zero dead zone!).
+    send_input_headless(mut scene, mut state, mut sh, .Wheel { x: 640.0, y: 500.0, dy: -200.0, precise: true })
+    assert state.report_scroll_y < at_bottom_y - 150.0
+    let after_up_snaps: Vec<ui.RectSnapshot> = ui.snapshot_rects(scene, [report_row_id("tsh")])
+    assert after_up_snaps.len() == 1u64
+    assert after_up_snaps[0u64].rect.y > before_up_snaps[0u64].rect.y + 100.0
+
+    // Matrix -> OpenInHistory resets selected_point_draw_id to .None (defaults to latest draw) instead of stale Report draw!
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_reduce(mut state, .StepDraw { delta: -1i64 }, mut cmds)
+    assert state.selected_draw_id == .Some(2i64)
+    let _ = ui_reduce(mut state, .SetTab { tab: .History }, mut cmds)
+    let _ = ui_reduce(mut state, .SetHistorySub { sub: .Matrix }, mut cmds)
+    let _ = ui_reduce(mut state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+    assert state.active_tab == .History && state.history_sub == .Detail
+    assert state.selected_point_draw_id.is_none()
+}
+
+priv fn render_offscreen_png_sized(state: UiState, w: f32, h: f32, out_path: str) -> bool needs { ui.WindowHost } {
+    if ui.host_capabilities().is_empty() {
+        return false
+    }
+    let sh = ui.Window.open(w, h, "bloodwork", .Dark, ui.SurfaceMode.Headless {})
+    defer sh.close()
+    if !sh.is_open() {
+        return false
+    }
+    let scene = ui.Scene.open<UiMsg>(1024u64, w, h)
+    scene.prefer(.Instant)
+    let k: ui.engine.FrameKind = scene.step_host_with(state, mut sh, ui_draw)
+    let _ = sh.present_offscreen(mut scene, k, false)
+    sh.screenshot(out_path)
+}
+
+test "offscreen Metal screenshot capture renders Report, History Detail, and History Matrix views" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir_opt: Option<str> = std.sys.Env.var("BLOODWORK_UI_SCREENSHOT_DIR")
+        let (metas, rows) = ui_test_sample_data()
+        let state: UiState = ui_state_from_data("/tmp/shot.sqlite", .Us, move metas, move rows)
+        assert state.report_vm.has_draws && state.history_vm.has_draws
+        let cmds = ui.Cmds.new<UiMsg>()
+
+        if dir_opt is .Some(dir) && !dir.trim().is_empty() {
+            // 1. Report View (1280x840 and 980x640)
+            assert render_offscreen_png_sized(state, 1280.0, 840.0, std.path.join(dir, "ui_report.png"))
+            assert render_offscreen_png_sized(state, 980.0, 640.0, std.path.join(dir, "ui_report_980.png"))
+
+            // 2. History Detail View (1280x840 and 980x640 — LDL-C + ApoB shared-axis overlay, point inspector, draw table)
+            let _ = ui_reduce(mut state, .OpenInHistory { row_id: "ldl" }, mut cmds)
+            let _ = ui_reduce(mut state, .TogglePinOverlay { row_id: "apob" }, mut cmds)
+            let _ = ui_reduce(mut state, .SelectChartPoint { draw_id: 3i64 }, mut cmds)
+            assert render_offscreen_png_sized(state, 1280.0, 840.0, std.path.join(dir, "ui_history_detail.png"))
+            assert render_offscreen_png_sized(state, 980.0, 640.0, std.path.join(dir, "ui_history_detail_980.png"))
+
+            // 3. History Matrix View (1280x840 — dense multi-draw comparison grid)
+            let _ = ui_reduce(mut state, .SetHistorySub { sub: .Matrix }, mut cmds)
+            assert render_offscreen_png_sized(state, 1280.0, 840.0, std.path.join(dir, "ui_history_matrix.png"))
+        } else {
+            // In regular CI/headless runs without BLOODWORK_UI_SCREENSHOT_DIR, still verify offscreen present!
+            if !ui.host_capabilities().is_empty() {
+                let sh = ui.Window.open(1280.0, 840.0, "bloodwork", .Dark, ui.SurfaceMode.Headless {})
+                defer sh.close()
+                if sh.is_open() {
+                    let scene = ui.Scene.open<UiMsg>(1024u64, 1280.0, 840.0)
+                    scene.prefer(.Instant)
+                    let k: ui.engine.FrameKind = scene.step_host_with(state, mut sh, ui_draw)
+                    let _ = sh.present_offscreen(mut scene, k, false)
+                    assert !sh.pixel_size().is_empty()
+                }
+            }
+        }
+    }
+}
