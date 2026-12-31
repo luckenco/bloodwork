@@ -32,6 +32,15 @@ priv fn find_ratio_by_id(ratios: [DerivedRatioStats], id: str) -> Option<Derived
     .None
 }
 
+priv fn find_marker_by_id_in(markers: [MarkerStats], id: str) -> Option<MarkerStats> {
+    for m in markers {
+        if m.marker_id == id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
 test "all 67 built-in biomarkers match published clinical US <-> SI conversion anchors" {
     let catalog: Vec<MarkerSpec> = builtin_markers()
     // Published AMA Manual of Style 11th ed., IFCC-NGSP Hoelzel 2004, IUPAC, and WHO 3rd IS 84/500 anchors:
@@ -297,6 +306,7 @@ test "unit normalization, third-units, valence, IU ladder, display decimals, and
 }
 
 test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal commas, fasted, and guards" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
     // 1. CSV with SI, affine HbA1c, third-units, one-sided bound, attached value unit, and non-fasting
     let csv_si: str = "date,lab,fasted,marker,value,unit,ref_range
 2026-10-01,Synlab,non-fasting,Glucose,5.0,mmol/L,3.9-5.5
@@ -307,10 +317,11 @@ test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal com
 2026-10-01,Synlab,non-fasting,WBC,4 10^3/uL,,3.4-10.8
 2026-10-01,Synlab,non-fasting,Triglycerides,1.13,mmol/L,<1.70
 "
-    let csv_res: IngestResult = parse_delimited_draws(
+    let csv_res: IngestResult = parse_delimited_with_profiles(
         std.bytes.of_str(csv_si).view_of(),
         false,
         IngestOptions { format: .Csv },
+        profiles.view_of(),
     )?
     let draw0: NewDraw = csv_res.draws[0u64].clone()
     assert !draw0.fasted && draw0.items.len() == 7u64
@@ -339,10 +350,11 @@ test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal com
 02.10.2026\tGlucose\t90\tmg/dL\t3.9 mmol/L\t5.6 mmol/L\t\tFinal
 02.10.2026\tSodium\t140\tmmol/L\t\t\t145-135\tFinal
 "
-    let tsv_res: IngestResult = parse_delimited_draws(
+    let tsv_res: IngestResult = parse_delimited_with_profiles(
         std.bytes.of_str(tsv_eu).view_of(),
         true,
         IngestOptions { format: .Tsv },
+        profiles.view_of(),
     )?
     assert tsv_res.draws[0u64].draw_date == "2026-10-02"
     let ti: Vec<NewMeasurement> = tsv_res.draws[0u64].items.clone()
@@ -360,20 +372,20 @@ test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal com
     let json_payload: str = r#"[{
         "date": "2024-02-29",
         "lab": "EuroJSON",
-        "results": [
-            { "marker": "Creatinine", "value": 88.42, "unit": "µmol/L", "ref_low": 62.0, "ref_high": 115.0 },
-            { "marker": "Total Testosterone", "value": 6.0, "unit": "µg/L", "ref_range": "2.64 - 9.16", "flag": "H" }
+        "measurements": [
+            { "name": "Creatinine", "value": 88.42, "unit": "µmol/L", "ref_low": 62.0, "ref_high": 115.0 },
+            { "name": "Total Testosterone", "value": 6.0, "unit": "µg/L", "ref_range": "2.64 - 9.16", "flag": "H" }
         ]
     }]"#
-    let json_res: IngestResult = parse_json_draws(json_payload, IngestOptions { fasted: false, format: .Json })?
+    let json_res: IngestResult = parse_json_with_profiles(json_payload, IngestOptions { fasted: false, format: .Json }, profiles.view_of())?
     assert !json_res.draws[0u64].fasted && json_res.draws[0u64].draw_date == "2024-02-29"
     assert_us_approx(json_res.draws[0u64].items[0u64].us_value, 1.00, 0.01)
     assert_us_approx(json_res.draws[0u64].items[1u64].us_value, 600.0, 0.5)
     assert json_res.warnings.len() == 1u64 && json_res.warnings[0u64].contains("FLAG_MISMATCH")
 
     // 4. Fail-closed rejections: unknown units, invalid calendar dates, malformed numbers, and OCR sanity guardrail
-    let bad_json: str = r#"{"date":"2026-10-03","lab":"Bad","results":[{"marker":"Potassium","value":4.2,"unit":"zork/L"}]}"#
-    assert try { let _ = parse_json_draws(bad_json, IngestOptions { format: .Json })?; false } catch { AppError { .. } => true }
+    let bad_json: str = r#"{"date":"2026-10-03","lab":"Bad","measurements":[{"name":"Potassium","value":4.2,"unit":"zork/L"}]}"#
+    assert try { let _ = parse_json_with_profiles(bad_json, IngestOptions { format: .Json }, profiles.view_of())?; false } catch { AppError { .. } => true }
 
     for bad_csv in [
         "date,marker,value,unit\n2026-10-03,Potassium,4.2,zork/L\n",
@@ -382,7 +394,7 @@ test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal com
         "date,marker,value,unit\n2026-10-03,Glucose,1,23.45,mg/dL\n",
     ] {
         assert try {
-            let _ = parse_delimited_draws(std.bytes.of_str(bad_csv).view_of(), false, IngestOptions { format: .Csv })?
+            let _ = parse_delimited_with_profiles(std.bytes.of_str(bad_csv).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of())?
             false
         } catch {
             AppError { .. } => true
@@ -391,16 +403,17 @@ test "CSV, TSV, and JSON ingestion: SI/affine/third-unit ref ranges, decimal com
 
     let suspect_csv: Vec<u8> = std.bytes.of_str("date,marker,value,unit\n2026-12-30,Potassium,42,mmol/L\n")
     assert try {
-        let _ = parse_delimited_draws(suspect_csv.view_of(), false, IngestOptions { format: .Csv })?
+        let _ = parse_delimited_with_profiles(suspect_csv.view_of(), false, IngestOptions { format: .Csv }, profiles.view_of())?
         false
     } catch {
         AppError { .. } => true
     }
-    let forced: IngestResult = parse_delimited_draws(suspect_csv.view_of(), false, IngestOptions { format: .Csv, allow_suspect: true })?
+    let forced: IngestResult = parse_delimited_with_profiles(suspect_csv.view_of(), false, IngestOptions { format: .Csv, allow_suspect: true }, profiles.view_of())?
     assert forced.draws.len() == 1u64 && forced.warnings.len() == 1u64
 }
 
 test "free-text report ingestion: Layout 1 & 2 value-vs-ref safety, attached/split units, and header dates" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
     // 1. Layout 1 multi-space columns with European decimal commas, UTF-8 superscripts, split-slash units, and colon label
     let layout1_txt: str = "
 Synlab Laborbefund
@@ -415,7 +428,7 @@ Neutrophils               50        cells/\u{00b5}L     1500 - 7800
 Apolipoprotein B 100: <60 mg/dL
 Potassium                 5,4 H     mmol/L       3,5 - 5,2
 "
-    let l1_res: IngestResult = parse_text_draws(layout1_txt, IngestOptions { default_lab: "Synlab" }, "text")?
+    let l1_res: IngestResult = parse_text_with_profiles(layout1_txt, IngestOptions { default_lab: "Synlab" }, profiles.view_of())?
     let l1_draw: NewDraw = l1_res.draws[0u64].clone()
     assert l1_draw.draw_date == "2026-12-15" && l1_draw.items.len() == 8u64
     assert_us_approx(l1_draw.items[0u64].us_value, 4.5, 0.01)
@@ -447,7 +460,7 @@ hs-CRP \u{2264}0,30mg/L <3,0
 Glucose 2 hour 8 mmol/L
 Ferritin 30 - 400 ng/mL
 "
-    let l2_res: IngestResult = parse_text_draws(layout2_txt, IngestOptions { default_lab: "Quest" }, "text")?
+    let l2_res: IngestResult = parse_text_with_profiles(layout2_txt, IngestOptions { default_lab: "Quest" }, profiles.view_of())?
     let l2_draw: NewDraw = l2_res.draws[0u64].clone()
     assert l2_draw.draw_date == "2026-12-30" && l2_draw.items.len() == 10u64
     assert_us_approx(l2_draw.items[0u64].us_value, 140.0, 0.1)
@@ -476,7 +489,7 @@ Ferritin 30 - 400 ng/mL
         "Collection Date: 2026-12-30\nGlucose 65 - 99 mg/dL\n",
     ] {
         assert try {
-            let _ = parse_text_draws(bad_txt, IngestOptions {}, "text")?
+            let _ = parse_text_with_profiles(bad_txt, IngestOptions {}, profiles.view_of())?
             false
         } catch {
             AppError { .. } => true
@@ -517,7 +530,8 @@ test "PDF 1.4 extraction and ingest_bytes cascade" {
     assert extracted_txt.contains("Glucose") && extracted_txt.contains("2026-12-30")
 
     provide { MacPdfOcr, std.sys.Env.Test, std.sys.Process.Test } {
-        let ingested: IngestResult = ingest_bytes("report.pdf", pdf_bytes.view_of(), IngestOptions { default_lab: "PureBloodPDF" })?
+        let profiles: Vec<VendorProfile> = bundled_profiles()
+        let ingested: IngestResult = ingest_bytes_with_profiles("report.pdf", pdf_bytes.view_of(), IngestOptions { default_lab: "PureBloodPDF" }, profiles.view_of())?
         let d: NewDraw = ingested.draws[0u64].clone()
         assert d.draw_date == "2026-12-30" && d.items.len() == 2u64
         assert_us_approx(d.items[0u64].us_value, 90.0, 0.01)
@@ -564,10 +578,12 @@ test "all 10 derived clinical ratios verified in .Us and .Si across US and SI/th
 2026-07-15,SynlabSI,Free Testosterone,416.04,pmol/L
 2026-07-15,SynlabSI,Total Testosterone,20.802,nmol/L
 "
-        let parsed: IngestResult = parse_delimited_draws(
+        let profiles: Vec<VendorProfile> = bundled_profiles()
+        let parsed: IngestResult = parse_delimited_with_profiles(
             std.bytes.of_str(csv_both).view_of(),
             false,
             IngestOptions { format: .Csv },
+            profiles.view_of(),
         )?
         init_db()?
         for d in parsed.draws { let _ = save_draw(d)? }
@@ -607,6 +623,7 @@ test "all 10 derived clinical ratios verified in .Us and .Si across US and SI/th
 }
 
 test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invariants, and LLM pack" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
     // 1. Unfasted HOMA-IR suppression, physical ratio guards (Iron > TIBC, TC < HDL), and longitudinal trends/Z-score
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory } {
         let guard_csv: str = "date,lab,fasted,marker,value,unit
@@ -617,7 +634,7 @@ test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invaria
 2026-05-01,Quest,false,Serum Iron,400,ug/dL
 2026-05-01,Quest,false,TIBC,300,ug/dL
 "
-        let gp: IngestResult = parse_delimited_draws(std.bytes.of_str(guard_csv).view_of(), false, IngestOptions { format: .Csv })?
+        let gp: IngestResult = parse_delimited_with_profiles(std.bytes.of_str(guard_csv).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of())?
         init_db()?
         for d in gp.draws { let _ = save_draw(d)? }
         let g_rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
@@ -646,7 +663,7 @@ test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invaria
 2026-12-30,Quest,ApoB,68,mg/dL,<90
 2026-12-30,Quest,Glucose,104,mg/dL,65-99
 "
-        let parsed: IngestResult = parse_delimited_draws(std.bytes.of_str(csv_history).view_of(), false, IngestOptions { format: .Csv })?
+        let parsed: IngestResult = parse_delimited_with_profiles(std.bytes.of_str(csv_history).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of())?
         init_db()?
         for d in parsed.draws { let _ = save_draw(d)? }
         assert list_draws()?.len() == 4u64
@@ -674,7 +691,7 @@ test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invaria
         assert lpa_molar.contains("75 nmol/L") && !lpa_molar.contains("isoform")
 
         let hist_bytes: Vec<u8> = std.sys.Fs.read("examples/history.csv")?
-        let hist_parsed: IngestResult = parse_delimited_draws(hist_bytes.view_of(), false, IngestOptions { format: .Csv })?
+        let hist_parsed: IngestResult = parse_delimited_with_profiles(hist_bytes.view_of(), false, IngestOptions { format: .Csv }, profiles.view_of())?
         init_db()?
         for d in hist_parsed.draws { let _ = save_draw(d)? }
 
@@ -682,16 +699,8 @@ test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invaria
         let rep_us: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
         let rep_si: AnalysisReport = analyze_measurements(rows.view_of(), .Si)
 
-        let a1c_us: Option<MarkerStats> = {
-            let found: Option<MarkerStats> = .None
-            for m in rep_us.markers { if m.marker_id == "hba1c" { found = .Some(m.clone()) } }
-            found
-        }
-        let a1c_si: Option<MarkerStats> = {
-            let found: Option<MarkerStats> = .None
-            for m in rep_si.markers { if m.marker_id == "hba1c" { found = .Some(m.clone()) } }
-            found
-        }
+        let a1c_us: Option<MarkerStats> = find_marker_by_id_in(rep_us.markers.view_of(), "hba1c")
+        let a1c_si: Option<MarkerStats> = find_marker_by_id_in(rep_si.markers.view_of(), "hba1c")
         assert a1c_us is .Some(au) && a1c_si is .Some(asi) &&
             au.range_status == "OPTIMAL" && au.flags == asi.flags && au.actionable == asi.actionable
 
@@ -720,6 +729,7 @@ test "longitudinal stats, ratio guards, CLI safety, examples/history.csv invaria
         }
     }
 }
+
 
 test "qualitative (us_value == .None) and comparator (<0.50) SQLite persistence, stats/pack exclusion, and rendering" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
@@ -784,4 +794,381 @@ test "qualitative (us_value == .None) and comparator (<0.50) SQLite persistence,
         let detail: str = exec_stats_db(.Us, .None, .None, .None, true, .Some("custom.hepatitis_c_ab"))?
         assert detail.contains("not flagged") && detail.contains("Non-Reactive")
     }
+}
+
+test "JSON VendorProfile validation, Synlab OCR alias isolation, and DOB deny-list under forced --profile quest_us" {
+    // 1. Valid custom JSON VendorProfile decodes and validates; invalid marker_id fails closed
+    let good_json: str = r#"{
+        "id": "alpine_lab",
+        "display_name": "Alpine Diagnostics",
+        "lab_name": "Alpine",
+        "detect_contains": ["alpine diagnostics"],
+        "date_order": "dmy",
+        "decimal_style": "comma",
+        "ocr_languages": ["de-DE", "fr-FR"],
+        "date_keywords": ["entnahmedatum"],
+        "dob_keywords": ["geburtsdatum"],
+        "range_connectors": ["bis"],
+        "aliases": { "blutzucker spezial": "glucose" },
+        "unit_rewrites": { "mlu/l": "miu/l" }
+    }"#
+    let custom_prof: VendorProfile = decode_profile_json(good_json, "alpine.json")?
+    assert custom_prof.id == "alpine_lab" && custom_prof.date_order is .Dmy && custom_prof.decimal_style is .Comma
+
+    let bad_json: str = r#"{ "id": "broken", "aliases": { "foo": "not_a_real_marker" } }"#
+    assert (try decode_profile_json(bad_json, "broken.json")).is_err()
+
+    // 2. Synlab OCR aliases & unit rewrites are isolated from core markers.blood & quest_us
+    assert resolve_marker("Apolipoprotein B 10j").is_none()
+    assert resolve_marker("HbAic").is_none()
+    assert resolve_marker("Ery Verteilbreite").is_none()
+    assert resolve_marker("C Reakt Protein HS").is_none()
+    let quest_aliases: Vec<(str, str)> = str_map_pairs(quest_us_profile().aliases)
+    assert resolve_marker_with(quest_aliases.view_of(), "Apolipoprotein B 10j").is_none()
+    assert resolve_marker_with(quest_aliases.view_of(), "HbAlc") is .Some(qs) && qs.id == "hba1c"
+
+    let syn_prof: VendorProfile = synlab_de_profile()
+    let syn_aliases: Vec<(str, str)> = str_map_pairs(syn_prof.aliases)
+    let syn_rewrites: Vec<(str, str)> = str_map_pairs(syn_prof.unit_rewrites)
+    assert resolve_marker_with(syn_aliases.view_of(), "Apolipoprotein B 10j") is .Some(s1) && s1.id == "apob"
+    assert resolve_marker_with(syn_aliases.view_of(), "HbAic") is .Some(s2) && s2.id == "hba1c"
+    assert resolve_marker_with(syn_aliases.view_of(), "Ery Verteilbreite") is .Some(s3) && s3.id == "rdw"
+    assert resolve_marker_with(syn_aliases.view_of(), "C Reakt Protein HS") is .Some(s4) && s4.id == "hscrp"
+    assert normalize_unit_with(syn_rewrites.view_of(), "x103/gl") == "10^3/ul"
+    assert normalize_unit_with(syn_rewrites.view_of(), "m/u/l") == "miu/l"
+
+    // 3. Synlab DE DMY/SI + dual-unit HbA1c dedup (5/5 unique canonical markers)
+    let synlab_txt: str = "SYNLAB MVZ Laborbericht
+Patient: Erika Mustermann
+Geburtsdatum: 12.05.1985
+Auftragsnummer: SYN-884120
+Entnahmedatum: 14.02.2026
+Nuechtern: Ja
+
+Untersuchung            Ergebnis  Einheit    Referenzbereich
+--------------------------------------------------------------
+Glukose                 5,4       mmol/L     3,9 bis 5,5
+Kreatinin               84        \u{00b5}mol/L     62 bis 106
+Ferritin                42,5      ng/mL      30 bis 400
+Vitamin D               88,0      nmol/L     75 bis 250
+HbA1c                   5,6       %          4,0 bis 5,6
+HbA1c (IFCC)            38        mmol/mol   20 bis 38
+"
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    let syn_res: IngestResult = parse_text_with_profiles(synlab_txt, IngestOptions {}, profiles.view_of())?
+    let syn_draw: NewDraw = syn_res.draws[0u64].clone()
+    assert syn_draw.draw_date == "2026-02-14" && syn_draw.lab_name == "SYNLAB" && syn_draw.items.len() == 5u64
+    assert_us_approx(syn_draw.items[0u64].us_value, 97.30, 0.2)
+    assert_us_approx(syn_draw.items[1u64].us_value, 0.95, 0.02)
+    assert_us_approx(syn_draw.items[2u64].us_value, 42.5, 0.1)
+    assert_us_approx(syn_draw.items[3u64].us_value, 35.26, 0.2)
+    assert_us_approx(syn_draw.items[4u64].us_value, 5.6, 0.05)
+
+    // 4. Regression test: forcing --profile quest_us onto German Synlab text NEVER picks Geburtsdatum (1985-05-12)
+    let forced_quest: IngestResult = parse_text_with_profiles(
+        synlab_txt,
+        IngestOptions { profile_id: .Some("quest_us") },
+        profiles.view_of(),
+    )?
+    assert forced_quest.draws[0u64].draw_date == "2026-02-14"
+}
+
+priv fn find_new_item_by_id(items: [NewMeasurement], id: str) -> Option<NewMeasurement> {
+    for it in items {
+        if it.marker_id == id {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+test "Synlab DE embedded-OCR units, marker-scoped micro/p corruption, triangle/combined flags, ref quirks, and prose rejection" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    let syn_rw: Vec<(str, str)> = str_map_pairs(synlab_de_profile().unit_rewrites)
+
+    // Unit rewrite sanity: /pl -> /ul, pg/i -> ng/ml, while exact SI /pL & 10^12/L stay 10^12/l
+    // (F9/I, pU/ml, mlU/1, x103/ijI, x106/ijI, mmol/molHb, ml/min/1.7 3 m2 are asserted end-to-end below)
+    assert normalize_unit_with(syn_rw.view_of(), "/pl") == "/ul"
+    assert normalize_unit_with(syn_rw.view_of(), "/pL") == "10^12/l"
+    assert normalize_unit_with(syn_rw.view_of(), "10^12/L") == "10^12/l"
+    assert normalize_unit_with(syn_rw.view_of(), "pg/i") == "ng/ml"
+
+    // Synthetic 4-page Synlab embedded-OCR text (zero PII, synthetic values/dates)
+    let synlab_ocr: str = "SYNLAB MVZ Laborbericht
+Patient: Max Mustermann
+Geb.:\t11.02.1998
+Ausgang:\t17.04.2026 17:52
+Entnahme:\t02.04.2026 09:45
+Seite:\t1/4
+
+Untersuchung\tErgebnis\tEinheit\tReferenzbereich\tMethode
+Homocystein/NF\t7.2\tpmol/l\t< 12.0\tLCMS
+Homocysteinwerten < 8 pmol/l sprechen fuer geringes Risiko
+DHEAS\t1.79\tpg/ml\t1.67- 5.91\tCLIA
+Östradiol (E2)\t<13\tpg/ml\t<40\tCLIA
+freies Testosteron\t16.84\tpg/ml\t8.9 - 42.5\tCLIA
+Dihydrotestosteron\t651\tpg/ml\t250 - 990\tLCMS
+BNP-NT-Propeptid\t23.3\tpg/ml\t<125\tECLIA
+Ferritin\t166.1\tF9/I\t22 - 275\tCLIA
+Insulin\t4.1\tpU/ml\t3.0- 25.0\tCLIA
+1 ng/ml = 21.1 pU/ml
+TSH-basal\t2.03\tmlU/1\t0.20- 4.25\tCLIA
+Vit. D (25-OH)\t40.4\tpg/l\t30-60 optimal\tCLIA
+Vit.D-Mangel\t<20
+Intoxikation\t>150
+Neutrophile abs.\t1910\t/pl\t1700- 6800\tFCM
+Leukozyten\t3.85\tx103/ijI\t3.50 - 9.80\tFCM
+Erythrozyten\t5.14\tx106/ijI\t4.50 - 5.90\tFCM
+HBAIc(IFCC)\t26.8\tmmol/molHb\t<39\tHPLC
+eGFR(MDRD-Kurz)\t83\tml/min/1.7 3 m2\t>60\tCALC
+Seite:\t2/4
+Entnahme:\t02.04.2026 09:45
+Untersuchung\tErgebnis\tEinheit\tReferenzbereich\tMethode
+Omega-3-lndex (Ery)\t\u{25bc} 5.62\t%\t>8.0\tGCMS
+Oxidiertes LDL\tV <20.0\tng/ml\tgünstig: 20 -170\tELISA
+Bilirubin gesamt\tA 1.40\tmg/dl\t<1.20\tPHOT
+Albumin\tA 5075\tmg/dl\t3200- 4800\tPHOT
+Basophile abs.\tV 19\t/ul\t20- 80\tFCM
+Basophile\t0.5\t%\t0.3 - 1,3 \u{2014}\tFCM
+HDL-Cholesterin\t62\tmg/dl\t>\t40\tPHOT
+nonHDL-Cholesterin\t110\tmg/dl\t<130\tCALC
+LDL-Chol. (homogen)\t92\tmg/dl\t<116\tPHOT
+Niedriges Risiko\t<116 mg/dl
+Apolipoprotein A 1 (10J)\t152\tmg/dl\t110 - 205\tTURB
+Apolipoprotein B (10J)\t74\tmg/dl\t<90\tTURB
+10J = SYNLAB MVZ Weiden GmbH
+C- reakt.Protein (hs)\t\u{25b2} 3.40\tmg/l\t< 3.0\tTURB
+Mittlere Glukose\t91\tmg/dl\t\tCALC
+mittl.Plättchenvolumen\t10.2\tfl\t7.0 - 12.0\tFCM
+Ery. Verteilbreite (RDW)\t12.6\t%\t11.0 - 15.0\tFCM
+Alkal. Phosphatase\t68\tU/l\t40 - 129\tPHOT
+ASAT(GOT)\t24\tU/l\t<50\tPHOT
+ALAT(GPT)\t21\tU/l\t<50\tPHOT
+y-GT\t18\tU/l\t<60\tPHOT
+Kreatinin (Jaffe)\t0.98\tmg/dl\t0.70 - 1.20\tPHOT
+Harnstoff\t32\tmg/dl\t18 - 55\tPHOT
+Harnsäure\t5.1\tmg/dl\t3.5 - 7.2\tPHOT
+Magnesium (Serum)\t2.1\tmg/dl\t1.7 - 2.3\tPHOT
+Glukose (NF) nü.\t86\tmg/dl\t65 - 99\tPHOT
+HOMA-Index\t0.8\t\t< 2.0 normal\tCALC
+FT4/fr.Thyroxin\t1.25\tng/dl\t0.82 - 1.77\tCLIA
+FT3/fr.Trijodthyr.\t3.20\tpg/ml\t2.0 - 4.4\tCLIA
+IGF-1 (Somatomedin C)\t178\tng/ml\t84 - 259\tCLIA
+Testosteron, gesamt\t6.10\tng/ml\t2.64 - 9.16\tCLIA
+PSA (Abbott Alinity)\t0.72\tng/ml\t<2.50\tCMIA
+geänderter Referenzbereich seit 20.10.2025
+"
+    let res: IngestResult = parse_text_with_profiles(synlab_ocr, IngestOptions {}, profiles.view_of())?
+    assert res.warnings.is_empty()
+    let d: NewDraw = res.draws[0u64].clone()
+    assert d.draw_date == "2026-04-02" && d.lab_name == "SYNLAB"
+
+    // 1. Marker-scoped micro->p OCR conversions + untouched real pg/ml markers
+    let .Some(hcy) = find_new_item_by_id(d.items.view_of(), "homocysteine") else { assert false; return }
+    assert_us_approx(hcy.us_value, 7.2, 0.01)
+    assert hcy.lab_ref_high is .Some(hcy_hi) && (hcy_hi - 12.0).abs() < 0.01
+
+    let .Some(dheas) = find_new_item_by_id(d.items.view_of(), "dheas") else { assert false; return }
+    assert_us_approx(dheas.us_value, 179.0, 0.5)
+    assert dheas.lab_ref_low is .Some(dh_lo) && (dh_lo - 167.0).abs() < 0.5
+    assert dheas.lab_ref_high is .Some(dh_hi) && (dh_hi - 591.0).abs() < 0.5
+
+    let .Some(e2) = find_new_item_by_id(d.items.view_of(), "estradiol") else { assert false; return }
+    assert e2.comparator == .Some("<") && e2.us_value is .Some(e2v) && (e2v - 13.0).abs() < 0.01
+    let .Some(ft) = find_new_item_by_id(d.items.view_of(), "free_testosterone") else { assert false; return }
+    assert_us_approx(ft.us_value, 16.84, 0.01)
+    let .Some(dht) = find_new_item_by_id(d.items.view_of(), "dht") else { assert false; return }
+    assert_us_approx(dht.us_value, 65.1, 0.1)
+    let .Some(bnp) = find_new_item_by_id(d.items.view_of(), "nt_probnp") else { assert false; return }
+    assert_us_approx(bnp.us_value, 23.3, 0.01)
+
+    // 2. Unambiguous Synlab OCR unit rewrites
+    let .Some(fer) = find_new_item_by_id(d.items.view_of(), "ferritin") else { assert false; return }
+    assert_us_approx(fer.us_value, 166.1, 0.1)
+    let .Some(ins) = find_new_item_by_id(d.items.view_of(), "insulin") else { assert false; return }
+    assert_us_approx(ins.us_value, 4.1, 0.01)
+    let .Some(tsh) = find_new_item_by_id(d.items.view_of(), "tsh") else { assert false; return }
+    assert_us_approx(tsh.us_value, 2.03, 0.01)
+    let .Some(vitd) = find_new_item_by_id(d.items.view_of(), "vit_d") else { assert false; return }
+    assert_us_approx(vitd.us_value, 40.4, 0.1)
+    assert vitd.lab_ref_low is .Some(vd_lo) && (vd_lo - 30.0).abs() < 0.1
+    assert vitd.lab_ref_high is .Some(vd_hi) && (vd_hi - 60.0).abs() < 0.1
+    let .Some(neut) = find_new_item_by_id(d.items.view_of(), "neutrophils") else { assert false; return }
+    assert_us_approx(neut.us_value, 1.91, 0.01)
+    assert neut.lab_ref_low is .Some(n_lo) && (n_lo - 1.70).abs() < 0.01
+    assert neut.lab_ref_high is .Some(n_hi) && (n_hi - 6.80).abs() < 0.01
+    let .Some(wbc) = find_new_item_by_id(d.items.view_of(), "wbc") else { assert false; return }
+    assert_us_approx(wbc.us_value, 3.85, 0.01)
+    let .Some(rbc) = find_new_item_by_id(d.items.view_of(), "rbc") else { assert false; return }
+    assert_us_approx(rbc.us_value, 5.14, 0.01)
+    let .Some(a1c) = find_new_item_by_id(d.items.view_of(), "hba1c") else { assert false; return }
+    assert_us_approx(a1c.us_value, 4.60, 0.02)
+    let .Some(egfr) = find_new_item_by_id(d.items.view_of(), "egfr") else { assert false; return }
+    assert_us_approx(egfr.us_value, 83.0, 0.1)
+    assert egfr.lab_ref_low is .Some(eg_lo) && (eg_lo - 60.0).abs() < 0.1
+
+    // 3. Triangle flags, combined V <20.0, Albumin mg/dl, and ref-range quirks
+    let .Some(om3) = find_new_item_by_id(d.items.view_of(), "omega3_index") else { assert false; return }
+    assert_us_approx(om3.us_value, 5.62, 0.01)
+    assert om3.printed_flag == "L"
+    assert om3.lab_ref_low is .Some(om_lo) && (om_lo - 8.0).abs() < 0.01
+
+    let .Some(ox) = find_new_item_by_id(d.items.view_of(), "custom.oxidiertes_ldl") else { assert false; return }
+    assert_us_approx(ox.us_value, 20.0, 0.01)
+    assert ox.printed_flag == "L" && ox.comparator == .Some("<")
+    assert ox.lab_ref_low is .Some(ox_lo) && (ox_lo - 20.0).abs() < 0.1
+    assert ox.lab_ref_high is .Some(ox_hi) && (ox_hi - 170.0).abs() < 0.1
+
+    let .Some(bili) = find_new_item_by_id(d.items.view_of(), "bilirubin") else { assert false; return }
+    assert_us_approx(bili.us_value, 1.40, 0.01)
+    assert bili.printed_flag == "H"
+
+    let .Some(alb) = find_new_item_by_id(d.items.view_of(), "albumin") else { assert false; return }
+    assert_us_approx(alb.us_value, 5.075, 0.005)
+    assert alb.printed_flag == "H"
+    assert alb.lab_ref_low is .Some(al_lo) && (al_lo - 3.2).abs() < 0.01
+    assert alb.lab_ref_high is .Some(al_hi) && (al_hi - 4.8).abs() < 0.01
+
+    let .Some(baso_abs) = find_new_item_by_id(d.items.view_of(), "custom.basophile_abs") else { assert false; return }
+    assert_us_approx(baso_abs.us_value, 19.0, 0.01)
+    assert baso_abs.printed_flag == "L"
+
+    let .Some(baso) = find_new_item_by_id(d.items.view_of(), "custom.basophile") else { assert false; return }
+    assert_us_approx(baso.us_value, 0.5, 0.01)
+    assert baso.lab_ref_low is .Some(ba_lo) && (ba_lo - 0.3).abs() < 0.01
+    assert baso.lab_ref_high is .Some(ba_hi) && (ba_hi - 1.3).abs() < 0.01
+
+    let .Some(hdl) = find_new_item_by_id(d.items.view_of(), "hdl") else { assert false; return }
+    assert_us_approx(hdl.us_value, 62.0, 0.1)
+    assert hdl.lab_ref_low is .Some(h_lo) && (h_lo - 40.0).abs() < 0.1
+
+    let .Some(crp) = find_new_item_by_id(d.items.view_of(), "hscrp") else { assert false; return }
+    assert_us_approx(crp.us_value, 3.40, 0.01)
+    assert crp.printed_flag == "H"
+
+    let .Some(homa) = find_new_item_by_id(d.items.view_of(), "custom.homa_index") else { assert false; return }
+    assert_us_approx(homa.us_value, 0.8, 0.01)
+    assert homa.raw_unit == ""
+    assert homa.lab_ref_high is .Some(ho_hi) && (ho_hi - 2.0).abs() < 0.01
+
+    // 4. All built-in German Synlab aliases resolved cleanly
+    for req_id in [
+        "ldl", "apoa1", "apob", "rdw", "alp", "ast", "alt", "ggt", "creatinine",
+        "urea", "uric_acid", "magnesium", "glucose", "free_t4", "free_t3", "igf1",
+        "testosterone", "psa",
+    ] {
+        assert find_new_item_by_id(d.items.view_of(), req_id).is_some()
+    }
+
+    // 5. Commentary/prose/sub-table/header lines were NOT misparsed as biomarkers
+    for bad_id in [
+        "custom.vit_d_mangel", "custom.intoxikation", "custom.niedriges_risiko",
+        "custom.seite", "custom.entnahme", "custom.1_ng_ml", "custom.10j",
+        "custom.homocysteinwerten", "custom.geaenderter_referenzbereich_seit_20_10_2025",
+    ] {
+        assert find_new_item_by_id(d.items.view_of(), bad_id).is_none()
+    }
+
+    // 6. HbA1c "4.3 - <5.7" range quirk + eGFR(CKD-EPI) alias + headerless freeform fallback
+    let a1c_ngsp_txt: str = "SYNLAB Laborbericht\nEntnahme:\t02.04.2026 09:45\nUntersuchung\tErgebnis\tEinheit\tReferenzbereich\nHbA1c (NGSP)\t4.6\t%\t4.3 - <5.7\neGFR(CKD-EPI)\t92\tml/min/1.7 3 m2\t>60\n"
+    let a1c_res: IngestResult = parse_text_with_profiles(a1c_ngsp_txt, IngestOptions {}, profiles.view_of())?
+    let .Some(a1c2) = find_new_item_by_id(a1c_res.draws[0u64].items.view_of(), "hba1c") else { assert false; return }
+    assert a1c2.lab_ref_low is .Some(a_lo) && (a_lo - 4.3).abs() < 0.01
+    assert a1c2.lab_ref_high is .Some(a_hi) && (a_hi - 5.7).abs() < 0.01
+    let .Some(eg2) = find_new_item_by_id(a1c_res.draws[0u64].items.view_of(), "egfr") else { assert false; return }
+    assert_us_approx(eg2.us_value, 92.0, 0.1)
+
+    let headerless_synlab: str = synlab_ocr.replace("Untersuchung\tErgebnis\tEinheit\tReferenzbereich\tMethode", "")
+    let hl_res: IngestResult = parse_text_with_profiles(headerless_synlab, IngestOptions {}, profiles.view_of())?
+    assert hl_res.warnings.is_empty() && hl_res.draws[0u64].draw_date == "2026-04-02"
+    let .Some(hl_hcy) = find_new_item_by_id(hl_res.draws[0u64].items.view_of(), "homocysteine") else { assert false; return }
+    assert_us_approx(hl_hcy.us_value, 7.2, 0.01)
+    let .Some(hl_dheas) = find_new_item_by_id(hl_res.draws[0u64].items.view_of(), "dheas") else { assert false; return }
+    assert_us_approx(hl_dheas.us_value, 179.0, 0.5)
+    let .Some(hl_om3) = find_new_item_by_id(hl_res.draws[0u64].items.view_of(), "omega3_index") else { assert false; return }
+    assert_us_approx(hl_om3.us_value, 5.62, 0.01)
+    assert hl_om3.printed_flag == "L"
+    let .Some(hl_alb) = find_new_item_by_id(hl_res.draws[0u64].items.view_of(), "albumin") else { assert false; return }
+    assert_us_approx(hl_alb.us_value, 5.075, 0.005)
+    assert hl_alb.printed_flag == "H"
+}
+
+test "built-in Quest, LabCorp multi-line/qualitative/custom, and Cumulative multi-date 2-draw split" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    // 1. Quest US MDY (5/5, never DOB 07/22/1988) + examples/quest_report.txt (19/19)
+    let quest_txt: str = "QUEST DIAGNOSTICS - CLINICAL LABORATORY REPORT
+Patient Name: Alex Mercer
+DOB: 07/22/1988
+Specimen ID: QD-2026-004192
+Collection Date: 03/15/2026
+Fasting: Yes
+
+Test Name               Result    Flag   Units     Reference Range
+--------------------------------------------------------------------
+Glucose                 104       H      mg/dL     65-99
+LDL Cholesterol         138       H      mg/dL     <100
+HbA1c                   5.8       H      %         4.0-5.6
+TSH                     1.85             mIU/L     0.40-4.50
+Creatinine              0.95             mg/dL     0.70-1.30
+"
+    let q_res: IngestResult = parse_text_with_profiles(quest_txt, IngestOptions {}, profiles.view_of())?
+    assert q_res.draws[0u64].draw_date == "2026-03-15" && q_res.draws[0u64].items.len() == 5u64
+    assert q_res.draws[0u64].items[0u64].printed_flag == "H" && q_res.draws[0u64].specimen == .Some("QD-2026-004192")
+
+    provide { std.sys.SystemFs } {
+        let ex_txt: str = std.sys.Fs.read_text("examples/quest_report.txt")?
+        let ex_res: IngestResult = parse_text_with_profiles(ex_txt, IngestOptions {}, profiles.view_of())?
+        assert ex_res.draws[0u64].draw_date == "2026-12-30" && ex_res.draws[0u64].items.len() == 19u64
+    }
+
+    // 2. LabCorp wrapped Reference Range continuation + <0.5 comparator + qualitative Non-Reactive + custom.lp_pla2 (3/3)
+    let labcorp_txt: str = "LabCorp - Laboratory Corporation of America
+Patient: Jordan Vance
+DOB: 11/03/1990
+Date Collected: 03/18/2026
+Specimen: LC-991042
+
+Test                            Result          Units
+------------------------------------------------------------
+hs-CRP                          <0.5            mg/L
+  Reference Range: 0.0-3.0 mg/L (Low cardiovascular risk <1.0)
+Hepatitis C Ab                  Non-Reactive
+  Reference Range: Non-Reactive (Negative screen)
+Lp-PLA2                         165             ng/mL
+  Reference Range: <200 ng/mL (Vascular inflammation marker)
+"
+    let lc_res: IngestResult = parse_text_with_profiles(labcorp_txt, IngestOptions {}, profiles.view_of())?
+    let lc_draw: NewDraw = lc_res.draws[0u64].clone()
+    assert lc_draw.draw_date == "2026-03-18" && lc_draw.lab_name == "LabCorp" && lc_draw.items.len() == 3u64
+    assert lc_draw.items[0u64].marker_id == "hscrp" && lc_draw.items[0u64].comparator == .Some("<")
+    assert_us_approx(lc_draw.items[0u64].us_value, 0.5, 0.01)
+    assert lc_draw.items[0u64].lab_ref_high is .Some(crp_hi) && (crp_hi - 3.0).abs() < 0.01
+    assert lc_draw.items[1u64].marker_id == "custom.hepatitis_c_ab" && lc_draw.items[1u64].us_value.is_none()
+    assert lc_draw.items[1u64].text_value == .Some("Non-Reactive") && lc_draw.items[1u64].lab_ref_text == .Some("Non-Reactive")
+    assert lc_draw.items[2u64].marker_id == "custom.lp_pla2"
+    assert_us_approx(lc_draw.items[2u64].us_value, 165.0, 0.1)
+    assert lc_draw.items[2u64].lab_ref_high is .Some(lp_hi) && (lp_hi - 200.0).abs() < 0.1
+
+    // 3. Cumulative multi-date report pivots cleanly into 2 separate draws without conflating dates
+    let cum_txt: str = "CUMULATIVE LABORATORY SUMMARY
+Patient: Samira Chen
+DOB: 04/19/1982
+Report Generated: 2026-03-21
+
+Test              2026-01-10    2026-03-20    Units    Ref Range
+----------------------------------------------------------------
+Glucose           94            102           mg/dL    65-99
+TSH               2.10          1.75          mIU/L    0.40-4.50
+LDL-C             118           105           mg/dL    <100
+"
+    let cum_res: IngestResult = parse_text_with_profiles(cum_txt, IngestOptions {}, profiles.view_of())?
+    assert cum_res.draws.len() == 2u64
+    assert cum_res.draws[0u64].draw_date == "2026-01-10" && cum_res.draws[0u64].items.len() == 3u64
+    assert_us_approx(cum_res.draws[0u64].items[0u64].us_value, 94.0, 0.01)
+    assert_us_approx(cum_res.draws[0u64].items[1u64].us_value, 2.10, 0.01)
+    assert_us_approx(cum_res.draws[0u64].items[2u64].us_value, 118.0, 0.01)
+    assert cum_res.draws[1u64].draw_date == "2026-03-20" && cum_res.draws[1u64].items.len() == 3u64
+    assert_us_approx(cum_res.draws[1u64].items[0u64].us_value, 102.0, 0.01)
+    assert_us_approx(cum_res.draws[1u64].items[1u64].us_value, 1.75, 0.01)
+    assert_us_approx(cum_res.draws[1u64].items[2u64].us_value, 105.0, 0.01)
 }

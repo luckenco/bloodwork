@@ -1,0 +1,912 @@
+/// Stage 2a — Clean Built-in Fast-Path Parsers (`Csv`, `Tsv`, `JsonIr`, `CumulativeMatrix`, `StructuredText`).
+/// Every built-in parser emits Canonical IR (`RawReport`) so ALL ingestion paths share Stage 3 normalization.
+namespace bloodwork
+
+@derive(Copy, Eq, Show)
+pub enum BuiltInParser {
+    Csv
+    Tsv
+    JsonIr
+    CumulativeMatrix
+    StructuredText
+}
+
+priv fn record_cell(rec: csv.OwnedRecord, col_opt: Option<u64>) -> str {
+    let .Some(idx) = col_opt else { return "" }
+    if idx >= rec.len() { return "" }
+    (std.text.from_utf8_slice(rec.field(idx)) ?? "").trim()
+}
+
+/// Parses CSV or TSV bytes into a Canonical IR `RawReport`.
+priv fn parse_delimited_report(
+    data: [u8],
+    is_tsv: bool,
+    opts: IngestOptions,
+    profile: VendorProfile,
+) -> RawReport fails { AppError } {
+    let csv_opts: csv.Options = if is_tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cur: csv.Cursor = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+
+    loop {
+        let next_row: Option<csv.Row> = try { cur.next_record(data, csv_opts, mut rec)? } catch {
+            e => fail AppError { message: "CSV parse error: ${std.text.show(e)}" }
+        }
+        let .Some(row) = next_row else { fail AppError { message: "CSV input is empty" } }
+        if row.fields > 0u64 {
+            let first_cell: str = (std.text.from_utf8_slice(rec.field(0u64)) ?? "").trim()
+            if !first_cell.starts_with("#") && !(row.fields == 1u64 && first_cell.is_empty()) { break }
+        }
+    }
+
+    let name_col: Option<u64> = .None
+    let val_col: Option<u64> = .None
+    let unit_col: Option<u64> = .None
+    let date_col: Option<u64> = .None
+    let lab_col: Option<u64> = .None
+    let ref_low_col: Option<u64> = .None
+    let ref_high_col: Option<u64> = .None
+    let ref_range_col: Option<u64> = .None
+    let flag_col: Option<u64> = .None
+    let status_col: Option<u64> = .None
+    let fasted_col: Option<u64> = .None
+    let loinc_col: Option<u64> = .None
+    let specimen_col: Option<u64> = .None
+    let notes_col: Option<u64> = .None
+
+    for c in 0u64..rec.len() {
+        let h: str = normalize_key(std.text.from_utf8_slice(rec.field(c)) ?? "").replace(" ", "_")
+        if (h == "marker" || h == "biomarker" || h == "test" || h == "test_name" || h == "analyte" || h == "component" || h == "name") && name_col.is_none() {
+            name_col = .Some(c)
+        } else if (h == "value" || h == "result" || h == "reading" || h == "numeric_value") && val_col.is_none() {
+            val_col = .Some(c)
+        } else if (h == "unit" || h == "units") && unit_col.is_none() {
+            unit_col = .Some(c)
+        } else if (h == "date" || h == "draw_date" || h == "collection_date" || h == "observed_at") && date_col.is_none() {
+            date_col = .Some(c)
+        } else if (h == "lab" || h == "lab_name" || h == "vendor" || h == "source") && lab_col.is_none() {
+            lab_col = .Some(c)
+        } else if (h == "ref_low" || h == "min" || h == "low" || h == "reference_low") && ref_low_col.is_none() {
+            ref_low_col = .Some(c)
+        } else if (h == "ref_high" || h == "max" || h == "high" || h == "reference_high") && ref_high_col.is_none() {
+            ref_high_col = .Some(c)
+        } else if (h == "ref_range" || h == "reference_range" || h == "range" || h == "reference" || h == "normal_range") && ref_range_col.is_none() {
+            ref_range_col = .Some(c)
+        } else if (h == "flag" || h == "abnormal_flag") && flag_col.is_none() {
+            flag_col = .Some(c)
+        } else if h == "status" && status_col.is_none() {
+            status_col = .Some(c)
+        } else if (h == "fasted" || h == "fasting") && fasted_col.is_none() {
+            fasted_col = .Some(c)
+        } else if h == "loinc" && loinc_col.is_none() {
+            loinc_col = .Some(c)
+        } else if h == "specimen" && specimen_col.is_none() {
+            specimen_col = .Some(c)
+        } else if (h == "notes" || h == "note" || h == "comment") && notes_col.is_none() {
+            notes_col = .Some(c)
+        }
+    }
+
+    if name_col.is_none() || val_col.is_none() {
+        fail AppError { message: "CSV header must contain biomarker name ('marker'/'test'/'name') and value ('value'/'result') columns" }
+    }
+
+    let draws_by_key: Map<str, RawDraw> = Map.new()
+    let draw_keys: Vec<str> = []
+
+    loop {
+        let next_row: Option<csv.Row> = try { cur.next_record(data, csv_opts, mut rec)? } catch {
+            e => fail AppError { message: "CSV parse error: ${std.text.show(e)}" }
+        }
+        let .Some(row) = next_row else { break }
+        if row.fields == 0u64 { continue }
+
+        let marker_raw: str = record_cell(rec, name_col)
+        let val_raw: str = record_cell(rec, val_col)
+        if marker_raw.is_empty() || marker_raw.starts_with("#") || val_raw.is_empty() { continue }
+
+        let row_date_raw: str = record_cell(rec, date_col)
+        let draw_date: str = if !row_date_raw.is_empty() {
+            validate_date_with_order(row_date_raw, profile.date_order)?
+        } else if opts.default_date is .Some(dd) {
+            validate_date_with_order(dd, profile.date_order)?
+        } else {
+            fail AppError { message: "missing draw date for '$marker_raw' (add a 'date' column or pass --date YYYY-MM-DD)" }
+        }
+
+        let row_lab: str = record_cell(rec, lab_col)
+        let lab_opt: Option<str> = if !row_lab.is_empty() { .Some(row_lab.clone()) } else { .None }
+        let fasted_cell: str = record_cell(rec, fasted_col)
+        let fasted_opt: Option<bool> = if !fasted_cell.is_empty() {
+            .Some(parse_bool_cell(fasted_cell, opts.fasted))
+        } else {
+            .None
+        }
+
+        let unit_cell: str = record_cell(rec, unit_col)
+        let num_val_opt: Option<f64> = .None
+        let comp_opt: Option<str> = .None
+        let text_val_opt: Option<str> = .None
+        let inline_unit: str = ""
+        let inline_flag: str = ""
+
+        match try parse_value_unit_flag_comp(val_raw, profile.decimal_style, rw) {
+            .Ok((nv, comp, iu, iflag)) => {
+                num_val_opt = .Some(nv)
+                comp_opt = comp
+                inline_unit = iu
+                inline_flag = iflag
+            }
+            .Err(err) => {
+                if is_qualitative_value_token(val_raw, rw) {
+                    text_val_opt = .Some(val_raw.clone())
+                } else {
+                    fail err
+                }
+            }
+        }
+
+        let unit_raw: str = if !unit_cell.is_empty() {
+            set_or_check_unit_with(rw, marker_raw, inline_unit, unit_cell)?
+        } else {
+            inline_unit
+        }
+        let explicit_flag: str = normalize_flag(record_cell(rec, flag_col))
+        let status_flag: str = normalize_flag(record_cell(rec, status_col))
+        let flag_str: str = if !explicit_flag.is_empty() {
+            explicit_flag
+        } else if !status_flag.is_empty() {
+            status_flag
+        } else {
+            inline_flag
+        }
+
+        let ref_range_cell: str = record_cell(rec, ref_range_col)
+        let lo_cell_raw: str = record_cell(rec, ref_low_col)
+        let hi_cell_raw: str = record_cell(rec, ref_high_col)
+        let eu_cell_comma: bool = (profile.decimal_style is .Comma) || has_eu_decimal_comma("$lo_cell_raw $hi_cell_raw")
+        let lo_norm: str = if eu_cell_comma && !lo_cell_raw.contains(".") { lo_cell_raw.replace(",", ".") } else { lo_cell_raw.clone() }
+        let hi_norm: str = if eu_cell_comma && !hi_cell_raw.contains(".") { hi_cell_raw.replace(",", ".") } else { hi_cell_raw.clone() }
+        let bound_style: DecimalStyle = if eu_cell_comma { .Dot } else { profile.decimal_style }
+
+        let lo_parsed: Option<(f64, str)> = parse_ref_bound_with_unit_opts(lo_norm, true, bound_style, rw)
+        let hi_parsed: Option<(f64, str)> = parse_ref_bound_with_unit_opts(hi_norm, true, bound_style, rw)
+
+        let ref_low_opt: Option<f64> = .None
+        let ref_high_opt: Option<f64> = .None
+        let ref_range_opt: Option<str> = if !ref_range_cell.is_empty() { .Some(ref_range_cell.clone()) } else { .None }
+
+        let has_bound_unit: bool = (lo_parsed is .Some((_, lu)) && !lu.is_empty()) ||
+            (hi_parsed is .Some((_, hu)) && !hu.is_empty())
+
+        if has_bound_unit {
+            if !lo_norm.is_empty() && !hi_norm.is_empty() {
+                ref_range_opt = .Some("$lo_norm - $hi_norm")
+            } else if !lo_norm.is_empty() {
+                ref_range_opt = .Some(">=$lo_norm")
+            } else if !hi_norm.is_empty() {
+                ref_range_opt = .Some("<=$hi_norm")
+            }
+        } else {
+            if lo_parsed is .Some((lv, _)) { ref_low_opt = .Some(lv) }
+            if hi_parsed is .Some((hv, _)) { ref_high_opt = .Some(hv) }
+        }
+
+        let loinc_s: str = record_cell(rec, loinc_col)
+        let spec_s: str = record_cell(rec, specimen_col)
+        let note_s: str = record_cell(rec, notes_col)
+
+        let rm: RawMeasurement = RawMeasurement {
+            name: marker_raw,
+            value: num_val_opt,
+            comparator: comp_opt,
+            text_value: text_val_opt,
+            unit: if unit_raw.is_empty() { .None } else { .Some(unit_raw) },
+            ref_low: ref_low_opt,
+            ref_high: ref_high_opt,
+            ref_range: ref_range_opt,
+            flag: if flag_str.is_empty() { .None } else { .Some(flag_str) },
+            loinc: if loinc_s.is_empty() { .None } else { .Some(loinc_s) },
+            specimen: if spec_s.is_empty() { .None } else { .Some(spec_s) },
+            notes: if note_s.is_empty() { .None } else { .Some(note_s) },
+        }
+
+        let key: str = if !row_lab.is_empty() { "$draw_date|$row_lab" } else { "$draw_date|${opts.default_lab}" }
+        match draws_by_key.lookup(key) {
+            .None => {
+                draw_keys.push(key.clone())
+                draws_by_key.insert(key, RawDraw {
+                    date: draw_date,
+                    lab: lab_opt,
+                    fasted: fasted_opt,
+                    measurements: [rm],
+                })
+            }
+            .Some(existing) => {
+                let updated: RawDraw = existing
+                if fasted_opt is .Some(f) && !f {
+                    updated.fasted = .Some(false)
+                } else if updated.fasted.is_none() && fasted_opt.is_some() {
+                    updated.fasted = fasted_opt
+                }
+                updated.measurements.push(rm)
+                draws_by_key.insert(key, updated)
+            }
+        }
+    }
+
+    let draws: Vec<RawDraw> = []
+    for k in draw_keys {
+        if draws_by_key.lookup(k) is .Some(d) { draws.push(d) }
+    }
+    if draws.is_empty() {
+        fail AppError { message: "no valid biomarker measurements found in delimited input" }
+    }
+
+    RawReport {
+        extractor: .Some(if is_tsv { "tsv" } else { "csv" }),
+        warnings: [],
+        draws,
+    }
+}
+
+priv fn is_missing_matrix_cell(c: str) -> bool {
+    let t: str = c.trim()
+    t.is_empty() || t == "-" || t == "--" || t == "n/a" || t == "N/A" || t == "pending" || t == "Pending"
+}
+
+priv fn is_bare_comparator_cell(s: str) -> bool {
+    let t: str = s.trim()
+    t == "<" || t == ">" || t == "<=" || t == ">=" || t == "\u{2264}" || t == "\u{2265}"
+}
+
+priv fn is_bare_label_prefix_cell(s: str) -> bool {
+    let t: str = s.trim()
+    if t.len() < 2u64 || !t.ends_with(":") { return false }
+    for i in 0u64..(t.len() - 1u64) {
+        if std.text.is_ascii_digit(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// Classifies trailing table cells (`unit`, `flag`, `ref_range`) into `rm`.
+priv fn apply_table_tail_cells(
+    mut rm: RawMeasurement,
+    cells: [str],
+    skip_indices: Set<u64>,
+    profile: VendorProfile,
+) fails { AppError } {
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+    let unit_str: str = match rm.unit { .Some(u) => u.clone(), .None => "" }
+    let flag_str: str = match rm.flag { .Some(f) => f.clone(), .None => "" }
+    let ref_text: str = match rm.ref_range { .Some(r) => r.clone(), .None => "" }
+    let unclaimed_unit_cand: str = ""
+
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        if skip_indices.contains(ci) {
+            ci += 1u64
+            continue
+        }
+        let cell: str = cells[ci].trim()
+        if (is_bare_comparator_cell(cell) || is_bare_label_prefix_cell(cell)) &&
+           (ci + 1u64) < cells.len() && !skip_indices.contains(ci + 1u64) {
+            cell = "$cell ${cells[ci + 1u64].trim()}"
+            ci += 2u64
+        } else {
+            ci += 1u64
+        }
+        if is_ignorable_cell_meta(cell) { continue }
+
+        let cell_toks: Vec<str> = rejoin_split_slash_units_with(rw, tokenize_single_spaces(cell).view_of())
+        let all_unit_or_flag: bool = !cell_toks.is_empty() && for ct in cell_toks {
+            if normalize_flag(ct).is_empty() && !is_ignorable_flag_marker(ct) &&
+               !is_known_unit_token_with(rw, ct) && !looks_like_unit_token_with(rw, ct) &&
+               (unit_str.is_empty() || !is_known_unit_token_with(rw, "$unit_str$ct")) {
+                break false
+            }
+        } else {
+            true
+        }
+
+        if all_unit_or_flag {
+            for ct in cell_toks {
+                let cf: str = normalize_flag(ct)
+                if !cf.is_empty() {
+                    if flag_str.is_empty() { flag_str = cf }
+                } else if is_ignorable_flag_marker(ct) {
+                    continue
+                } else if !unit_str.is_empty() && is_known_unit_token_with(rw, "$unit_str$ct") {
+                    unit_str = "$unit_str$ct"
+                } else {
+                    unit_str = set_or_check_unit_with(rw, rm.name, unit_str, ct)?
+                }
+            }
+        } else {
+            let is_ref: bool = if ref_text.is_empty() {
+                let (lo, hi, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(cell, profile)
+                lo.is_some() || hi.is_some()
+            } else {
+                false
+            }
+            if is_ref {
+                ref_text = cell
+            } else if unit_str.is_empty() && unclaimed_unit_cand.is_empty() &&
+                      parse_clinical_f64_with_style(cell, profile.decimal_style).is_none() {
+                unclaimed_unit_cand = cell
+            } else if ref_text.is_empty() {
+                ref_text = cell
+            }
+        }
+    }
+
+    if unit_str.is_empty() && !unclaimed_unit_cand.is_empty() {
+        unit_str = unclaimed_unit_cand
+    }
+
+    rm.unit = if unit_str.is_empty() { .None } else { .Some(unit_str) }
+    rm.flag = if flag_str.is_empty() { .None } else { .Some(flag_str) }
+    rm.ref_range = if ref_text.is_empty() { .None } else { .Some(ref_text) }
+}
+
+/// Detects and pivots a cumulative multi-date table (`>= 2` date columns on header row)
+/// into separate `RawDraw`s — never conflating dates.
+priv fn try_parse_cumulative_report(
+    doc: DocumentIr,
+    profile: VendorProfile,
+    opts: IngestOptions,
+) -> Option<RawReport> fails { AppError } {
+    let lines: Vec<str> = doc.plain_text.lines()
+    let .Some(hdr) = find_table_header(lines.view_of(), profile.date_order) else { return .None }
+    let hdr_cols: Vec<str> = split_columns(lines[hdr])
+    let date_cols: Vec<(u64, str)> = header_date_columns(hdr_cols.view_of(), profile.date_order)
+    if date_cols.len() < 2u64 {
+        return .None
+    }
+
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+    let skip_tail: Set<u64> = Set.new()
+    skip_tail.insert(0u64)
+    let draws: Vec<RawDraw> = []
+    let hdr_fasted: Option<bool> = scan_header_fasted(doc.plain_text)
+    let hdr_specimen: Option<str> = scan_header_specimen(doc.plain_text)
+
+    for (ci, iso_date) in date_cols {
+        skip_tail.insert(ci)
+        draws.push(RawDraw {
+            date: iso_date.clone(),
+            fasted: hdr_fasted,
+            specimen: hdr_specimen.clone(),
+            measurements: [],
+        })
+    }
+
+    let warnings: Vec<str> = []
+    if opts.default_date.is_some() {
+        warnings.push("DATE_IGNORED: --date does not apply to a cumulative report with ${date_cols.len()} date columns")
+    }
+
+    for idx in (hdr + 1u64)..lines.len() {
+        let t: str = lines[idx].trim()
+        if t.is_empty() || t.starts_with("#") || is_rule_line(t) { continue }
+        let cols: Vec<str> = split_columns(t)
+        if cols.len() <= date_cols.len() { continue }
+
+        let base: RawMeasurement = RawMeasurement { name: cols[0u64].clone() }
+        apply_table_tail_cells(mut base, cols.view_of(), skip_tail, profile)?
+
+        for di in 0u64..date_cols.len() {
+            let (col_idx, _): (u64, str) = date_cols[di].clone()
+            if col_idx >= cols.len() { continue }
+            let cell: str = cols[col_idx].trim()
+            if is_missing_matrix_cell(cell) { continue }
+
+            let (rng_lo, rng_hi, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(cell, profile)
+            if rng_lo.is_some() && rng_hi.is_some() { continue }
+
+            if (try parse_value_unit_flag_comp(cell, profile.decimal_style, rw)).ok() is .Some((val, comp, unit0, flag0)) {
+                let m: RawMeasurement = base.clone()
+                m.value = .Some(val)
+                m.comparator = comp
+                if !unit0.is_empty() { m.unit = .Some(unit0) }
+                if !flag0.is_empty() { m.flag = .Some(flag0) }
+                draws[di].measurements.push(m)
+            } else if is_qualitative_value_token(cell, rw) {
+                let m: RawMeasurement = base.clone()
+                m.text_value = .Some(cell)
+                draws[di].measurements.push(m)
+            }
+        }
+    }
+
+    let kept: Vec<RawDraw> = []
+    for d in draws {
+        if !d.measurements.is_empty() { kept.push(d.clone()) }
+    }
+    if kept.is_empty() {
+        fail AppError { message: "cumulative report: no numeric or qualitative results found below the multi-date header" }
+    }
+
+    let ext: str = if doc.extractor.trim().is_empty() { "cumulative" } else { "${doc.extractor}:cumulative" }
+    .Some(RawReport {
+        extractor: .Some(ext),
+        warnings,
+        draws: kept,
+    })
+}
+
+/// Applies a wrapped `Reference Range: ...` continuation line onto the previous measurement.
+priv fn try_append_ref_continuation(mut items: Vec<RawMeasurement>, line: str, profile: VendorProfile) -> bool {
+    let tk: str = normalize_key(line)
+    if items.is_empty() || !(tk.starts_with("reference range") || tk.starts_with("ref range") || tk.starts_with("referenzbereich")) {
+        return false
+    }
+    let .Some(colon) = (try line.find(":")).ok() else { return false }
+    let last: u64 = items.len() - 1u64
+    let prev: RawMeasurement = items[last].clone()
+    if prev.ref_range.is_some() { return false }
+
+    let body0: str = line[colon + 1u64..line.len()].trim()
+    let paren: Option<u64> = (try body0.find("(")).ok()
+    let body: str = match paren { .Some(p) if p > 0u64 => body0[0u64..p].trim(), _ => body0 }
+    if body.is_empty() { return true }
+    let (lo, hi, lu, hu): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(body, profile)
+    prev.ref_range = .Some(body.clone())
+    if (lo.is_some() || hi.is_some()) && prev.unit.is_none() {
+        let u: str = if !hu.is_empty() { hu } else { lu }
+        if !u.is_empty() { prev.unit = .Some(u) }
+    }
+    items[last] = prev
+    true
+}
+
+priv fn parse_layout1_row(
+    name: str,
+    cols: [str],
+    profile: VendorProfile,
+    rw: [(str, str)],
+) -> Option<RawMeasurement> fails { AppError } {
+    let val_col_idx: u64 = 1u64
+    let pre_flag: str = ""
+    let c1_flag: str = normalize_flag(cols[1u64])
+    if (!c1_flag.is_empty() || cols[1u64] == "A" || cols[1u64] == "^" || cols[1u64] == "V" || cols[1u64] == "v") && cols.len() >= 3u64 {
+        pre_flag = if cols[1u64] == "A" || cols[1u64] == "^" { "H" } else if cols[1u64] == "V" || cols[1u64] == "v" { "L" } else { c1_flag }
+        val_col_idx = 2u64
+    }
+
+    let val_end_idx: u64 = val_col_idx
+    let vcell: str = if is_bare_comparator_cell(cols[val_col_idx]) && (val_col_idx + 1u64) < cols.len() {
+        val_end_idx = val_col_idx + 1u64
+        "${cols[val_col_idx].trim()}${cols[val_end_idx].trim()}"
+    } else {
+        cols[val_col_idx].clone()
+    }
+    let (rng_lo, rng_hi, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(vcell, profile)
+    if rng_lo.is_some() && rng_hi.is_some() { return .None }
+
+    let parsed_val_col: Option<(f64, Option<str>, str, str)> =
+        (try parse_value_unit_flag_comp(vcell, profile.decimal_style, rw)).ok()
+    let unit_first: bool = parsed_val_col.is_none() &&
+        !is_qualitative_value_token(vcell, rw) &&
+        (val_end_idx + 1u64) < cols.len() &&
+        looks_like_unit_token_with(rw, vcell)
+
+    let actual_idx: u64 = if unit_first { val_end_idx + 1u64 } else { val_end_idx }
+    let actual_vcell: str = if unit_first {
+        if is_bare_comparator_cell(cols[actual_idx]) && (actual_idx + 1u64) < cols.len() {
+            actual_idx += 1u64
+            "${cols[actual_idx - 1u64].trim()}${cols[actual_idx].trim()}"
+        } else {
+            cols[actual_idx].clone()
+        }
+    } else {
+        vcell.clone()
+    }
+    let vuf_opt: Option<(f64, Option<str>, str, str)> = if unit_first {
+        (try parse_value_unit_flag_comp(actual_vcell, profile.decimal_style, rw)).ok()
+    } else {
+        parsed_val_col
+    }
+
+    let skip: Set<u64> = Set.new()
+    for si in 0u64..(actual_idx + 1u64) { skip.insert(si) }
+
+    if vuf_opt is .Some((val, comp, unit0, flag0)) {
+        let init_unit: str = if unit_first {
+            set_or_check_unit_with(rw, name, vcell, if unit0.is_empty() { vcell.clone() } else { unit0 })?
+        } else {
+            unit0
+        }
+        let init_flag: str = if !pre_flag.is_empty() { pre_flag } else { flag0 }
+        let rm: RawMeasurement = RawMeasurement {
+            name: name.clone(),
+            value: .Some(val),
+            comparator: comp,
+            unit: if init_unit.is_empty() { .None } else { .Some(init_unit) },
+            flag: if init_flag.is_empty() { .None } else { .Some(init_flag) },
+        }
+        apply_table_tail_cells(mut rm, cols, skip, profile)?
+        return .Some(rm)
+    }
+    if is_qualitative_value_token(actual_vcell, rw) {
+        let rm: RawMeasurement = RawMeasurement {
+            name: name.clone(),
+            text_value: .Some(actual_vcell),
+            flag: if pre_flag.is_empty() { .None } else { .Some(pre_flag) },
+        }
+        apply_table_tail_cells(mut rm, cols, skip, profile)?
+        return .Some(rm)
+    }
+    .None
+}
+
+/// Returns true if an unknown first-column label in a headed table is prose commentary,
+/// a risk/interpretation legend row, a unit-conversion formula, or repeated header metadata.
+priv fn is_commentary_or_legend_name(raw_name: str) -> bool {
+    // Caller already skipped empty, `:`/`=`-terminated, and ` = ` lines; `t` is a trimmed column cell.
+    let t: str = raw_name
+    if t.len() > 64u64 { return true }
+    // Reject unit-conversion LHS like "1 ng/ml" while keeping biomarker names like "25-OH-Vitamin D"
+    if std.text.is_ascii_digit(t.byte(0u64)) {
+        let i: u64 = 0u64
+        while i < t.len() && (std.text.is_ascii_digit(t.byte(i)) || t.byte(i) == '.' || t.byte(i) == ',') {
+            i += 1u64
+        }
+        if i >= t.len() || t.byte(i) == ' ' {
+            return true
+        }
+    }
+    let key: str = normalize_key(t)
+    if key.is_empty() || tokenize_single_spaces(key).len() >= 6u64 || key.ends_with("werten") {
+        return true
+    }
+    let padded: str = " $key "
+    has_any(padded, [
+        " mangel ", " insuffizienz ", " defizienz ", " intoxikation ", " ueberdosierung ",
+        " versorgung ", " unterversorgung ", " deficiency ", " insufficiency ", " intoxication ", " overdose ",
+        " risiko ", " risk ", " referenzbereich ", " normbereich ", " zielbereich ", " zielwert ",
+        " richtwert ", " grenzwert ", " optimalbereich ", " therapeutisch ",
+        " beurteilung ", " bewertung ", " kommentar ", " hinweis ", " bemerkung ", " anmerkung ",
+        " interpretation ", " empfehlung ", " geaenderter ", " geaendert ", " seit ", " seite ", " page ",
+        " synlab ", " gmbh ", " mvz ", " labor ", " entnahme ", " ausgang ", " eingang ",
+        " befund ", " auftrag ", " auftragsnummer ", " patient ", " geburtsdatum ", " geb ",
+        " bei ", " nach ", " fuer ", " oder ", " sollte ", " zeigt ", " entspricht ",
+        " siehe ", " bitte ", " beachten ", " values ", " indicates ", " guideline ", " please ", " note ",
+    ])
+}
+
+/// Parses rows below an explicit lab table header (`Test Name | Result | ...`),
+/// supporting wrapped `Reference Range:` continuation lines, censored comparators,
+/// qualitative results (`Non-Reactive`), and unknown in-table custom biomarkers (`Lp-PLA2`),
+/// while rejecting commentary/prose, conversion formulas, and interpretation cutoff sub-tables.
+priv fn try_parse_headed_table_rows(
+    lines: [str],
+    hdr_idx: u64,
+    profile: VendorProfile,
+) -> Vec<RawMeasurement> fails { AppError } {
+    let aliases: Vec<(str, str)> = str_map_pairs(profile.aliases)
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+    let out: Vec<RawMeasurement> = []
+
+    for idx in (hdr_idx + 1u64)..lines.len() {
+        let t: str = lines[idx].trim()
+        if t.is_empty() || t.starts_with("#") || is_rule_line(t) { continue }
+        if try_append_ref_continuation(mut out, t, profile) { continue }
+        if t.contains(" = ") { continue }
+
+        let cols: Vec<str> = split_columns(t)
+        if cols.len() < 2u64 || cols[0u64].is_empty() { continue }
+        if header_role(cols[0u64]) is .Name { continue }
+        if cols[0u64].ends_with(":") || cols[0u64].ends_with("=") || cols[1u64] == "=" { continue }
+
+        let is_known: bool = resolve_marker_with(aliases.view_of(), cols[0u64]).is_some()
+        if !is_known && is_commentary_or_legend_name(cols[0u64]) { continue }
+
+        if parse_layout1_row(cols[0u64].clone(), cols.view_of(), profile, rw)? is .Some(rm) {
+            if !is_known && rm.comparator.is_some() && rm.unit.is_none() && rm.ref_range.is_none() && rm.flag.is_none() {
+                continue
+            }
+            out.push(rm)
+        }
+    }
+
+    out
+}
+
+/// Validates that `name_toks` do not swallow unit/flag/numeric tokens into a prefix-matched marker name,
+/// returning the shortest prefix token length that resolves to `spec`.
+priv fn clean_marker_base_len_with(
+    spec: MarkerSpec,
+    cand_name: str,
+    name_toks: [str],
+    profile: VendorProfile,
+) -> Option<u64> {
+    let mlen: u64 = name_toks.len()
+    if mlen == 0u64 { return .None }
+    let aliases: Vec<(str, str)> = str_map_pairs(profile.aliases)
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let key: str = normalize_key(cand_name)
+    let is_profile_exact: bool = for (ak, tid) in aliases {
+        if normalize_key(ak) == key && tid == spec.id { break true }
+    } else {
+        false
+    }
+    let is_exact: bool = !key.is_empty() && (
+        is_profile_exact ||
+        normalize_key(spec.id) == key || normalize_key(spec.name) == key ||
+        for alias in spec.aliases { if normalize_key(alias) == key { break true } } else { false }
+    )
+    let base_len: u64 = for p_len in 1u64..mlen {
+        let sub_parts: Vec<str> = []
+        for s_idx in 0u64..p_len { sub_parts.push(name_toks[s_idx].clone()) }
+        if resolve_marker_with(aliases.view_of(), std.text.join(sub_parts, " ")) is .Some(sub) && sub.id == spec.id {
+            break p_len
+        }
+    } else {
+        mlen
+    }
+    if !is_exact {
+        for u_idx in 1u64..mlen {
+            if looks_like_unit_token_with(rewrites.view_of(), name_toks[u_idx]) { return .None }
+        }
+        for t_idx in base_len..mlen {
+            let tok: str = name_toks[t_idx].clone()
+            let (rlo, rhi, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(tok, profile)
+            if !normalize_flag(tok).is_empty() ||
+               (try parse_value_unit_flag_comp(tok, profile.decimal_style, rewrites.view_of())).is_ok() ||
+               rlo.is_some() || rhi.is_some() {
+                return .None
+            }
+        }
+    }
+    .Some(base_len)
+}
+
+priv fn try_parse_layout2_tail_ir(
+    spec: MarkerSpec,
+    tail_tokens: [str],
+    profile: VendorProfile,
+) -> Option<RawMeasurement> fails { AppError } {
+    if tail_tokens.is_empty() { return .None }
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+
+    let pre_flag: str = ""
+    let val_pos: u64 = 0u64
+    let t0: str = tail_tokens[0u64].trim()
+    let cand_pf: str = if t0 == "A" || t0 == "^" {
+        "H"
+    } else if t0 == "V" || t0 == "v" {
+        "L"
+    } else {
+        normalize_flag(t0)
+    }
+    if !cand_pf.is_empty() && tail_tokens.len() >= 2u64 &&
+       (try parse_value_unit_flag_comp(t0, profile.decimal_style, rw)).is_err() {
+        let next_is_val: bool = (try parse_value_unit_flag_comp(tail_tokens[1u64], profile.decimal_style, rw)).is_ok() ||
+            (is_bare_comparator_cell(tail_tokens[1u64]) && tail_tokens.len() >= 3u64 &&
+             (try parse_value_unit_flag_comp("${tail_tokens[1u64]}${tail_tokens[2u64]}", profile.decimal_style, rw)).is_ok())
+        if next_is_val {
+            pre_flag = cand_pf
+            val_pos = 1u64
+        }
+    }
+
+    let val_tok: str = tail_tokens[val_pos].clone()
+    let post_val_start: u64 = val_pos + 1u64
+    if is_bare_comparator_cell(val_tok) && post_val_start < tail_tokens.len() {
+        val_tok = "${val_tok.trim()}${tail_tokens[post_val_start].trim()}"
+        post_val_start += 1u64
+    }
+    let .Some(vuf) = (try parse_value_unit_flag_comp(val_tok, profile.decimal_style, rw)).ok() else {
+        return .None
+    }
+    let (val, comp, unit0, flag0): (f64, Option<str>, str, str) = vuf
+
+    // Reject bare reference-range legend lines (e.g. "Ferritin 30 - 400 ng/mL")
+    if (post_val_start + 1u64) < tail_tokens.len() {
+        let conn: str = tail_tokens[post_val_start].trim()
+        let ck: str = normalize_key(conn)
+        if (conn == "-" || conn == "\u{2013}" || conn == "\u{2014}" || ck == "to" || ck == "bis") &&
+           parse_ref_bound_with_unit_opts(tail_tokens[post_val_start + 1u64], true, profile.decimal_style, rw).is_some() {
+            return .None
+        }
+    }
+
+    let raw_after_val: Vec<str> = []
+    if !unit0.is_empty() { raw_after_val.push(unit0) }
+    for r_idx in post_val_start..tail_tokens.len() { raw_after_val.push(tail_tokens[r_idx].clone()) }
+
+    let unit_str: str = ""
+    let flag_str: str = if !pre_flag.is_empty() { pre_flag } else { flag0 }
+    let rest_parts: Vec<str> = []
+    for tok in rejoin_split_slash_units_with(rw, raw_after_val.view_of()) {
+        let tf: str = normalize_flag(tok)
+        if !tf.is_empty() && flag_str.is_empty() {
+            flag_str = tf
+        } else if is_ignorable_flag_marker(tok) {
+            continue
+        } else if is_known_unit_token_with(rw, tok) || looks_like_unit_token_with(rw, tok) {
+            unit_str = set_or_check_unit_with(rw, spec.name, unit_str, tok)?
+        } else {
+            rest_parts.push(tok.clone())
+        }
+    }
+
+    while !rest_parts.is_empty() && is_ignorable_cell_meta(rest_parts[rest_parts.len() - 1u64]) {
+        rest_parts = rest_parts.slice(0u64, rest_parts.len() - 1u64)
+    }
+
+    let ref_range_str: str = ""
+    if !rest_parts.is_empty() {
+        let joined: str = std.text.join(rest_parts, " ")
+        let (lo0, hi0, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(joined, profile)
+        if lo0.is_some() || hi0.is_some() {
+            ref_range_str = joined
+        } else if rest_parts.len() == 1u64 && unit_str.is_empty() &&
+                  parse_clinical_f64_with_style(rest_parts[0u64], profile.decimal_style).is_none() {
+            unit_str = rest_parts[0u64].clone()
+        } else if rest_parts.len() >= 2u64 && unit_str.is_empty() {
+            let tail1: str = std.text.join(rest_parts.slice(1u64, rest_parts.len()), " ")
+            let (lo1, hi1, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(tail1, profile)
+            let last_tok: str = rest_parts[rest_parts.len() - 1u64].clone()
+            let head2: str = std.text.join(rest_parts.slice(0u64, rest_parts.len() - 1u64), " ")
+            let (lo2, hi2, _, _): (Option<f64>, Option<f64>, str, str) = parse_ref_range_with_profile(head2, profile)
+            if (lo1.is_some() || hi1.is_some()) && parse_clinical_f64_with_style(rest_parts[0u64], profile.decimal_style).is_none() {
+                unit_str = rest_parts[0u64].clone()
+                ref_range_str = tail1
+            } else if (lo2.is_some() || hi2.is_some()) && parse_clinical_f64_with_style(last_tok, profile.decimal_style).is_none() {
+                unit_str = last_tok
+                ref_range_str = head2
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+
+    .Some(RawMeasurement {
+        name: spec.name.clone(),
+        value: .Some(val),
+        comparator: comp,
+        unit: if unit_str.is_empty() { .None } else { .Some(unit_str) },
+        ref_range: if ref_range_str.is_empty() { .None } else { .Some(ref_range_str) },
+        flag: if flag_str.is_empty() { .None } else { .Some(flag_str) },
+    })
+}
+
+/// Parses free-form lab report text (Layout 1 multi-space/tab columns, Layout 2a colon lines,
+/// Layout 2b single-space lines, plus wrapped `Reference Range:` lines) into `RawMeasurement`s.
+priv fn parse_freeform_text_rows(
+    lines: [str],
+    profile: VendorProfile,
+) -> Vec<RawMeasurement> fails { AppError } {
+    let aliases: Vec<(str, str)> = str_map_pairs(profile.aliases)
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+    let items: Vec<RawMeasurement> = []
+    let seen_markers: Set<str> = Set.new()
+
+    for raw_line in lines {
+        let line: str = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || is_rule_line(line) { continue }
+        if try_append_ref_continuation(mut items, line, profile) { continue }
+
+        // Layout 1: multi-space or tab-aligned columns
+        let cols: Vec<str> = split_columns(line)
+        if cols.len() >= 2u64 {
+            if resolve_marker_with(aliases.view_of(), cols[0u64]) is .Some(spec) &&
+               clean_marker_base_len_with(spec, cols[0u64], tokenize_single_spaces(cols[0u64]).view_of(), profile).is_some() {
+                if parse_layout1_row(spec.name, cols.view_of(), profile, rw)? is .Some(rm) &&
+                   !seen_markers.contains(spec.id) {
+                    seen_markers.insert(spec.id.clone())
+                    items.push(rm)
+                    continue
+                }
+            }
+        }
+
+        // Layout 2a: explicit colon boundary (`Apolipoprotein B 100: <60 mg/dL`)
+        let colon_pos_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_pos_opt is .Some(cpos) && cpos > 0u64 {
+            let is_ratio_colon: bool = std.text.is_ascii_alpha(line.byte(cpos - 1u64)) &&
+                (cpos + 1u64) < line.len() && std.text.is_ascii_alpha(line.byte(cpos + 1u64))
+            if !is_ratio_colon {
+                let before_colon: str = line[0u64..cpos].trim()
+                let after_colon: str = line[cpos + 1u64..line.len()].trim()
+                if resolve_marker_with(aliases.view_of(), before_colon) is .Some(cspec) &&
+                   !seen_markers.contains(cspec.id) &&
+                   clean_marker_base_len_with(cspec, before_colon, tokenize_single_spaces(before_colon).view_of(), profile).is_some() {
+                    if try_parse_layout2_tail_ir(cspec, tokenize_single_spaces(after_colon).view_of(), profile)? is .Some(meas) {
+                        seen_markers.insert(cspec.id.clone())
+                        items.push(meas)
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Layout 2b: single-space lines (`LDL-C 140 mg/dL <100`, `Glucose H 90 mg/dL 65-99`)
+        let tokens: Vec<str> = tokenize_single_spaces(line)
+        let matched_len: u64 = if tokens.len() > 7u64 { 6u64 } else if tokens.len() >= 2u64 { tokens.len() - 1u64 } else { 0u64 }
+        while matched_len >= 1u64 {
+            let cand_parts: Vec<str> = tokens.slice(0u64, matched_len)
+            let cand_name: str = std.text.join(cand_parts, " ")
+            if resolve_marker_with(aliases.view_of(), cand_name) is .Some(spec) && !seen_markers.contains(spec.id) {
+                if clean_marker_base_len_with(spec, cand_name, cand_parts.view_of(), profile) is .Some(base_len) {
+                    let next_t: str = tokens[matched_len].trim()
+                    let next_ineq: bool = next_t.starts_with("<") || next_t.starts_with(">") || next_t.starts_with("=") ||
+                        next_t.starts_with("\u{2264}") || next_t.starts_with("\u{2265}")
+                    if !(base_len < matched_len && parse_clinical_f64_with_style(tokens[matched_len - 1u64], profile.decimal_style).is_some() && next_ineq) {
+                        if try_parse_layout2_tail_ir(spec, tokens.slice(matched_len, tokens.len()).view_of(), profile)? is .Some(meas) {
+                            seen_markers.insert(spec.id.clone())
+                            items.push(meas)
+                            break
+                        }
+                    }
+                }
+            }
+            matched_len -= 1u64
+        }
+    }
+
+    items
+}
+
+/// Parses a text/PDF `DocumentIr` into a Canonical IR `RawReport`,
+/// automatically routing multi-date cumulative headers (`>=2` date columns) into separate `RawDraw`s,
+/// headed vendor tables (Quest/Synlab/LabCorp with wrapped continuation lines, qualitative & custom markers),
+/// and free-form Layout 1/2 reports.
+priv fn parse_text_document_report(
+    doc: DocumentIr,
+    profile: VendorProfile,
+    opts: IngestOptions,
+) -> RawReport fails { AppError } {
+    if try_parse_cumulative_report(doc, profile, opts)? is .Some(cum_rep) {
+        return cum_rep
+    }
+
+    let draw_date: str = if opts.default_date is .Some(dd) {
+        validate_date_with_order(dd, profile.date_order)?
+    } else if scan_header_date_with_profile(doc.plain_text, profile) is .Some(found_date) {
+        found_date
+    } else {
+        fail AppError { message: "could not detect collection date in text/PDF report (pass --date YYYY-MM-DD)" }
+    }
+
+    let lines: Vec<str> = doc.plain_text.lines()
+    let items: Vec<RawMeasurement> = []
+
+    if find_table_header(lines.view_of(), profile.date_order) is .Some(hdr_idx) {
+        items = try_parse_headed_table_rows(lines.view_of(), hdr_idx, profile)?
+    }
+    if items.is_empty() {
+        items = parse_freeform_text_rows(lines.view_of(), profile)?
+    }
+    if items.is_empty() {
+        fail AppError {
+            message: "no recognizable biomarkers found in text output (ensure biomarker names and values appear on the same line, or use CSV/JSON)",
+        }
+    }
+
+    let ext: str = if doc.extractor.trim().is_empty() { "text" } else { doc.extractor.trim() }
+    RawReport {
+        extractor: .Some(ext),
+        warnings: [],
+        draws: [RawDraw {
+            date: draw_date,
+            lab: .None,
+            fasted: scan_header_fasted(doc.plain_text),
+            specimen: scan_header_specimen(doc.plain_text),
+            locale_date_order: .Some(profile.date_order),
+            locale_decimal: .Some(profile.decimal_style),
+            measurements: items,
+        }],
+    }
+}

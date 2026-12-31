@@ -1,0 +1,336 @@
+/// Data-only JSON vendor locale & alias profiles (ZERO layout/regex DSL).
+/// Bundled profiles (`quest_us`, `synlab_de`, `labcorp_us`, `generic`) plus runtime discovery from
+/// `$BLOODWORK_PROFILES_DIR` or `~/.config/bloodwork/profiles/*.json`.
+namespace bloodwork
+
+@derive(std.Json, Eq)
+pub struct VendorProfile {
+    pub id: str
+    pub display_name: str = ""
+    pub lab_name: str = ""
+    pub detect_contains: Vec<str> = []
+    pub detect_exclude: Vec<str> = []
+    pub date_order: DateOrder = .Auto
+    pub decimal_style: DecimalStyle = .Auto
+    pub ocr_languages: Vec<str> = []
+    pub date_keywords: Vec<str> = []
+    pub dob_keywords: Vec<str> = []
+    pub range_connectors: Vec<str> = []
+    pub aliases: Map<str, str> = Map.new()
+    pub unit_rewrites: Map<str, str> = Map.new()
+}
+
+priv fn universal_dob_keywords() -> Vec<str> {
+    [
+        "dob",
+        "date of birth",
+        "birth",
+        "geburtsdatum",
+        "geburt",
+        "geb.",
+        "geb:",
+        " geb ",
+        "date de naissance",
+    ]
+}
+
+/// Always unions universal multilingual DOB tokens with `profile.dob_keywords` so forcing
+/// `--profile quest_us` onto a German/French report can NEVER leak `Geburtsdatum` or `Date de naissance`.
+priv fn effective_dob_keywords(profile: VendorProfile) -> Vec<str> {
+    let out: Vec<str> = universal_dob_keywords()
+    for kw in profile.dob_keywords {
+        let low: str = std.text.ascii_lower_str(kw)
+        if !low.is_empty() { out.push(low) }
+    }
+    out
+}
+
+/// Always unions built-in English/German collection-date tokens with `profile.date_keywords`.
+priv fn effective_date_keywords(profile: VendorProfile) -> Vec<str> {
+    let out: Vec<str> = [
+        "date collected", "collection date", "collection", "collected", "draw date", "date drawn", "drawn",
+        "entnahmedatum", "abnahmedatum", "entnahme", "abnahme",
+    ]
+    for kw in profile.date_keywords {
+        let low: str = std.text.ascii_lower_str(kw.trim())
+        if !low.is_empty() { out.push(low) }
+    }
+    out
+}
+
+priv fn quest_us_profile() -> VendorProfile {
+    let aliases: Map<str, str> = Map.new()
+    aliases.insert("hbalc", "hba1c")
+    aliases.insert("ldl chol calc nih", "ldl")
+    aliases.insert("ldl chol calc", "ldl")
+    aliases.insert("c reactive protein cardiac", "hscrp")
+    aliases.insert("vitamin d 25 hydroxy", "vit_d")
+
+    VendorProfile {
+        id: "quest_us",
+        display_name: "Quest Diagnostics (US)",
+        lab_name: "Quest Diagnostics",
+        detect_contains: ["quest diagnostics", "specimen id: qd-"],
+        detect_exclude: ["synlab", "labcorp"],
+        date_order: .Mdy,
+        decimal_style: .Dot,
+        ocr_languages: ["en-US"],
+        aliases,
+    }
+}
+
+priv fn synlab_de_profile() -> VendorProfile {
+    let aliases: Map<str, str> = Map.new()
+    // Synlab/German OCR marker aliases isolated from canonical markers.blood
+    aliases.insert("apolipoprotein b 10j", "apob")
+    aliases.insert("apolipoprotein a 1 10j", "apoa1")
+    aliases.insert("ldl chol homogen", "ldl")
+    aliases.insert("glukose nf", "glucose")
+    aliases.insert("glukose nf nue", "glucose")
+    aliases.insert("glukose nf nuechtern", "glucose")
+    aliases.insert("hbaic", "hba1c")
+    aliases.insert("hbaic ifcc", "hba1c")
+    aliases.insert("hbaic ngsp", "hba1c")
+    aliases.insert("kreatinin jaffe", "creatinine")
+    aliases.insert("egfr mdrd kurz", "egfr")
+    aliases.insert("egfr mdrd", "egfr")
+    aliases.insert("c reakt protein hs", "hscrp")
+    aliases.insert("homocystein nf", "homocysteine")
+    aliases.insert("ft4 fr thyroxin", "free_t4")
+    aliases.insert("ft3 fr trijodthyr", "free_t3")
+    aliases.insert("bnp nt propeptid", "nt_probnp")
+    aliases.insert("ery verteilbreite", "rdw")
+    aliases.insert("ery verteilbreite rdw", "rdw")
+    aliases.insert("omega 3 lndex ery", "omega3_index")
+    aliases.insert("omega 3 lndex", "omega3_index")
+    aliases.insert("psa abbott alinity", "psa")
+
+    let rewrites: Map<str, str> = Map.new()
+    // Vision/Synlab OCR unit rewrites isolated from canonical markers.blood
+    rewrites.insert("x103/gl", "10^3/ul")
+    rewrites.insert("x103/ijl", "10^3/ul")
+    rewrites.insert("x103/iji", "10^3/ul")
+    rewrites.insert("x106/gl", "10^6/ul")
+    rewrites.insert("x106/ijl", "10^6/ul")
+    rewrites.insert("x106/iji", "10^6/ul")
+    rewrites.insert("/gl", "/ul")
+    rewrites.insert("/ijl", "/ul")
+    rewrites.insert("/pl", "/ul")
+    rewrites.insert("fpl", "/ul")
+    rewrites.insert("lul", "/ul")
+    rewrites.insert("f9/i", "ng/ml")
+    rewrites.insert("pu/ml", "uiu/ml")
+    rewrites.insert("pg/l", "ng/ml")
+    rewrites.insert("pg/i", "ng/ml")
+    rewrites.insert("mlu/ml", "u/l")
+    rewrites.insert("mlu/l", "miu/l")
+    rewrites.insert("mlu/1", "miu/l")
+    rewrites.insert("m/u/", "miu/l")
+    rewrites.insert("m/u/l", "miu/l")
+    rewrites.insert("mmol/molhb", "mmol/mol")
+    rewrites.insert("ml/min/1.7 3 m2", "ml/min/1.73m2")
+
+    VendorProfile {
+        id: "synlab_de",
+        display_name: "SYNLAB Germany (DE/SI)",
+        lab_name: "SYNLAB",
+        detect_contains: ["synlab", "entnahmedatum", "laborbefund", "laborbericht"],
+        detect_exclude: ["quest diagnostics", "labcorp"],
+        date_order: .Dmy,
+        decimal_style: .Comma,
+        ocr_languages: ["de-DE", "en-US"],
+        aliases,
+        unit_rewrites: rewrites,
+    }
+}
+
+priv fn labcorp_us_profile() -> VendorProfile {
+    let aliases: Map<str, str> = Map.new()
+    aliases.insert("c reactive protein cardiac", "hscrp")
+    aliases.insert("vitamin d 25 hydroxy", "vit_d")
+
+    VendorProfile {
+        id: "labcorp_us",
+        display_name: "LabCorp (US)",
+        lab_name: "LabCorp",
+        detect_contains: ["labcorp", "laboratory corporation of america", "specimen: lc-"],
+        detect_exclude: ["quest diagnostics", "synlab"],
+        date_order: .Mdy,
+        decimal_style: .Dot,
+        ocr_languages: ["en-US"],
+        aliases,
+    }
+}
+
+priv fn generic_profile() -> VendorProfile {
+    VendorProfile { id: "generic", display_name: "Generic (Auto-Locale)", ocr_languages: ["en-US", "de-DE"] }
+}
+
+priv fn bundled_profiles() -> Vec<VendorProfile> {
+    [quest_us_profile(), synlab_de_profile(), labcorp_us_profile(), generic_profile()]
+}
+
+/// Flattens a profile `aliases` / `unit_rewrites` map into `(key, value)` pairs.
+priv fn str_map_pairs(m: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in m.keys_view() {
+        if m.lookup(k) is .Some(v) { out.push((k.clone(), v)) }
+    }
+    out
+}
+
+priv fn profile_ocr_languages_csv(profile: VendorProfile) -> str {
+    if profile.ocr_languages.is_empty() {
+        return "en-US,de-DE"
+    }
+    std.text.join(profile.ocr_languages, ",")
+}
+
+priv fn validate_profile(profile: VendorProfile) fails { AppError } {
+    if profile.id.trim().is_empty() {
+        fail AppError { message: "vendor profile is missing a non-empty 'id' field" }
+    }
+    for k in profile.aliases.keys_view() {
+        if k.trim().is_empty() {
+            fail AppError { message: "profile '${profile.id}' contains an empty marker alias key" }
+        }
+        if profile.aliases.get_view(k) is .Some(target_id) {
+            if find_marker_by_id(target_id).is_none() {
+                fail AppError { message: "profile '${profile.id}' alias '$k' points to unknown canonical marker_id '$target_id'" }
+            }
+        }
+    }
+    for uk in profile.unit_rewrites.keys_view() {
+        if uk.trim().is_empty() {
+            fail AppError { message: "profile '${profile.id}' contains an empty unit_rewrites key" }
+        }
+        if profile.unit_rewrites.get_view(uk) is .Some(target_u) && target_u.trim().is_empty() {
+            fail AppError { message: "profile '${profile.id}' unit rewrite '$uk' has an empty target unit" }
+        }
+    }
+}
+
+priv fn decode_profile_json(body: str, origin: str) -> VendorProfile fails { AppError } {
+    let prof: VendorProfile = try {
+        std.json.decode<VendorProfile>(body)?
+    } catch {
+        e => fail AppError { message: "invalid vendor profile JSON in '$origin': ${std.text.show(e)}" }
+    }
+    validate_profile(prof)?
+    prof
+}
+
+priv fn load_profile_file(path: str) -> VendorProfile needs { std.sys.Fs } fails { AppError } {
+    let body: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: "failed reading profile '$path' ($p): ${std.text.show(kind)}" }
+        std.Malformed { .. } => fail AppError { message: "profile '$path' is not valid UTF-8" }
+    }
+    decode_profile_json(body, path)?
+}
+
+priv fn resolve_profiles_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODWORK_PROFILES_DIR") is .Some(dir) && !dir.trim().is_empty() {
+        return .Some(dir.trim())
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return .Some(std.path.join(home, ".config/bloodwork/profiles"))
+    }
+    .None
+}
+
+/// Loads user JSON profiles from `$BLOODWORK_PROFILES_DIR` or `~/.config/bloodwork/profiles/*.json`,
+/// merging them ahead of bundled profiles (matching `id` overrides bundled).
+priv fn load_all_profiles() -> Vec<VendorProfile> needs { std.sys.Env, std.sys.Fs } {
+    let loaded: Vec<VendorProfile> = []
+    let seen_ids: Set<str> = Set.new()
+
+    if resolve_profiles_dir() is .Some(dir) {
+        if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+            for ent in entries {
+                let fname: str = ent.name.clone()
+                if !fname.ends_with(".json") { continue }
+                let full_path: str = std.path.join(dir, fname)
+                if (try load_profile_file(full_path)).ok() is .Some(prof) {
+                    let pid: str = normalize_key(prof.id)
+                    if !seen_ids.contains(pid) {
+                        seen_ids.insert(pid)
+                        loaded.push(prof)
+                    }
+                }
+            }
+        }
+    }
+
+    for bp in bundled_profiles() {
+        let bid: str = normalize_key(bp.id)
+        if !seen_ids.contains(bid) {
+            seen_ids.insert(bid)
+            loaded.push(bp.clone())
+        }
+    }
+    loaded
+}
+
+priv fn find_profile_by_id(profiles: [VendorProfile], query_id: str) -> Option<VendorProfile> {
+    let q: str = normalize_key(query_id)
+    for p in profiles {
+        if normalize_key(p.id) == q {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn detect_profile(profiles: [VendorProfile], text: str, lab_hint: str) -> VendorProfile {
+    let hay: str = std.text.ascii_lower_str("$lab_hint\n$text")
+    for p in profiles {
+        if p.detect_contains.is_empty() { continue }
+        let excluded: bool = for ex in p.detect_exclude {
+            let ex_low: str = std.text.ascii_lower_str(ex.trim())
+            if !ex_low.is_empty() && hay.contains(ex_low) { break true }
+        } else {
+            false
+        }
+        if excluded { continue }
+        for needle in p.detect_contains {
+            let nl: str = std.text.ascii_lower_str(needle.trim())
+            if !nl.is_empty() && hay.contains(nl) {
+                return p.clone()
+            }
+        }
+    }
+    generic_profile()
+}
+
+priv fn select_profile(
+    profiles: [VendorProfile],
+    explicit_id: Option<str>,
+    text: str,
+    lab_hint: str,
+) -> VendorProfile fails { AppError } {
+    if explicit_id is .Some(pid) && !pid.trim().is_empty() {
+        match find_profile_by_id(profiles, pid) {
+            .Some(p) => return p
+            .None => fail AppError {
+                message: "unknown vendor profile '$pid' (bundled: quest_us, synlab_de, labcorp_us, generic; or pass a .json path)",
+            }
+        }
+    }
+    detect_profile(profiles, text, lab_hint)
+}
+
+priv fn render_profiles_list(profiles: [VendorProfile]) -> str {
+    let out: str = "Available Vendor Profiles (${profiles.len()}):\n\n"
+    out.push("ID             | Name                        | Date  | Decimal | OCR Langs    | Aliases | Unit Rewrites\n")
+    out.push("---------------+-----------------------------+-------+---------+--------------+---------+--------------\n")
+    for p in profiles {
+        let dname: str = if p.display_name.is_empty() { p.lab_name.clone() } else { p.display_name.clone() }
+        let langs: str = profile_ocr_languages_csv(p)
+        let d_ord: str = std.json.encode(p.date_order).replace("\"", "")
+        let dec_st: str = std.json.encode(p.decimal_style).replace("\"", "")
+        out.push("${pad_right(p.id, 14u64)} | ${pad_right(dname, 27u64)} | ${pad_right(d_ord, 5u64)} | ${pad_right(dec_st, 7u64)} | ${pad_right(langs, 12u64)} | ${pad_right("${p.aliases.len()}", 7u64)} | ${p.unit_rewrites.len()}\n")
+    }
+    out
+}

@@ -8,6 +8,7 @@ pub enum CliAction {
     Markers { panel_filter: Option<Panel> }
     Text { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
     Inspect { file_path: str, ocr_langs: Option<str>, force_ocr: bool }
+    Profiles { validate_path: Option<str> }
     Ingest { file_path: str, opts: IngestOptions, dry_run: bool, db_path: str }
     Pack { opts: PackOptions, last_draws: Option<u64>, since_date: Option<str>, db_path: str }
     Stats {
@@ -29,42 +30,45 @@ Usage:
   bloodwork [--db-path <FILE>] <command> [options]
 
 Commands:
-  ingest <FILE|->      Ingest lab results from CSV, TSV, JSON, plain text, or PDF
-  inspect <FILE>       Emit 2D spatial DocumentIr JSON for a PDF or text report
-  text <FILE>          Extract row-aligned text from a PDF (PDFKit native text first, OCR fallback)
-  pack                 Emit token-dense longitudinal context for piping to a local LLM
-  stats [MARKER]       Show longitudinal summary (or full draw-by-draw history for MARKER)
-  draws                List stored blood draws in SQLite
-  convert <M> <V> [U]  Convert biomarker M value V from unit U between US Conventional and SI
-  markers              List built-in canonical biomarkers, units, and reference/optimal ranges
+  ingest <FILE|->              Ingest lab results from CSV, TSV, JSON, plain text, or PDF
+  inspect <FILE>               Emit 2D spatial DocumentIr JSON for a PDF or text report
+  text <FILE>                  Extract row-aligned text from a PDF (PDFKit native text first, OCR fallback)
+  profiles [list|validate F]   List available vendor profiles or validate a profile JSON file
+  pack                         Emit token-dense longitudinal context for piping to a local LLM
+  stats [MARKER]               Show longitudinal summary (or full draw-by-draw history for MARKER)
+  draws                        List stored blood draws in SQLite
+  convert <M> <V> [U]          Convert biomarker M value V from unit U between US Conventional and SI
+  markers                      List built-in canonical biomarkers, units, and reference/optimal ranges
 
 Ingest options:
-  -d, --date <YYYY-MM-DD>   Collection date (optional if present in CSV/JSON/report header)
-  -l, --lab <NAME>          Lab/vendor name (default: Lab)
-  -f, --format <FMT>        auto | csv | tsv | json | text | pdf (default: auto)
-      --ocr-lang <LANGS>    Comma-separated BCP-47 Vision OCR languages (e.g. 'de-DE,en-US')
-      --fasted              Mark draw as fasted (default)
-      --unfasted            Mark draw as non-fasted
-      --notes <TEXT>        Attach note to draw
-      --dry-run             Parse, validate, and preview conversions without writing to SQLite
-      --allow-suspect       Allow values outside physiological sanity bounds
+  -d, --date <YYYY-MM-DD>      Collection date (optional if present in CSV/JSON/report header)
+  -l, --lab <NAME>             Lab/vendor name (default: detected profile lab or 'Lab')
+  -f, --format <FMT>           auto | csv | tsv | json | text | pdf (default: auto)
+      --profile <ID|FILE.json> Vendor locale/alias profile (quest_us, synlab_de, labcorp_us, generic, or .json)
+      --ocr-lang <LANGS>       Comma-separated BCP-47 Vision OCR languages (e.g. 'de-DE,en-US')
+      --fasted                 Mark draw as fasted (default)
+      --unfasted               Mark draw as non-fasted
+      --notes <TEXT>           Attach note to draw
+      --dry-run                Parse, validate, and preview conversions without writing to SQLite
+      --allow-suspect          Allow values outside physiological sanity bounds
 
 Inspect & Text options:
-      --ocr-lang <LANGS>    Comma-separated BCP-47 Vision OCR languages (default: 'en-US,de-DE')
-      --force-ocr           Force 300-DPI Apple Vision OCR even if selectable PDF text exists
+      --ocr-lang <LANGS>       Comma-separated BCP-47 Vision OCR languages (default: 'en-US,de-DE')
+      --force-ocr              Force 300-DPI Apple Vision OCR even if selectable PDF text exists
 
 Pack & Stats options:
-  -u, --units <us|si>       Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
-  -n, --last <N>            Include last N draws (default: 5 for pack, all for stats; 0 = all)
-      --since <YYYY-MM-DD>  Filter draws on or after date
-  -p, --panel <NAME>        Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
-      --flagged-only        Only include out-of-range, suboptimal, trending, or personal-outlier rows
-      --tsv                 Emit compact TSV instead of Markdown tables (for 'pack')
-      --prompt <QUESTION>   Wrap output in <bloodwork_context> tags and append QUESTION for direct LLM piping
+  -u, --units <us|si>          Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
+  -n, --last <N>               Include last N draws (default: 5 for pack, all for stats; 0 = all)
+      --since <YYYY-MM-DD>     Filter draws on or after date
+  -p, --panel <NAME>           Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
+      --flagged-only           Only include out-of-range, suboptimal, trending, or personal-outlier rows
+      --tsv                    Emit compact TSV instead of Markdown tables (for 'pack')
+      --prompt <QUESTION>      Wrap output in <bloodwork_context> tags and append QUESTION for direct LLM piping
 
 Environment:
-  BLOODWORK_DB              Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
-  BLOODWORK_PDF_CMD         Optional custom PDF extractor before PDFKit / pdftotext / blood-pdf / darkline
+  BLOODWORK_DB                 Default SQLite path (fallback: ~/.local/share/bloodwork/bloodwork.sqlite)
+  BLOODWORK_PROFILES_DIR       Directory of custom *.json vendor profiles (fallback: ~/.config/bloodwork/profiles)
+  BLOODWORK_PDF_CMD            Optional custom PDF extractor before PDFKit / pdftotext / blood-pdf / darkline
 "
 }
 
@@ -145,13 +149,13 @@ priv fn parse_ingest_action(args: [str], db_path: str) -> CliAction fails { AppE
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-h" || a == "--help" { return .Help }
-        else if a == "-d" || a == "--date" { opts.default_date = .Some(require_flag_val(args, i, a)?); i += 1u64 }
-        else if a == "-l" || a == "--lab" { opts.default_lab = require_flag_val(args, i, a)?; i += 1u64 }
+        if a == "-d" || a == "--date" { opts.default_date = .Some(require_flag_val(args, i, a)?); i += 1u64 }
+        else if a == "-l" || a == "--lab" { opts.default_lab = require_flag_val(args, i, a)?; opts.lab_explicit = true; i += 1u64 }
         else if a == "-f" || a == "--format" { opts.format = parse_format_name(require_flag_val(args, i, a)?)?; i += 1u64 }
+        else if a == "--profile" { opts.profile_id = .Some(require_flag_val(args, i, a)?); i += 1u64 }
         else if a == "--ocr-lang" { opts.ocr_langs = .Some(require_flag_val(args, i, a)?); i += 1u64 }
-        else if a == "--fasted" { opts.fasted = true }
-        else if a == "--unfasted" { opts.fasted = false }
+        else if a == "--fasted" { opts.fasted = true; opts.fasted_explicit = true }
+        else if a == "--unfasted" { opts.fasted = false; opts.fasted_explicit = true }
         else if a == "--notes" { opts.notes = require_flag_val(args, i, a)?; i += 1u64 }
         else if a == "--dry-run" { dry_run = true }
         else if a == "--allow-suspect" { opts.allow_suspect = true }
@@ -196,6 +200,25 @@ priv fn parse_inspect_or_text_action(args: [str], is_inspect: bool) -> CliAction
     }
 }
 
+priv fn parse_profiles_action(args: [str]) -> CliAction fails { AppError } {
+    if args.is_empty() || args[0u64] == "list" {
+        if args.len() > 1u64 {
+            fail AppError { message: "unexpected extra argument '${args[1u64]}' for 'profiles list'" }
+        }
+        return .Profiles { validate_path: .None }
+    }
+    if args[0u64] == "validate" {
+        if args.len() < 2u64 {
+            fail AppError { message: "missing profile JSON path (usage: bloodwork profiles validate <FILE.json>)" }
+        }
+        if args.len() > 2u64 {
+            fail AppError { message: "unexpected extra argument '${args[2u64]}' for 'profiles validate'" }
+        }
+        return .Profiles { validate_path: .Some(args[1u64].clone()) }
+    }
+    fail AppError { message: "unknown profiles subcommand '${args[0u64]}' (expected 'list' or 'validate <FILE.json>')" }
+}
+
 priv fn parse_pack_action(args: [str], db_path: str) -> CliAction fails { AppError } {
     let pack_opts: PackOptions = PackOptions {}
     let last_draws: Option<u64> = .Some(5u64)
@@ -204,8 +227,7 @@ priv fn parse_pack_action(args: [str], db_path: str) -> CliAction fails { AppErr
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-h" || a == "--help" { return .Help }
-        else if a == "-u" || a == "--units" { pack_opts.units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        if a == "-u" || a == "--units" { pack_opts.units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
         else if a == "-n" || a == "--last" { last_draws = parse_last_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
         else if a == "--since" { since_date = .Some(validate_iso_date(require_flag_val(args, i, a)?)?); i += 1u64 }
         else if a == "-p" || a == "--panel" { pack_opts.panel_filter = .Some(parse_panel_flag(require_flag_val(args, i, a)?)?); i += 1u64 }
@@ -229,8 +251,7 @@ priv fn parse_stats_action(args: [str], db_path: str) -> CliAction fails { AppEr
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-h" || a == "--help" { return .Help }
-        else if a == "-u" || a == "--units" { units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
+        if a == "-u" || a == "--units" { units = parse_units_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
         else if a == "-n" || a == "--last" { last_draws = parse_last_flag(require_flag_val(args, i, a)?)?; i += 1u64 }
         else if a == "--since" { since_date = .Some(validate_iso_date(require_flag_val(args, i, a)?)?); i += 1u64 }
         else if a == "-p" || a == "--panel" { panel_filter = .Some(parse_panel_flag(require_flag_val(args, i, a)?)?); i += 1u64 }
@@ -271,6 +292,12 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
 
     if subcmd == "ingest" {
         parse_ingest_action(rest, db_path)?
+    } else if subcmd == "inspect" {
+        parse_inspect_or_text_action(rest, true)?
+    } else if subcmd == "text" {
+        parse_inspect_or_text_action(rest, false)?
+    } else if subcmd == "profiles" {
+        parse_profiles_action(rest)?
     } else if subcmd == "pack" {
         parse_pack_action(rest, db_path)?
     } else if subcmd == "stats" {
@@ -283,10 +310,6 @@ priv fn parse_cli(args: [str]) -> CliAction needs { std.sys.Env } fails { AppErr
             if is_cli_flag_token(r) { fail AppError { message: "unknown convert option '$r'" } }
         }
         .Convert { args: rest_vec }
-    } else if subcmd == "inspect" {
-        parse_inspect_or_text_action(rest, true)?
-    } else if subcmd == "text" {
-        parse_inspect_or_text_action(rest, false)?
     } else if subcmd == "markers" {
         let panel_filter: Option<Panel> = .None
         let i: u64 = 0u64
@@ -365,8 +388,8 @@ priv fn exec_stats_db(
     flagged_only: bool,
     marker_query: Option<str>,
 ) -> str needs { sql.Db } fails { AppError } {
-    init_db()?
     if marker_query is .Some(q) {
+        init_db()?
         let target_id: str = match resolve_marker(q) {
             .Some(spec) => spec.id
             .None => if q.starts_with("custom.") { q.clone() } else { slugify_custom_id(q) }
@@ -389,16 +412,37 @@ priv fn exec_stats_db(
         return render_single_marker_detail(m, rows.view_of())
     }
 
-    let rows: Vec<StoredMeasurement> = load_measurements(since_date, last_draws)?
-    let filtered_empty: bool = rows.is_empty() && !list_draws()?.is_empty()
-    render_llm_pack(analyze_measurements(rows.view_of(), units), PackOptions {
+    exec_pack_db(PackOptions {
         units,
         format: .Markdown,
         panel_filter,
         flagged_only,
         prompt: .None,
-        filtered_empty,
-    })
+    }, last_draws, since_date)?
+}
+
+priv fn prepare_profiles_for_ingest(opts: IngestOptions) -> (Vec<VendorProfile>, IngestOptions) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let updated_opts: IngestOptions = opts.clone()
+    if opts.profile_id is .Some(spec_ref) && !spec_ref.trim().is_empty() {
+        let trimmed: str = spec_ref.trim()
+        let looks_like_file: bool = trimmed.ends_with(".json") || trimmed.contains("/") ||
+            ((try std.sys.Fs.exists(trimmed)).ok() ?? false)
+        if looks_like_file {
+            let custom_prof: VendorProfile = load_profile_file(trimmed)?
+            updated_opts.profile_id = .Some(custom_prof.id.clone())
+            return ([custom_prof], updated_opts)
+        }
+    }
+    (load_all_profiles(), updated_opts)
+}
+
+priv fn exec_ingest_pipeline(
+    file_path: str,
+    raw: [u8],
+    opts: IngestOptions,
+) -> IngestResult needs { MacPdfOcr, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
+    let (profiles, eff_opts): (Vec<VendorProfile>, IngestOptions) = prepare_profiles_for_ingest(opts)?
+    ingest_bytes_with_profiles(file_path, raw, eff_opts, profiles.view_of())?
 }
 
 pub fn main() -> u8 {
@@ -411,6 +455,18 @@ pub fn main() -> u8 {
                 .Help => { write_stdout(usage_text())?; return 0u8 }
                 .Convert { args: c_args } => { exec_convert(c_args.view_of())?; return 0u8 }
                 .Markers { panel_filter } => { write_stdout(render_markers_catalog(panel_filter))?; return 0u8 }
+                .Profiles { validate_path } => {
+                    if validate_path is .Some(p) {
+                        let prof: VendorProfile = load_profile_file(p)?
+                        let d_ord: str = std.json.encode(prof.date_order).replace("\"", "")
+                        let dec_st: str = std.json.encode(prof.decimal_style).replace("\"", "")
+                        write_stdout("Valid vendor profile '${prof.id}' (${prof.aliases.len()} alias(es), ${prof.unit_rewrites.len()} unit rewrite(s), date_order=$d_ord, decimal_style=$dec_st)\n")?
+                    } else {
+                        let profiles: Vec<VendorProfile> = load_all_profiles()
+                        write_stdout(render_profiles_list(profiles.view_of()))?
+                    }
+                    return 0u8
+                }
                 .Inspect { file_path, ocr_langs, force_ocr } => {
                     let raw: Vec<u8> = read_input_bytes(file_path)?
                     let langs: str = ocr_langs ?? "en-US,de-DE"
@@ -428,7 +484,7 @@ pub fn main() -> u8 {
                 }
                 .Ingest { file_path, opts, dry_run, db_path: p } => {
                     let raw: Vec<u8> = read_input_bytes(file_path)?
-                    let res: IngestResult = ingest_bytes(file_path, raw.view_of(), opts)?
+                    let res: IngestResult = exec_ingest_pipeline(file_path, raw.view_of(), opts)?
                     for w in res.warnings { std.sys.Stdio.eprintln("warning: $w") }
                     if dry_run {
                         write_stdout(render_dry_run_preview(res))?

@@ -1,0 +1,255 @@
+/// Stage 3 — Immutable Clinical Normalization Core.
+/// Every ingestion path (built-in text/PDF, CSV/TSV, JSON pipe, `--importer`) flows through
+/// `normalize_report`, enforcing profile alias/unit resolution, US canonical conversion,
+/// physiological sanity bounds, comparator-aware flag consistency, and nullable qualitative values.
+namespace bloodwork
+
+priv fn convert_ref_bound_to_us_with(
+    spec: MarkerSpec,
+    bound_opt: Option<f64>,
+    bound_unit: str,
+    effective_raw_unit: str,
+    unit_rewrites: [(str, str)],
+) -> Option<f64> fails { AppError } {
+    let .Some(v) = bound_opt else { return .None }
+    let u: str = if !bound_unit.trim().is_empty() { bound_unit.trim() } else { effective_raw_unit }
+    let norm_from: str = normalize_unit_with(unit_rewrites, u)
+    if !(spec.panel is .Custom) {
+        return .Some(convert_to_us(spec, v, norm_from)?)
+    }
+    .Some(convert_custom_compatible(v, norm_from, normalize_unit_with(unit_rewrites, effective_raw_unit)) ?? v)
+}
+
+priv fn infer_effective_raw_unit(
+    spec: MarkerSpec,
+    raw_unit: str,
+    raw_value: f64,
+    raw_ref_high: Option<f64>,
+) -> str {
+    let trimmed: str = raw_unit.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if (spec.id == "neutrophils" || spec.id == "lymphocytes") &&
+       raw_value >= 100.0 && raw_value <= 50000.0 &&
+       (raw_ref_high is .Some(rh) && rh >= 100.0) {
+        return "/uL"
+    }
+    if spec.id == "albumin" &&
+       raw_value >= 1000.0 && raw_value <= 8000.0 &&
+       (raw_ref_high is .Some(rh2) && rh2 >= 1000.0) {
+        return "mg/dL"
+    }
+    spec.us_unit.clone()
+}
+
+priv fn normalize_measurement(
+    rm: RawMeasurement,
+    profile: VendorProfile,
+    opts: IngestOptions,
+    mut warnings: Vec<str>,
+) -> NewMeasurement fails { AppError } {
+    let raw_name: str = raw_measurement_name(rm)
+    if raw_name.is_empty() {
+        fail AppError { message: "measurement is missing biomarker 'name' field" }
+    }
+
+    let aliases: Vec<(str, str)> = str_map_pairs(profile.aliases)
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+
+    let unit_in: str = (rm.unit ?? "").trim()
+    let flag_in: str = (rm.flag ?? "").trim()
+    let num_val_opt: Option<f64> = rm.value
+    let comp_raw: Option<str> = match rm.comparator {
+        .Some(c) if !c.trim().is_empty() => .Some(c.clone())
+        _ => match rm.raw_value {
+            .Some(rv) => extract_comparator_prefix(rv)
+            .None => .None
+        }
+    }
+
+    if num_val_opt.is_none() && rm.raw_value is .Some(rv) &&
+       (try parse_value_unit_flag_comp(rv, profile.decimal_style, rw)).ok() is .Some((pv, pc, pu, pf)) {
+        num_val_opt = .Some(pv)
+        if comp_raw.is_none() { comp_raw = pc }
+        if unit_in.is_empty() && !pu.is_empty() { unit_in = pu }
+        if flag_in.is_empty() && !pf.is_empty() { flag_in = pf }
+    }
+
+    let comp_opt: Option<str> = normalize_comparator(comp_raw)?
+    let text_val_opt: Option<str> = clean_opt_str(rm.text_value)
+    let ref_text_opt: Option<str> = clean_opt_str(rm.ref_range)
+    let norm_flag: str = normalize_flag(flag_in)
+    let spec: MarkerSpec = resolve_marker_with(aliases.view_of(), raw_name) ?? make_custom_spec(raw_name, unit_in)
+
+    // Qualitative-only measurement (e.g. "Non-Reactive", "Negative") — NEVER emit a 0.0 sentinel.
+    let .Some(raw_value) = num_val_opt else {
+        let .Some(tv) = text_val_opt else {
+            fail AppError { message: "measurement '${spec.name}' has neither numeric 'value' nor qualitative 'text_value'" }
+        }
+        return NewMeasurement {
+            marker_id: spec.id,
+            display_name: spec.name,
+            panel: panel_key(spec.panel),
+            us_unit: if spec.panel is .Custom { unit_in.clone() } else { spec.us_unit },
+            raw_unit: unit_in,
+            comparator: comp_opt,
+            text_value: .Some(tv),
+            lab_ref_text: ref_text_opt,
+            printed_flag: norm_flag,
+            loinc: clean_opt_str(rm.loinc),
+            specimen: clean_opt_str(rm.specimen),
+            notes: clean_opt_str(rm.notes),
+        }
+    }
+
+    if !raw_value.is_finite() {
+        fail AppError { message: "non-finite value for '${spec.name}'" }
+    }
+
+    let (parsed_lo, parsed_hi, parsed_lu, parsed_hu): (Option<f64>, Option<f64>, str, str) =
+        parse_ref_range_with_profile(ref_text_opt ?? "", profile)
+    let raw_lo: Option<f64> = match rm.ref_low { .Some(v) => .Some(v), .None => parsed_lo }
+    let raw_hi: Option<f64> = match rm.ref_high { .Some(v) => .Some(v), .None => parsed_hi }
+    let lo_unit: str = if rm.ref_low.is_some() { "" } else { parsed_lu }
+    let hi_unit: str = if rm.ref_high.is_some() { "" } else { parsed_hu }
+
+    let effective_raw_unit: str = infer_effective_raw_unit(spec, unit_in, raw_value, raw_hi)
+    let us_val: f64 = if spec.panel is .Custom {
+        raw_value
+    } else {
+        convert_to_us(spec, raw_value, normalize_unit_with(rw, effective_raw_unit))?
+    }
+
+    let raw_lo_us: Option<f64> = convert_ref_bound_to_us_with(spec, raw_lo, lo_unit, effective_raw_unit, rw)?
+    let raw_hi_us: Option<f64> = convert_ref_bound_to_us_with(spec, raw_hi, hi_unit, effective_raw_unit, rw)?
+    let (ref_low_us, ref_high_us): (Option<f64>, Option<f64>) = match (raw_lo_us, raw_hi_us) {
+        (.Some(lo), .Some(hi)) if lo > hi => {
+            warnings.push("INVALID_REF_RANGE: ${spec.name} reference low (${format_num(lo, spec.decimals)}) exceeds high (${format_num(hi, spec.decimals)}); ignoring inverted bounds")
+            (.None, .None)
+        }
+        pair => pair
+    }
+
+    if !(spec.panel is .Custom) && (us_val < spec.sanity_min_us || us_val > spec.sanity_max_us) {
+        let msg: str = "${spec.name} value ${format_num(us_val, spec.decimals)} ${spec.us_unit} is outside physiological sanity bounds (${format_num(spec.sanity_min_us, spec.decimals)}..${format_num(spec.sanity_max_us, spec.decimals)}) — possible OCR/decimal error"
+        if !opts.allow_suspect {
+            fail AppError { message: "$msg (re-run with --allow-suspect to force)" }
+        }
+        warnings.push("SUSPECT: $msg")
+    }
+    let comp_is_gt: bool = match comp_opt { .Some(c) => c == ">" || c == ">=", .None => false }
+    let comp_is_lt: bool = match comp_opt { .Some(c) => c == "<" || c == "<=", .None => false }
+    if norm_flag == "H" && ref_high_us is .Some(hi) && (us_val + 0.000000001) < hi && !comp_is_gt {
+        warnings.push("FLAG_MISMATCH: ${spec.name} (${format_num(us_val, spec.decimals)} ${spec.us_unit}) marked 'H' but below ref high ${format_num(hi, spec.decimals)}")
+    } else if norm_flag == "L" && ref_low_us is .Some(lo) && (us_val - 0.000000001) > lo && !comp_is_lt {
+        warnings.push("FLAG_MISMATCH: ${spec.name} (${format_num(us_val, spec.decimals)} ${spec.us_unit}) marked 'L' but above ref low ${format_num(lo, spec.decimals)}")
+    }
+
+    let final_ref_text: Option<str> = if ref_low_us.is_none() && ref_high_us.is_none() {
+        ref_text_opt
+    } else {
+        .None
+    }
+
+    NewMeasurement {
+        marker_id: spec.id,
+        display_name: spec.name,
+        panel: panel_key(spec.panel),
+        us_value: .Some(us_val),
+        us_unit: if spec.panel is .Custom { effective_raw_unit.clone() } else { spec.us_unit },
+        raw_value: .Some(raw_value),
+        raw_unit: effective_raw_unit,
+        comparator: comp_opt,
+        text_value: text_val_opt,
+        lab_ref_low: ref_low_us,
+        lab_ref_high: ref_high_us,
+        lab_ref_text: final_ref_text,
+        printed_flag: norm_flag,
+        loinc: clean_opt_str(rm.loinc),
+        specimen: clean_opt_str(rm.specimen),
+        notes: clean_opt_str(rm.notes),
+    }
+}
+
+/// Normalizes a Canonical IR `RawReport` into validated canonical US `NewDraw`s ready for SQLite.
+priv fn normalize_report(
+    report: RawReport,
+    profile: VendorProfile,
+    opts: IngestOptions,
+) -> IngestResult fails { AppError } {
+    let draws: Vec<NewDraw> = []
+    let warnings: Vec<str> = []
+    for rw in report.warnings {
+        if !rw.trim().is_empty() { warnings.push(rw.trim()) }
+    }
+
+    for rd in report.draws {
+        let eff_date_order: DateOrder = rd.locale_date_order ?? profile.date_order
+        let eff_profile: VendorProfile = VendorProfile {
+            date_order: eff_date_order,
+            decimal_style: rd.locale_decimal ?? profile.decimal_style,
+            ..profile.clone()
+        }
+
+        let draw_date: str = if !rd.date.trim().is_empty() {
+            validate_date_with_order(rd.date, eff_date_order)?
+        } else if opts.default_date is .Some(dd) {
+            validate_date_with_order(dd, eff_date_order)?
+        } else {
+            fail AppError { message: "draw is missing 'date' field (and --date was not specified)" }
+        }
+
+        let lab_name: str = if opts.lab_explicit {
+            opts.default_lab.clone()
+        } else if rd.lab is .Some(l) && !l.trim().is_empty() {
+            l.trim()
+        } else if opts.default_lab != "Lab" && !opts.default_lab.trim().is_empty() {
+            opts.default_lab.trim()
+        } else if !profile.lab_name.trim().is_empty() {
+            profile.lab_name.trim()
+        } else {
+            opts.default_lab.clone()
+        }
+
+        let fasted: bool = if opts.fasted_explicit {
+            opts.fasted
+        } else {
+            rd.fasted ?? opts.fasted
+        }
+
+        let draw_notes: str = match rd.notes {
+            .Some(n) if !n.trim().is_empty() => n.trim()
+            _ => opts.notes.clone()
+        }
+
+        let items: Vec<NewMeasurement> = []
+        let seen_ids: Set<str> = Set.new()
+        for rm in rd.measurements {
+            let meas: NewMeasurement = normalize_measurement(rm, eff_profile, opts, mut warnings)?
+            if !seen_ids.contains(meas.marker_id) {
+                seen_ids.insert(meas.marker_id.clone())
+                items.push(meas)
+            }
+        }
+
+        if !items.is_empty() {
+            draws.push(NewDraw {
+                draw_date,
+                lab_name,
+                fasted,
+                notes: draw_notes,
+                source_file: opts.source_file.clone(),
+                specimen: clean_opt_str(rd.specimen),
+                items,
+            })
+        }
+    }
+
+    if draws.is_empty() {
+        fail AppError { message: "no biomarker measurements found in report" }
+    }
+
+    IngestResult { draws, warnings, extractor_used: report.extractor.clone() ?? "ir" }
+}
