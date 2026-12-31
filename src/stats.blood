@@ -1,4 +1,6 @@
 /// Longitudinal biomarker statistics, personal Z-score baselines, trend flags, and derived clinical ratios.
+/// Safely displays comparators (`<0.50`) and qualitative values (`Non-Reactive`) while strictly excluding
+/// non-numeric qualitative rows from numeric mean/SD/min/max/delta/trend/Z-score and derived-ratio math.
 namespace bloodwork
 
 @derive(Eq)
@@ -14,11 +16,15 @@ pub struct SeriesPoint {
     pub draw_id: i64
     pub draw_date: str
     pub lab_name: str
-    pub us_value: f64
-    pub display_value: f64
+    pub us_value: Option<f64>
+    pub display_value: Option<f64>
+    pub comparator: Option<str>
+    pub text_value: Option<str>
     pub lab_ref_low_us: Option<f64>
     pub lab_ref_high_us: Option<f64>
+    pub lab_ref_text: Option<str>
     pub printed_flag: str
+    pub notes: Option<str>
 }
 
 @derive(Eq)
@@ -30,18 +36,22 @@ pub struct MarkerStats {
     pub decimals: u64
     pub ref_low: Option<f64>
     pub ref_high: Option<f64>
+    pub ref_text: Option<str>
     pub opt_low: Option<f64>
     pub opt_high: Option<f64>
     pub points: Vec<SeriesPoint>
-    pub latest: f64
+    pub numeric_count: u64
+    pub latest: Option<f64>
+    pub latest_comparator: Option<str>
+    pub latest_text: Option<str>
     pub latest_date: str
     pub prev: Option<f64>
     pub delta_abs: Option<f64>
     pub delta_pct: Option<f64>
-    pub mean: f64
+    pub mean: Option<f64>
     pub sd: Option<f64>
-    pub min_val: f64
-    pub max_val: f64
+    pub min_val: Option<f64>
+    pub max_val: Option<f64>
     pub personal_z: Option<f64>
     pub range_status: str
     pub flags: Vec<str>
@@ -137,6 +147,37 @@ priv fn classify_bounds(
     ("UNRANGED", false)
 }
 
+priv fn is_qual_negative(k: str) -> bool {
+    match k {
+        "negative" | "negativ" | "non reactive" | "nonreactive" | "nicht reaktiv" |
+        "not detected" | "undetected" | "nicht nachweisbar" | "absent" | "normal" => true
+        _ => false
+    }
+}
+
+priv fn classify_qualitative(
+    text_value: Option<str>,
+    ref_text: Option<str>,
+    printed_flag: str,
+) -> (str, bool) {
+    if !printed_flag.is_empty() {
+        return ("ABNORMAL", true)
+    }
+    let val_k: str = normalize_key(text_value ?? "")
+    let ref_k: str = normalize_key(ref_text ?? "")
+    if !ref_k.is_empty() && !val_k.is_empty() {
+        if val_k == ref_k || (is_qual_negative(val_k) && is_qual_negative(ref_k)) {
+            return ("IN_RANGE", false)
+        }
+        return ("ABNORMAL", true)
+    }
+    if val_k == "reactive" || val_k == "positive" || val_k == "positiv" ||
+       val_k == "detected" || val_k == "nachgewiesen" || val_k == "abnormal" {
+        return ("ABNORMAL", true)
+    }
+    ("QUALITATIVE", false)
+}
+
 /// Converts a custom biomarker value between dimensionally compatible metric mass, SI molar, or IU units.
 priv fn convert_custom_compatible(val: f64, from_unit: str, to_unit: str) -> Option<f64> {
     let u1: str = normalize_unit(from_unit)
@@ -172,15 +213,10 @@ priv fn build_marker_stats(
     let points: Vec<SeriesPoint> = []
     let display_vals: Vec<f64> = []
     let us_vals: Vec<f64> = []
-    let min_v: f64 = 0.0
-    let max_v: f64 = 0.0
+    let min_v: Option<f64> = .None
+    let max_v: Option<f64> = .None
 
     for m in raw_points {
-        let pt_us: f64 = if is_custom {
-            convert_custom_compatible(m.us_value, m.us_unit, first.us_unit) ?? m.us_value
-        } else {
-            m.us_value
-        }
         let pt_ref_low_us: Option<f64> = match m.lab_ref_low {
             .Some(lo) => .Some(if is_custom { convert_custom_compatible(lo, m.us_unit, first.us_unit) ?? lo } else { lo })
             .None => .None
@@ -189,57 +225,78 @@ priv fn build_marker_stats(
             .Some(hi) => .Some(if is_custom { convert_custom_compatible(hi, m.us_unit, first.us_unit) ?? hi } else { hi })
             .None => .None
         }
-        let disp: f64 = value_in_units(spec, pt_us, units)
-        if display_vals.is_empty() {
-            min_v = disp
-            max_v = disp
-        } else {
-            min_v = min_v.min(disp)
-            max_v = max_v.max(disp)
+
+        let (pt_us_opt, disp_opt): (Option<f64>, Option<f64>) = match m.us_value {
+            .Some(raw_us) => {
+                let pt_us: f64 = if is_custom {
+                    convert_custom_compatible(raw_us, m.us_unit, first.us_unit) ?? raw_us
+                } else {
+                    raw_us
+                }
+                let disp: f64 = value_in_units(spec, pt_us, units)
+                min_v = match min_v { .Some(cur) => .Some(cur.min(disp)), .None => .Some(disp) }
+                max_v = match max_v { .Some(cur) => .Some(cur.max(disp)), .None => .Some(disp) }
+                display_vals.push(disp)
+                us_vals.push(pt_us)
+                (.Some(pt_us), .Some(disp))
+            }
+            .None => (.None, .None)
         }
-        display_vals.push(disp)
-        us_vals.push(pt_us)
+
         points.push(SeriesPoint {
             draw_id: m.draw_id,
             draw_date: m.draw_date.clone(),
             lab_name: m.lab_name.clone(),
-            us_value: pt_us,
-            display_value: disp,
+            us_value: pt_us_opt,
+            display_value: disp_opt,
+            comparator: m.comparator.clone(),
+            text_value: m.text_value.clone(),
             lab_ref_low_us: pt_ref_low_us,
             lab_ref_high_us: pt_ref_high_us,
+            lab_ref_text: m.lab_ref_text.clone(),
             printed_flag: m.printed_flag.clone(),
+            notes: m.notes.clone(),
         })
     }
 
     let count: u64 = points.len()
+    let num_count: u64 = us_vals.len()
     let last_pt: SeriesPoint = points[count - 1u64].clone()
-    let latest: f64 = last_pt.display_value
 
     // Use the latest draw's lab-reported reference interval as a coherent pair when present.
     let has_lab_ref: bool = last_pt.lab_ref_low_us.is_some() || last_pt.lab_ref_high_us.is_some()
     let ref_low_us: Option<f64> = if has_lab_ref { last_pt.lab_ref_low_us } else { spec.ref_low_us }
     let ref_high_us: Option<f64> = if has_lab_ref { last_pt.lab_ref_high_us } else { spec.ref_high_us }
 
-    let prev: Option<f64> = if count >= 2u64 { .Some(points[count - 2u64].display_value) } else { .None }
-    let delta_abs: Option<f64> = match prev {
-        .Some(p) => .Some(latest - p)
-        .None => .None
+    let (mean_opt, sd_opt): (Option<f64>, Option<f64>) = if num_count > 0u64 {
+        let (mv, sv): (f64, Option<f64>) = mean_and_sd(display_vals.view_of())
+        (.Some(mv), sv)
+    } else {
+        (.None, .None)
     }
-    let delta_pct: Option<f64> = match prev {
-        .Some(p) => if p.abs() > 0.000000000000001 { .Some(((latest - p) / p) * 100.0) } else { .None }
-        .None => .None
-    }
-    let (mean, sd): (f64, Option<f64>) = mean_and_sd(display_vals.view_of())
+
+    let (prev, delta_abs, delta_pct): (Option<f64>, Option<f64>, Option<f64>) =
+        if last_pt.display_value is .Some(lat) && num_count >= 2u64 {
+            let p: f64 = display_vals[num_count - 2u64]
+            let pct: Option<f64> = if p.abs() > 0.000000000000001 { .Some(((lat - p) / p) * 100.0) } else { .None }
+            (.Some(p), .Some(lat - p), pct)
+        } else {
+            (.None, .None, .None)
+        }
 
     // Classify range status and flags on canonical US values so `--units us` and `--units si`
     // always produce identical status/flags (including affine-offset HbA1c).
-    let (range_status, is_out): (str, bool) = classify_bounds(
-        last_pt.us_value,
-        ref_low_us,
-        ref_high_us,
-        spec.opt_low_us,
-        spec.opt_high_us,
-    )
+    let (range_status, is_out): (str, bool) = match last_pt.us_value {
+        .Some(lat_us) => classify_bounds(
+            lat_us,
+            ref_low_us,
+            ref_high_us,
+            spec.opt_low_us,
+            spec.opt_high_us,
+        )
+        .None => classify_qualitative(last_pt.text_value, last_pt.lab_ref_text, last_pt.printed_flag)
+    }
+
     let flags: Vec<str> = []
     let actionable: bool = is_out
     if is_out {
@@ -248,12 +305,12 @@ priv fn build_marker_stats(
         flags.push("OPTIMAL")
     }
 
+    // Numeric longitudinal trends and Personal Z-score operate strictly on numeric points only.
     let personal_z: Option<f64> = .None
-    if count >= 3u64 {
-        // Monotonic 3-draw directional trend (>= 1% per step and >= 5% cumulative shift, with 1e-9 float tolerance)
-        let v0: f64 = points[count - 3u64].us_value
-        let v1: f64 = points[count - 2u64].us_value
-        let v2: f64 = last_pt.us_value
+    if last_pt.us_value.is_some() && num_count >= 3u64 {
+        let v0: f64 = us_vals[num_count - 3u64]
+        let v1: f64 = us_vals[num_count - 2u64]
+        let v2: f64 = us_vals[num_count - 1u64]
         let d0: f64 = if v0.abs() > 0.000000000000001 { v0.abs() } else { 1.0 }
         let d1: f64 = if v1.abs() > 0.000000000000001 { v1.abs() } else { 1.0 }
         let step_eps: f64 = 0.01 - 0.000000001
@@ -273,7 +330,7 @@ priv fn build_marker_stats(
             2u64 => 0.01
             _ => 0.001
         }
-        let (p_mean_us, p_sd_opt): (f64, Option<f64>) = mean_and_sd(us_vals.view_of()[0u64..count - 1u64])
+        let (p_mean_us, p_sd_opt): (f64, Option<f64>) = mean_and_sd(us_vals.view_of()[0u64..num_count - 1u64])
         let min_sd: f64 = (p_mean_us.abs() * 0.01).max(us_quantum * 0.5).max(0.000001)
         if p_sd_opt is .Some(p_sd) && (p_sd + 0.000000000001) >= min_sd {
             let z: f64 = (v2 - p_mean_us) / p_sd
@@ -294,16 +351,20 @@ priv fn build_marker_stats(
         decimals: decimals_for_units(spec, units),
         ref_low: scale_bound(spec, ref_low_us, units),
         ref_high: scale_bound(spec, ref_high_us, units),
+        ref_text: last_pt.lab_ref_text,
         opt_low: scale_bound(spec, spec.opt_low_us, units),
         opt_high: scale_bound(spec, spec.opt_high_us, units),
         points,
-        latest,
+        numeric_count: num_count,
+        latest: last_pt.display_value,
+        latest_comparator: last_pt.comparator,
+        latest_text: last_pt.text_value,
         latest_date: last_pt.draw_date,
         prev,
         delta_abs,
         delta_pct,
-        mean,
-        sd,
+        mean: mean_opt,
+        sd: sd_opt,
         min_val: min_v,
         max_val: max_v,
         personal_z,
@@ -464,9 +525,11 @@ priv fn analyze_measurements(rows: [StoredMeasurement], units: UnitSystem) -> An
             }
         }
 
-        let draw_map: Map<str, f64> = per_draw_us.lookup(r.draw_id) ?? Map.new()
-        draw_map.insert(r.marker_id.clone(), r.us_value)
-        per_draw_us.insert(r.draw_id, draw_map)
+        if r.us_value is .Some(v) {
+            let draw_map: Map<str, f64> = per_draw_us.lookup(r.draw_id) ?? Map.new()
+            draw_map.insert(r.marker_id.clone(), v)
+            per_draw_us.insert(r.draw_id, draw_map)
+        }
     }
 
     let ordered_ids: Vec<str> = []

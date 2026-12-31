@@ -1,0 +1,329 @@
+/// Canonical IR (`DocumentIr` 2D spatial extraction + `RawReport`/`RawDraw`/`RawMeasurement`),
+/// locale enums (`DateOrder`, `DecimalStyle`), and JSON decoding.
+namespace bloodwork
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DateOrder {
+    Auto
+    Mdy
+    Dmy
+    Ymd
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DecimalStyle {
+    Auto
+    Dot
+    Comma
+}
+
+@derive(std.Json, Eq)
+pub struct TextBlock {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str
+    pub confidence: f64 = 1.0
+}
+
+@derive(std.Json, Eq)
+pub struct DocPage {
+    pub page_num: u64
+    pub width: f64
+    pub height: f64
+    pub blocks: Vec<TextBlock> = []
+}
+
+@derive(std.Json, Eq)
+pub struct DocumentIr {
+    pub source_path: str = ""
+    pub media_type: str = ""
+    pub extractor: str = ""
+    pub plain_text: str = ""
+    pub pages: Vec<DocPage> = []
+}
+
+@derive(std.Json, Eq)
+pub struct RawMeasurement {
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub raw_name: Option<str> = .None
+    @std.Json(omit_empty)
+    pub loinc: Option<str> = .None
+    @std.Json(omit_empty)
+    pub value: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub raw_value: Option<str> = .None
+    @std.Json(omit_empty)
+    pub comparator: Option<str> = .None
+    @std.Json(omit_empty)
+    pub text_value: Option<str> = .None
+    @std.Json(omit_empty)
+    pub unit: Option<str> = .None
+    @std.Json(omit_empty)
+    pub ref_low: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub ref_high: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub ref_range: Option<str> = .None
+    @std.Json(omit_empty)
+    pub flag: Option<str> = .None
+    @std.Json(omit_empty)
+    pub notes: Option<str> = .None
+    @std.Json(omit_empty)
+    pub confidence: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub page: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub panel: Option<str> = .None
+    @std.Json(omit_empty)
+    pub specimen: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct RawDraw {
+    pub date: str = ""
+    @std.Json(omit_empty)
+    pub lab: Option<str> = .None
+    @std.Json(omit_empty)
+    pub fasted: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub specimen: Option<str> = .None
+    @std.Json(omit_empty)
+    pub notes: Option<str> = .None
+    @std.Json(omit_empty)
+    pub locale_date_order: Option<DateOrder> = .None
+    @std.Json(omit_empty)
+    pub locale_decimal: Option<DecimalStyle> = .None
+    @std.Json(omit_empty)
+    pub measurements: Vec<RawMeasurement> = []
+}
+
+@derive(std.Json, Eq)
+pub struct RawReport {
+    @std.Json(omit_empty)
+    pub extractor: Option<str> = .None
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = []
+    pub draws: Vec<RawDraw> = []
+}
+
+priv fn normalize_comparator(raw_opt: Option<str>) -> Option<str> fails { AppError } {
+    let .Some(raw) = raw_opt else { return .None }
+    let s: str = raw.trim()
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+    if s.is_empty() { return .None }
+    if s == "<" || s == "<=" || s == ">" || s == ">=" {
+        return .Some(s)
+    }
+    fail AppError { message: "unsupported comparator '$raw' (expected '<', '<=', '>', or '>=')" }
+}
+
+priv fn extract_comparator_prefix(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+    if s.starts_with("<=") { .Some("<=") }
+    else if s.starts_with(">=") { .Some(">=") }
+    else if s.starts_with("<") { .Some("<") }
+    else if s.starts_with(">") { .Some(">") }
+    else { .None }
+}
+
+priv fn raw_measurement_name(m: RawMeasurement) -> str {
+    let primary: str = m.name.trim()
+    if !primary.is_empty() {
+        return primary
+    }
+    match m.raw_name {
+        .Some(rn) => rn.trim()
+        .None => ""
+    }
+}
+
+priv fn json_object_has_field(trimmed: str, field: str) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    (try cur.field(field)).is_ok()
+}
+
+/// Decodes a `RawReport`, a `[RawDraw]` array, or a single `RawDraw` JSON object.
+priv fn decode_raw_report(text: str, default_extractor: str) -> RawReport fails { AppError } {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        fail AppError { message: "JSON input is empty" }
+    }
+    let fallback_ext: Option<str> = if default_extractor.trim().is_empty() {
+        .None
+    } else {
+        .Some(default_extractor.trim())
+    }
+
+    if trimmed.starts_with("[") {
+        let draws: Vec<RawDraw> = try {
+            std.json.decode<Vec<RawDraw>>(trimmed)?
+        } catch {
+            e => fail AppError { message: "JSON decode error: ${std.text.show(e)}" }
+        }
+        return RawReport { extractor: fallback_ext, warnings: [], draws }
+    }
+
+    if json_object_has_field(trimmed, "draws") {
+        let report: RawReport = try {
+            std.json.decode<RawReport>(trimmed)?
+        } catch {
+            e => fail AppError { message: "JSON decode error: ${std.text.show(e)}" }
+        }
+        let ext: Option<str> = match report.extractor {
+            .Some(e) if !e.trim().is_empty() => .Some(e.trim())
+            _ => fallback_ext
+        }
+        return RawReport { extractor: ext, ..report }
+    }
+
+    let single: RawDraw = try {
+        std.json.decode<RawDraw>(trimmed)?
+    } catch {
+        e => fail AppError { message: "JSON decode error: ${std.text.show(e)}" }
+    }
+    RawReport { extractor: fallback_ext, warnings: [], draws: [single] }
+}
+
+priv fn line_display_cols(line: str) -> u64 {
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len() {
+        let dec: std.text.Decoded = std.text.decode_char(line, i)
+        let cp: u32 = dec.c
+        if cp == 0x09u32 {
+            col += 4u64
+        } else if cp != 0x0du32 {
+            col += 1u64
+        }
+        i += dec.len
+    }
+    col
+}
+
+@derive(Eq)
+pub struct TextDocMeta {
+    pub source_path: str = ""
+    pub media_type: str = ""
+    pub extractor: str = ""
+}
+
+priv fn push_text_block(
+    mut blocks: Vec<TextBlock>,
+    blk_text: str,
+    start_col: u64,
+    end_col: u64,
+    y_pos: f64,
+    line_h: f64,
+    max_cols_f: f64,
+) {
+    let trimmed: str = blk_text.trim()
+    if !trimmed.is_empty() {
+        blocks.push(TextBlock {
+            x: start_col.to_f64() / max_cols_f,
+            y: y_pos,
+            w: std.num.max(end_col - start_col, 1u64).to_f64() / max_cols_f,
+            h: line_h,
+            text: trimmed,
+            confidence: 1.0,
+        })
+    }
+}
+
+/// Synthesizes a 2D spatial `DocumentIr` from plain monospace/layout text by splitting each line
+/// into column `TextBlock`s on tabs or 2+ spaces while preserving normalized (x, y, w, h).
+priv fn build_text_document_ir(meta: TextDocMeta, plain_text: str) -> DocumentIr {
+    let raw_lines: Vec<str> = plain_text.lines()
+    let total_lines: u64 = if raw_lines.is_empty() { 1u64 } else { raw_lines.len() }
+    let max_cols: u64 = 80u64
+    for ln in raw_lines {
+        let c: u64 = line_display_cols(ln)
+        if c > max_cols { max_cols = c }
+    }
+
+    let blocks: Vec<TextBlock> = []
+    let max_cols_f: f64 = max_cols.to_f64()
+    let total_lines_f: f64 = total_lines.to_f64()
+    let line_h: f64 = 1.0 / total_lines_f
+
+    for line_idx in 0u64..raw_lines.len() {
+        let ln: str = raw_lines[line_idx].clone()
+        let y_pos: f64 = line_idx.to_f64() / total_lines_f
+
+        let i: u64 = 0u64
+        let col: u64 = 0u64
+        let in_block: bool = false
+        let blk_start_col: u64 = 0u64
+        let blk_end_col: u64 = 0u64
+        let blk_text: str = ""
+        let pending_spaces: u64 = 0u64
+
+        while i < ln.len() {
+            let dec: std.text.Decoded = std.text.decode_char(ln, i)
+            let cp: u32 = dec.c
+            if cp == 0x0du32 {
+                i += dec.len
+                continue
+            }
+            if cp == 0x09u32 || cp == 0x20u32 {
+                if cp == 0x09u32 {
+                    pending_spaces = 0u64
+                    col += 4u64
+                } else {
+                    pending_spaces += 1u64
+                    col += 1u64
+                }
+                if in_block && (cp == 0x09u32 || pending_spaces >= 2u64) {
+                    push_text_block(mut blocks, blk_text, blk_start_col, blk_end_col, y_pos, line_h, max_cols_f)
+                    in_block = false
+                    blk_text = ""
+                }
+                i += dec.len
+                continue
+            }
+
+            if !in_block {
+                in_block = true
+                blk_start_col = col
+                blk_text = ""
+            } else if pending_spaces == 1u64 {
+                blk_text.push_byte(' ')
+            }
+            pending_spaces = 0u64
+            blk_text.push(ln[i..i + dec.len])
+            col += 1u64
+            blk_end_col = col
+            i += dec.len
+        }
+
+        if in_block {
+            push_text_block(mut blocks, blk_text, blk_start_col, blk_end_col, y_pos, line_h, max_cols_f)
+        }
+    }
+
+    let pages: Vec<DocPage> = if blocks.is_empty() {
+        []
+    } else {
+        [DocPage {
+            page_num: 1u64,
+            width: 612.0,
+            height: 792.0,
+            blocks,
+        }]
+    }
+
+    DocumentIr {
+        source_path: meta.source_path.clone(),
+        media_type: meta.media_type.clone(),
+        extractor: meta.extractor.clone(),
+        plain_text: plain_text.clone(),
+        pages,
+    }
+}

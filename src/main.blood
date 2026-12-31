@@ -347,7 +347,8 @@ priv fn exec_stats_db(
             fail AppError { message: "biomarker '${m.display_name}' belongs to panel '${panel_key(m.panel)}', not '${panel_key(pf)}'" }
         }
         if flagged_only && !m.actionable {
-            return "${m.display_name} (${m.marker_id}): not flagged (${m.range_status}, latest ${format_num(m.latest, m.decimals)} ${m.unit} on ${m.latest_date}).\n"
+            let unit_tail: str = if m.unit.is_empty() { "" } else { " ${m.unit}" }
+            return "${m.display_name} (${m.marker_id}): not flagged (${m.range_status}, latest ${format_value_cell(m.latest, m.latest_comparator, m.latest_text, m.decimals)}$unit_tail on ${m.latest_date}).\n"
         }
         return render_single_marker_detail(m, rows.view_of())
     }

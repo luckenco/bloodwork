@@ -1,4 +1,6 @@
-/// SQLite persistence layer for blood draws and normalized biomarker measurements.
+/// SQLite persistence layer for blood draws and normalized biomarker measurements,
+/// supporting nullable numeric values for qualitative results, comparators (`<0.5`), LOINC codes,
+/// lab reference text, specimen IDs, and per-measurement notes.
 namespace bloodwork
 
 @derive(Eq, Show)
@@ -11,13 +13,19 @@ pub struct NewMeasurement {
     pub marker_id: str
     pub display_name: str
     pub panel: str
-    pub us_value: f64
-    pub us_unit: str
-    pub raw_value: f64
-    pub raw_unit: str
-    pub lab_ref_low: Option<f64>
-    pub lab_ref_high: Option<f64>
+    pub us_value: Option<f64> = .None
+    pub us_unit: str = ""
+    pub raw_value: Option<f64> = .None
+    pub raw_unit: str = ""
+    pub comparator: Option<str> = .None
+    pub text_value: Option<str> = .None
+    pub lab_ref_low: Option<f64> = .None
+    pub lab_ref_high: Option<f64> = .None
+    pub lab_ref_text: Option<str> = .None
     pub printed_flag: str = ""
+    pub loinc: Option<str> = .None
+    pub specimen: Option<str> = .None
+    pub notes: Option<str> = .None
 }
 
 @derive(Eq)
@@ -27,6 +35,7 @@ pub struct NewDraw {
     pub fasted: bool = true
     pub notes: str = ""
     pub source_file: str = ""
+    pub specimen: Option<str> = .None
     pub items: Vec<NewMeasurement>
 }
 
@@ -38,6 +47,7 @@ pub struct DrawSummaryRow {
     pub fasted: i64
     pub notes: str
     pub source_file: str
+    pub specimen: Option<str>
     pub marker_count: i64
 }
 
@@ -51,53 +61,78 @@ pub struct StoredMeasurement {
     pub marker_id: str
     pub display_name: str
     pub panel: str
-    pub us_value: f64
+    pub us_value: Option<f64>
     pub us_unit: str
-    pub raw_value: f64
+    pub raw_value: Option<f64>
     pub raw_unit: str
+    pub comparator: Option<str>
+    pub text_value: Option<str>
     pub lab_ref_low: Option<f64>
     pub lab_ref_high: Option<f64>
+    pub lab_ref_text: Option<str>
     pub printed_flag: str
+    pub loinc: Option<str>
+    pub specimen: Option<str>
+    pub notes: Option<str>
 }
 
 priv fn sql_err(prefix: str, err: sql.Error) -> AppError {
     AppError { message: "$prefix: ${std.text.show(err)}" }
 }
 
+priv fn clean_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t: str = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+}
+
+priv fn initial_schema() -> sql.Migration {
+    sql.Migration {
+        version: 1,
+        name: "create_bloodwork_tables",
+        up: "CREATE TABLE draws (
+            id INTEGER PRIMARY KEY,
+            draw_date TEXT NOT NULL,
+            lab_name TEXT NOT NULL,
+            fasted INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            source_file TEXT NOT NULL DEFAULT '',
+            specimen TEXT,
+            UNIQUE(draw_date, lab_name)
+        );
+        CREATE TABLE measurements (
+            id INTEGER PRIMARY KEY,
+            draw_id INTEGER NOT NULL REFERENCES draws(id) ON DELETE CASCADE,
+            marker_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            panel TEXT NOT NULL,
+            us_value REAL,
+            us_unit TEXT NOT NULL DEFAULT '',
+            raw_value REAL,
+            raw_unit TEXT NOT NULL DEFAULT '',
+            comparator TEXT,
+            text_value TEXT,
+            lab_ref_low REAL,
+            lab_ref_high REAL,
+            lab_ref_text TEXT,
+            printed_flag TEXT NOT NULL DEFAULT '',
+            loinc TEXT,
+            specimen TEXT,
+            notes TEXT,
+            UNIQUE(draw_id, marker_id)
+        );
+        CREATE INDEX idx_draws_date ON draws(draw_date);
+        CREATE INDEX idx_measurements_marker ON measurements(marker_id);
+        CREATE INDEX idx_measurements_draw ON measurements(draw_id);",
+    }
+}
+
 priv fn init_db() needs { sql.Db } fails { AppError } {
-    let migrations: Vec<sql.Migration> = [
-        sql.Migration {
-            version: 1,
-            name: "create_bloodwork_tables",
-            up: "CREATE TABLE draws (
-                id INTEGER PRIMARY KEY,
-                draw_date TEXT NOT NULL,
-                lab_name TEXT NOT NULL,
-                fasted INTEGER NOT NULL DEFAULT 1,
-                notes TEXT NOT NULL DEFAULT '',
-                source_file TEXT NOT NULL DEFAULT '',
-                UNIQUE(draw_date, lab_name)
-            );
-            CREATE TABLE measurements (
-                id INTEGER PRIMARY KEY,
-                draw_id INTEGER NOT NULL REFERENCES draws(id) ON DELETE CASCADE,
-                marker_id TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                panel TEXT NOT NULL,
-                us_value REAL NOT NULL,
-                us_unit TEXT NOT NULL,
-                raw_value REAL NOT NULL,
-                raw_unit TEXT NOT NULL,
-                lab_ref_low REAL,
-                lab_ref_high REAL,
-                printed_flag TEXT NOT NULL DEFAULT '',
-                UNIQUE(draw_id, marker_id)
-            );
-            CREATE INDEX idx_draws_date ON draws(draw_date);
-            CREATE INDEX idx_measurements_marker ON measurements(marker_id);
-            CREATE INDEX idx_measurements_draw ON measurements(draw_id);",
-        },
-    ]
+    let migrations: Vec<sql.Migration> = [initial_schema()]
     try {
         let _ = sql.migrate(migrations)?
     } catch {
@@ -112,12 +147,13 @@ priv fn save_draw(draw: NewDraw) -> i64 needs { sql.Db } fails { AppError } {
     let fasted_i64: i64 = if draw.fasted { 1i64 } else { 0i64 }
     try {
         sql.tx_write({ mut tx: sql.Tx =>
-            let _ = tx.exec(sql"INSERT INTO draws(draw_date, lab_name, fasted, notes, source_file)
-                VALUES(${draw.draw_date}, ${draw.lab_name}, $fasted_i64, ${draw.notes}, ${draw.source_file})
+            let _ = tx.exec(sql"INSERT INTO draws(draw_date, lab_name, fasted, notes, source_file, specimen)
+                VALUES(${draw.draw_date}, ${draw.lab_name}, $fasted_i64, ${draw.notes}, ${draw.source_file}, ${draw.specimen})
                 ON CONFLICT(draw_date, lab_name) DO UPDATE SET
                     fasted = excluded.fasted,
                     notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE draws.notes END,
-                    source_file = CASE WHEN excluded.source_file != '' THEN excluded.source_file ELSE draws.source_file END")?
+                    source_file = CASE WHEN excluded.source_file != '' THEN excluded.source_file ELSE draws.source_file END,
+                    specimen = COALESCE(excluded.specimen, draws.specimen)")?
             let draw_id: i64 = tx.scalar<i64>(
                 sql"SELECT id FROM draws WHERE draw_date = ${draw.draw_date} AND lab_name = ${draw.lab_name}",
             )?
@@ -125,11 +161,15 @@ priv fn save_draw(draw: NewDraw) -> i64 needs { sql.Db } fails { AppError } {
                 let _ = tx.exec(sql"INSERT INTO measurements(
                         draw_id, marker_id, display_name, panel,
                         us_value, us_unit, raw_value, raw_unit,
-                        lab_ref_low, lab_ref_high, printed_flag
+                        comparator, text_value,
+                        lab_ref_low, lab_ref_high, lab_ref_text,
+                        printed_flag, loinc, specimen, notes
                     ) VALUES(
                         $draw_id, ${item.marker_id}, ${item.display_name}, ${item.panel},
                         ${item.us_value}, ${item.us_unit}, ${item.raw_value}, ${item.raw_unit},
-                        ${item.lab_ref_low}, ${item.lab_ref_high}, ${item.printed_flag}
+                        ${item.comparator}, ${item.text_value},
+                        ${item.lab_ref_low}, ${item.lab_ref_high}, ${item.lab_ref_text},
+                        ${item.printed_flag}, ${item.loinc}, ${item.specimen}, ${item.notes}
                     )
                     ON CONFLICT(draw_id, marker_id) DO UPDATE SET
                         display_name = excluded.display_name,
@@ -138,9 +178,15 @@ priv fn save_draw(draw: NewDraw) -> i64 needs { sql.Db } fails { AppError } {
                         us_unit = excluded.us_unit,
                         raw_value = excluded.raw_value,
                         raw_unit = excluded.raw_unit,
+                        comparator = excluded.comparator,
+                        text_value = excluded.text_value,
                         lab_ref_low = excluded.lab_ref_low,
                         lab_ref_high = excluded.lab_ref_high,
-                        printed_flag = excluded.printed_flag")?
+                        lab_ref_text = excluded.lab_ref_text,
+                        printed_flag = excluded.printed_flag,
+                        loinc = excluded.loinc,
+                        specimen = excluded.specimen,
+                        notes = excluded.notes")?
             }
             draw_id
         })?
@@ -151,11 +197,11 @@ priv fn save_draw(draw: NewDraw) -> i64 needs { sql.Db } fails { AppError } {
 
 priv fn list_draws() -> Vec<DrawSummaryRow> needs { sql.Db } fails { AppError } {
     try {
-        sql"SELECT d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file,
+        sql"SELECT d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file, d.specimen,
                    COUNT(m.id) AS marker_count
             FROM draws d
             LEFT JOIN measurements m ON m.draw_id = d.id
-            GROUP BY d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file
+            GROUP BY d.id, d.draw_date, d.lab_name, d.fasted, d.notes, d.source_file, d.specimen
             ORDER BY d.draw_date ASC, d.id ASC".query_as<DrawSummaryRow>()?
     } catch {
         e => fail sql_err("failed listing draws", e)
@@ -191,7 +237,9 @@ priv fn load_measurements(since_date: Option<str>, last_draws: Option<u64>) -> V
         sql"SELECT m.id, m.draw_id, d.draw_date, d.lab_name, d.fasted,
                    m.marker_id, m.display_name, m.panel,
                    m.us_value, m.us_unit, m.raw_value, m.raw_unit,
-                   m.lab_ref_low, m.lab_ref_high, m.printed_flag
+                   m.comparator, m.text_value,
+                   m.lab_ref_low, m.lab_ref_high, m.lab_ref_text,
+                   m.printed_flag, m.loinc, m.specimen, m.notes
             FROM measurements m
             JOIN draws d ON d.id = m.draw_id
             WHERE m.draw_id IN ${sql.list(selected_ids)}
@@ -199,21 +247,6 @@ priv fn load_measurements(since_date: Option<str>, last_draws: Option<u64>) -> V
     } catch {
         AppError { message } => fail AppError { message }
         e => fail sql_err("failed loading measurements", e)
-    }
-}
-
-priv fn load_marker_history(marker_id: str) -> Vec<StoredMeasurement> needs { sql.Db } fails { AppError } {
-    try {
-        sql"SELECT m.id, m.draw_id, d.draw_date, d.lab_name, d.fasted,
-                   m.marker_id, m.display_name, m.panel,
-                   m.us_value, m.us_unit, m.raw_value, m.raw_unit,
-                   m.lab_ref_low, m.lab_ref_high, m.printed_flag
-            FROM measurements m
-            JOIN draws d ON d.id = m.draw_id
-            WHERE m.marker_id = $marker_id
-            ORDER BY d.draw_date ASC, d.id ASC".query_as<StoredMeasurement>()?
-    } catch {
-        e => fail sql_err("failed loading marker history for $marker_id", e)
     }
 }
 
