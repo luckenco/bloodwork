@@ -1,0 +1,812 @@
+/// Dev-only Format-Preserving Value Perturbation & Batch-Consistent Longitudinal Date Shifting.
+/// Consumes `ClassifiedDocument` from `redact.blood` (`redact.blood` has ZERO dependency on this file!).
+///
+/// Perturbs ONLY `CellRole.ResultValue` and `CellRole.PriorValue` inside `BiomarkerTableRow`s:
+/// NEVER touches reference ranges, `"1 ng/ml = ..."` conversion legends, `"1.73 m2"`, `"25-OH"`, or units.
+namespace sanitize
+
+@derive(Copy, Eq, Show)
+pub enum PerturbMode {
+    /// Decorrelated synthetic values + ~12% (10-15%) synthetic H/L flags (strongest privacy).
+    ParserDebug
+    /// Wide shift within each biomarker's original clinical zone (LOW/NORMAL/HIGH), clamped to sanity bounds.
+    PreserveZones
+}
+
+@derive(Copy, Eq, Show)
+pub struct PerturbOptions {
+    pub mode: PerturbMode = .ParserDebug
+    pub seed: Option<u64> = .None
+    /// When true, censored detection-limit values (`<0.5`, `<=0.3`, `>90`) preserve their comparator & bound verbatim.
+    pub preserve_censored_loq: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct PerturbStats {
+    pub values_perturbed: u64 = 0u64
+    pub prior_values_perturbed: u64 = 0u64
+    pub censored_preserved: u64 = 0u64
+    pub flags_updated: u64 = 0u64
+    pub coupled_adjustments: u64 = 0u64
+    pub date_shift_days: i64 = 0i64
+}
+
+/// Exact lexical format fingerprint of a single numeric measurement token.
+@derive(Eq, Show)
+pub struct NumFingerprint {
+    pub prefix: str
+    pub comparator: str
+    pub comp_space: str
+    pub decimal_sep: str
+    pub decimals: u64
+    pub int_width: u64
+    pub suffix: str
+    pub value: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClinicalZone {
+    Low
+    Normal
+    High
+}
+
+/// Draws a single batch-consistent longitudinal day shift `Δdays ∈ [-730, -90] ∪ [+90, +730]`
+/// using `std.rand.seeded(seed)` (if seeded) or OS CSPRNG `std.sys.Random.bytes(8)` (if unseeded).
+pub fn choose_batch_date_shift_days(seed_opt: Option<u64>) -> i64 needs { std.sys.Random } fails { AppError } {
+    let raw_u64: u64 = match seed_opt {
+        .Some(seed) => {
+            let r: std.rand.Rng = std.rand.seeded(seed ^ 0x9e3779b97f4a7c15u64)
+            r.next()
+        }
+        .None => {
+            let bs: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch {
+                e => fail AppError { message: "OS CSPRNG failed choosing date shift: ${std.text.show(e)}" }
+            }
+            let acc: u64 = 0u64
+            for i in 0u64..8u64 {
+                acc = (acc << 8u64) | bs[i].to_u64()
+            }
+            acc
+        }
+    }
+    // Magnitude in [90, 730] (641 discrete values) and sign from high bit
+    let mag: i64 = 90i64 + (raw_u64 % 641u64).to_i64()
+    let neg: bool = ((raw_u64 >> 63u64) & 1u64) == 1u64
+    if neg { -mag } else { mag }
+}
+
+priv fn make_perturb_rng(seed_opt: Option<u64>) -> std.rand.Rng needs { std.sys.Random } fails { AppError } {
+    match seed_opt {
+        .Some(seed) => std.rand.seeded(seed)
+        .None => {
+            let bs: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch {
+                e => fail AppError { message: "OS CSPRNG failed seeding perturb RNG: ${std.text.show(e)}" }
+            }
+            let acc: u64 = 0u64
+            for i in 0u64..8u64 {
+                acc = (acc << 8u64) | bs[i].to_u64()
+            }
+            std.rand.seeded(acc)
+        }
+    }
+}
+
+// ============================================================================
+// Lexical Format Fingerprinting & Formatting
+// ============================================================================
+
+priv fn parse_f64_flexible(num_s: str) -> Option<(f64, str, u64, u64)> {
+    let s: str = num_s.trim()
+    if s.is_empty() { return .None }
+    let start: u64 = if s.byte(0u64) == '-' || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+    let dot_cnt: u64 = 0u64
+    let comma_cnt: u64 = 0u64
+    let last_dot: u64 = 0u64
+    let last_comma: u64 = 0u64
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '.' { dot_cnt += 1u64; last_dot = i }
+        else if b == ',' { comma_cnt += 1u64; last_comma = i }
+        else if !std.text.is_ascii_digit(b) { return .None }
+    }
+    let dec_sep: str = ""
+    let decimals: u64 = 0u64
+    let int_width: u64 = s.len() - start
+    let norm: str = s.clone()
+
+    if comma_cnt == 1u64 && dot_cnt == 0u64 {
+        dec_sep = ","
+        decimals = s.len() - (last_comma + 1u64)
+        int_width = last_comma - start
+        norm = s.replace(",", ".")
+    } else if dot_cnt == 1u64 && comma_cnt == 0u64 {
+        dec_sep = "."
+        decimals = s.len() - (last_dot + 1u64)
+        int_width = last_dot - start
+    } else if comma_cnt == 1u64 && dot_cnt >= 1u64 && last_comma > last_dot {
+        // European thousands `1.024,5`
+        dec_sep = ","
+        decimals = s.len() - (last_comma + 1u64)
+        int_width = last_comma - start
+        norm = s.replace(".", "").replace(",", ".")
+    } else if dot_cnt == 1u64 && comma_cnt >= 1u64 && last_dot > last_comma {
+        // US thousands `1,024.5`
+        dec_sep = "."
+        decimals = s.len() - (last_dot + 1u64)
+        int_width = last_dot - start
+        norm = s.replace(",", "")
+    } else if dot_cnt > 1u64 || comma_cnt > 1u64 {
+        return .None
+    }
+
+    match (try std.num.parse_f64(norm)).ok() {
+        .Some(v) if v.is_finite() => .Some((v, dec_sep, decimals, int_width))
+        _ => .None
+    }
+}
+
+/// Extracts an exact `NumFingerprint` from a result cell (preserving comparator, spacing,
+/// `,`/`.` decimal separator, fractional precision / trailing zeros, integer width, and inline prefix/suffix).
+pub fn capture_num_fingerprint(raw: str) -> Option<NumFingerprint> {
+    let s: str = raw.clone()
+    if s.trim().is_empty() { return .None }
+
+    // Skip leading whitespace, Unicode arrow/triangle flags, or OCR-corrupted single-char flag prefixes (`A `, `V `, `H `, `L `, `+ `, `- `, `* `)
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    let comp: str = ""
+    let comp_end: u64 = 0u64
+
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        if cp == 0x20u32 || cp == 0x09u32 || cp == 0x25b2u32 || cp == 0x25bcu32 || cp == 0x2191u32 || cp == 0x2193u32 {
+            i += dec.len
+            continue
+        }
+        // OCR-corrupted leading flag token followed by space (`A 5.1`, `V 3.2`, `H 14.0`, `L 2.1`, `+ 8.0`, `- 1.2`, `* 4.5`)
+        if i + 2u64 < n && s.byte(i + 1u64) == ' ' &&
+           (cp == 0x41u32 || cp == 0x56u32 || cp == 0x48u32 || cp == 0x4cu32 || cp == 0x2bu32 || cp == 0x2du32 || cp == 0x2au32) {
+            i += 2u64
+            continue
+        }
+        if cp == 0x2264u32 || cp == 0x2265u32 {
+            comp = s[i..i + dec.len].clone()
+            comp_end = i + dec.len
+            break
+        }
+        if cp == 0x3cu32 || cp == 0x3eu32 {
+            if i + 1u64 < n && s.byte(i + 1u64) == '=' {
+                comp = s[i..i + 2u64].clone()
+                comp_end = i + 2u64
+            } else {
+                comp = s[i..i + 1u64].clone()
+                comp_end = i + 1u64
+            }
+            break
+        }
+        if (cp >= 48u32 && cp <= 57u32) || cp == 0x2du32 {
+            comp_end = i
+            break
+        }
+        return .None
+    }
+
+    let prefix: str = if comp.is_empty() { s[0u64..comp_end].clone() } else { s[0u64..i].clone() }
+    let j: u64 = comp_end
+    while j < n && s.byte(j) == ' ' { j += 1u64 }
+    let comp_space: str = if comp.is_empty() { "" } else { s[comp_end..j].clone() }
+
+    let num_start: u64 = j
+    let seen_digit: bool = false
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b == '-' && j == num_start {
+            j += 1u64
+        } else if std.text.is_ascii_digit(b) {
+            seen_digit = true
+            j += 1u64
+        } else if b == '.' || b == ',' {
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return .None }
+
+    let num_slice: str = s[num_start..j].clone()
+    let suffix: str = s[j..n].clone()
+    let .Some(parsed) = parse_f64_flexible(num_slice) else { return .None }
+    let (val, dec_sep, decimals, int_width): (f64, str, u64, u64) = parsed
+
+    .Some(NumFingerprint {
+        prefix,
+        comparator: comp,
+        comp_space,
+        decimal_sep: dec_sep,
+        decimals,
+        int_width,
+        suffix,
+        value: val,
+    })
+}
+
+/// Formats `new_val` strictly through `fp`, preserving comparator, spacing, `,`/`.`,
+/// exact fractional precision (including trailing zeros like `4.20`), and prefix/suffix.
+pub fn format_with_fingerprint(fp: NumFingerprint, new_val: f64) -> str {
+    let clean: f64 = if new_val.abs() < 0.000000001 { 0.0 } else { new_val }
+    let formatted: str = std.text.fmt_f64_fixed(clean, fp.decimals)
+    let localized: str = if fp.decimal_sep == "," {
+        formatted.replace(".", ",")
+    } else {
+        formatted
+    }
+    "${fp.prefix}${fp.comparator}${fp.comp_space}$localized${fp.suffix}"
+}
+
+// ============================================================================
+// Reference Range Parsing & Unit-Aware Sanity Bounds
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ParsedRefInterval {
+    pub low: Option<f64>
+    pub high: Option<f64>
+}
+
+priv fn parse_bound_number(raw: str) -> Option<f64> {
+    let s: str = raw.trim()
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .trim()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '<' || b == '>' || b == '=' || b == ' ' { i += 1u64 } else { break }
+    }
+    let start: u64 = i
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if std.text.is_ascii_digit(b) || b == '.' || b == ',' || (b == '-' && i == start) {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == start { return .None }
+    match parse_f64_flexible(s[start..i].clone()) {
+        .Some((v, _, _, _)) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Parses a `CellRole.RefRange` string (`"65 - 99"`, `"3,9 bis 5,5"`, `"4.3 - <5.7"`, `"< 5.7"`, `">= 60"`, `"günstig: 20 - 170"`).
+pub fn parse_ref_interval(raw: str) -> ParsedRefInterval {
+    let s: str = raw.trim()
+        .replace("\u{2013}", "-")
+        .replace("\u{2014}", "-")
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .replace("(", "")
+        .replace(")", "")
+        .trim()
+
+    // Strip descriptive label prefix before `:` (e.g. `günstig: 20 - 170`)
+    let colon_opt: Option<u64> = try { .Some(s.find(":")?) } catch { NotFound { .. } => .None }
+    if colon_opt is .Some(cpos) && cpos + 1u64 < s.len() {
+        let after: str = s[cpos + 1u64..s.len()].trim()
+        if !after.is_empty() { s = after }
+    }
+
+    if s.is_empty() { return ParsedRefInterval { low: .None, high: .None } }
+
+    // One-sided upper bound `< 5.7` / `<= 100`
+    if s.starts_with("<") && !s.contains(" - ") && !s.contains(" bis ") && !s.contains(" to ") {
+        let skip: u64 = if s.starts_with("<=") { 2u64 } else { 1u64 }
+        return ParsedRefInterval { low: .None, high: parse_bound_number(s[skip..s.len()].clone()) }
+    }
+    // One-sided lower bound `> 40` / `>= 60`
+    if s.starts_with(">") && !s.contains(" - ") && !s.contains(" bis ") && !s.contains(" to ") {
+        let skip: u64 = if s.starts_with(">=") { 2u64 } else { 1u64 }
+        return ParsedRefInterval { low: parse_bound_number(s[skip..s.len()].clone()), high: .None }
+    }
+
+    let sep: str = s.replace(" bis ", "-").replace(" to ", "-")
+    let dash_opt: Option<u64> = try { .Some(sep.find_from("-", 1u64)?) } catch { NotFound { .. } => .None }
+    if dash_opt is .Some(idx) {
+        let l_opt: Option<f64> = parse_bound_number(sep[0u64..idx].clone())
+        let r_opt: Option<f64> = parse_bound_number(sep[idx + 1u64..sep.len()].clone())
+        if l_opt is .Some(lo) && r_opt is .Some(hi) && lo <= hi {
+            return ParsedRefInterval { low: .Some(lo), high: .Some(hi) }
+        }
+    }
+    ParsedRefInterval { low: .None, high: .None }
+}
+
+/// Computes `(sanity_min, sanity_max)` in the row's displayed unit (US or SI).
+priv fn effective_sanity_bounds(
+    cat: ClinicalCatalog,
+    marker_id_opt: Option<str>,
+    row_unit_raw: str,
+    orig_val: f64,
+    ref_iv: ParsedRefInterval,
+) -> (f64, f64) {
+    let u_norm: str = normalize_unit_with_catalog(cat, row_unit_raw)
+    if marker_id_opt is .Some(mid) {
+        if find_marker_spec(cat, mid) is .Some(spec) {
+            let us_norm: str = normalize_unit_basic(spec.us_unit)
+            let si_norm: str = normalize_unit_basic(spec.si_unit)
+            let lo: f64 = spec.sanity_min_us
+            let hi: f64 = spec.sanity_max_us
+            if !u_norm.is_empty() && u_norm == si_norm && si_norm != us_norm {
+                lo = spec.sanity_min_us * spec.us_to_si_scale + spec.us_to_si_offset
+                hi = spec.sanity_max_us * spec.us_to_si_scale + spec.us_to_si_offset
+            } else if (mid == "testosterone" || mid == "total_testosterone") && u_norm == "ng/ml" {
+                lo = spec.sanity_min_us * 0.01
+                hi = spec.sanity_max_us * 0.01
+            } else if mid == "albumin" && u_norm == "mg/dl" {
+                lo = spec.sanity_min_us * 1000.0
+                hi = spec.sanity_max_us * 1000.0
+            }
+            if lo < hi {
+                // Ensure sanity bounds encompass the parsed reference range cleanly if lab uses an alternate scale
+                let eff_lo: f64 = if lo <= 0.0 { 0.01 } else { lo }
+                let eff_hi: f64 = hi
+                if ref_iv.high is .Some(rh) && rh > eff_hi { eff_hi = rh * 2.5 }
+                if ref_iv.low is .Some(rl) && rl > 0.0 && rl < eff_lo { eff_lo = rl * 0.25 }
+                return (eff_lo, eff_hi)
+            }
+        }
+    }
+    // Fallback sanity bounds from ref range or original magnitude
+    let lo_fb: f64 = match ref_iv.low {
+        .Some(rl) if rl > 0.0 => rl * 0.2
+        _ => if orig_val > 0.0 { orig_val * 0.1 } else { 0.01 }
+    }
+    let hi_fb: f64 = match ref_iv.high {
+        .Some(rh) if rh > 0.0 => rh * 2.5
+        _ => if orig_val > 0.0 { orig_val * 3.0 } else { 100.0 }
+    }
+    if lo_fb < hi_fb { (lo_fb, hi_fb) } else { (0.01, std.num.max(orig_val * 2.0, 100.0)) }
+}
+
+priv fn round_to_decimals(v: f64, decimals: u64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0u64..decimals { p = p * 10.0 }
+    let scaled: f64 = v * p
+    let rounded: f64 = if scaled >= 0.0 { (scaled + 0.5).to_i64().to_f64() } else { (scaled - 0.5).to_i64().to_f64() }
+    rounded / p
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn detect_original_zone(orig_val: f64, ref_iv: ParsedRefInterval, flag_txt: str) -> ClinicalZone {
+    if ref_iv.low is .Some(lo) && orig_val < lo { return .Low }
+    if ref_iv.high is .Some(hi) && orig_val > hi { return .High }
+    let t: str = flag_txt.trim()
+    let k: str = normalize_key(t)
+    if t == "\u{25b2}" || t == "\u{2191}" || t == "\u{2191}\u{2191}" || t == "+" || k == "h" || k == "hh" || k == "high" {
+        return .High
+    }
+    if t == "\u{25bc}" || t == "\u{2193}" || t == "\u{2193}\u{2193}" || t == "-" || k == "l" || k == "ll" || k == "low" {
+        return .Low
+    }
+    .Normal
+}
+
+priv fn render_updated_flag(orig_flag: str, new_zone: ClinicalZone) -> str {
+    let t: str = orig_flag.trim()
+    match new_zone {
+        .Normal => ""
+        .High => {
+            if t == "\u{25b2}" || t == "\u{25bc}" { "\u{25b2}" }
+            else if t == "\u{2191}" || t == "\u{2193}" { "\u{2191}" }
+            else if t == "\u{2191}\u{2191}" || t == "\u{2193}\u{2193}" { "\u{2191}\u{2191}" }
+            else if t == "+" || t == "-" { "+" }
+            else { "H" }
+        }
+        .Low => {
+            if t == "\u{25b2}" || t == "\u{25bc}" { "\u{25bc}" }
+            else if t == "\u{2191}" || t == "\u{2193}" { "\u{2193}" }
+            else if t == "\u{2191}\u{2191}" || t == "\u{2193}\u{2193}" { "\u{2193}\u{2193}" }
+            else if t == "+" || t == "-" { "-" }
+            else { "L" }
+        }
+    }
+}
+
+/// Samples a synthetic value inside `(zone, ref_iv)` clamped to `[smin, smax]`.
+/// In `PreserveZones`, avoids landing within `±20%` of the reference span of `orig_val`.
+priv fn sample_value_for_zone(
+    mut rng: std.rand.Rng,
+    zone: ClinicalZone,
+    orig_val: f64,
+    ref_iv: ParsedRefInterval,
+    smin: f64,
+    smax: f64,
+    decimals: u64,
+    avoid_orig: bool,
+) -> f64 {
+    let (band_lo, band_hi, min_sep): (f64, f64, f64) = match (ref_iv.low, ref_iv.high) {
+        (.Some(rlo), .Some(rhi)) if rhi > rlo => {
+            let span: f64 = rhi - rlo
+            match zone {
+                .Normal => (rlo + 0.15 * span, rhi - 0.15 * span, 0.20 * span)
+                .High => {
+                    let lo_h: f64 = rhi + std.num.max(0.08 * span, 0.01)
+                    let hi_h: f64 = std.num.min(smax, rhi + 0.55 * span)
+                    (lo_h, std.num.max(lo_h, hi_h), 0.15 * span)
+                }
+                .Low => {
+                    let hi_l: f64 = std.num.max(smin, rlo - std.num.max(0.08 * span, 0.01))
+                    let lo_l: f64 = std.num.max(smin, rlo - 0.45 * span)
+                    (std.num.min(lo_l, hi_l), hi_l, 0.15 * span)
+                }
+            }
+        }
+        (.None, .Some(rhi)) => {
+            let span: f64 = std.num.max(rhi - smin, rhi * 0.5)
+            match zone {
+                .Normal | .Low => (std.num.max(smin, rhi * 0.20), rhi * 0.85, 0.18 * span)
+                .High => (rhi * 1.12, std.num.min(smax, rhi * 1.65), 0.15 * span)
+            }
+        }
+        (.Some(rlo), .None) => {
+            let span: f64 = std.num.max(rlo * 0.8, 1.0)
+            match zone {
+                .Normal | .High => (rlo * 1.12, std.num.min(smax, rlo * 1.85), 0.18 * span)
+                .Low => (std.num.max(smin, rlo * 0.45), rlo * 0.88, 0.15 * span)
+            }
+        }
+        _ => {
+            let base: f64 = if orig_val > 0.0 { orig_val } else { (smin + smax) * 0.25 }
+            (std.num.max(smin, base * 0.65), std.num.min(smax, base * 1.45), base * 0.15)
+        }
+    }
+
+    let eff_lo: f64 = clamp_f64(band_lo, smin, smax)
+    let eff_hi: f64 = clamp_f64(band_hi, eff_lo, smax)
+
+    let best: f64 = eff_lo + rng.unit() * (eff_hi - eff_lo)
+    if avoid_orig && eff_hi > eff_lo {
+        let best_dist: f64 = (best - orig_val).abs()
+        for _ in 0u64..12u64 {
+            let cand: f64 = eff_lo + rng.unit() * (eff_hi - eff_lo)
+            let dist: f64 = (cand - orig_val).abs()
+            if dist >= min_sep {
+                best = cand
+                break
+            }
+            if dist > best_dist {
+                best_dist = dist
+                best = cand
+            }
+        }
+    }
+    let rounded: f64 = clamp_f64(round_to_decimals(best, decimals), smin, smax)
+    // Guarantee strict zone boundary even after rounding
+    match zone {
+        .High => {
+            if ref_iv.high is .Some(rhi) && rounded <= rhi {
+                let step: f64 = 1.0
+                for _ in 0u64..decimals { step = step * 0.1 }
+                return clamp_f64(round_to_decimals(rhi + step, decimals), smin, smax)
+            }
+        }
+        .Low => {
+            if ref_iv.low is .Some(rlo) && rounded >= rlo {
+                let step: f64 = 1.0
+                for _ in 0u64..decimals { step = step * 0.1 }
+                return clamp_f64(round_to_decimals(rlo - step, decimals), smin, smax)
+            }
+        }
+        .Normal => {}
+    }
+    rounded
+}
+
+// ============================================================================
+// Coupled Clinical Bounds Post-Pass (`HDL + LDL < TC`, `Iron < TIBC`, `Free T < Total T`, `Direct Bili < Total Bili`)
+// ============================================================================
+
+@derive(Eq)
+priv struct PerturbedRecord {
+    pub page_idx: u64
+    pub block_idx: u64
+    pub marker_id: str
+    pub unit_norm: str
+    pub value: f64
+    pub fp: NumFingerprint
+    pub smin: f64
+    pub smax: f64
+}
+
+/// Converts a hormone measurement (Testosterone) into approximate `ng/dl` equivalent so
+/// `Free T < Total T` works accurately even across mixed `pg/ml` vs `ng/ml` vs `pmol/l` vs `nmol/l`.
+priv fn testosterone_to_ng_dl(val: f64, unit_norm: str) -> Option<f64> {
+    match unit_norm {
+        "ng/dl" => .Some(val)
+        "ng/ml" | "ug/l" => .Some(val * 100.0)
+        "pg/ml" | "ng/l" => .Some(val * 0.1)
+        "nmol/l" => .Some(val / 0.03467)
+        "pmol/l" => .Some(val / 34.67)
+        _ => .None
+    }
+}
+
+priv fn matches_coupled_role(marker_id: str, role: str) -> bool {
+    match role {
+        "total_testosterone" => marker_id == "testosterone" || marker_id == "total_testosterone"
+        "free_testosterone" => marker_id == "free_testosterone" || marker_id == "free_t"
+        "total_bilirubin" => marker_id == "bilirubin" || marker_id == "total_bilirubin"
+        _ => marker_id == role
+    }
+}
+
+priv fn find_record_idx(recs: Vec<PerturbedRecord>, role: str) -> Option<u64> {
+    for i in 0u64..recs.len() {
+        if matches_coupled_role(recs[i].marker_id, role) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn update_record_value(
+    mut doc: DocumentIr,
+    mut recs: Vec<PerturbedRecord>,
+    idx: u64,
+    new_val: f64,
+    mut adjustments: u64,
+) {
+    let r: PerturbedRecord = recs[idx].clone()
+    let clamped: f64 = clamp_f64(round_to_decimals(new_val, r.fp.decimals), r.smin, r.smax)
+    recs[idx].value = clamped
+    doc.pages[r.page_idx].blocks[r.block_idx].text = format_with_fingerprint(r.fp, clamped)
+    adjustments += 1u64
+}
+
+priv fn enforce_coupled_bounds_group(
+    mut doc: DocumentIr,
+    mut recs: Vec<PerturbedRecord>,
+    mut adjustments: u64,
+) {
+    // 1. HDL + LDL < TC (compatible units)
+    if find_record_idx(recs, "tc") is .Some(tc_i) {
+        let hdl_opt: Option<u64> = find_record_idx(recs, "hdl")
+        let ldl_opt: Option<u64> = find_record_idx(recs, "ldl")
+        if hdl_opt is .Some(hdl_i) && ldl_opt is .Some(ldl_i) {
+            let tc_u: str = recs[tc_i].unit_norm.clone()
+            if (tc_u == recs[hdl_i].unit_norm && tc_u == recs[ldl_i].unit_norm) || tc_u.is_empty() {
+                let sum_hl: f64 = recs[hdl_i].value + recs[ldl_i].value
+                if sum_hl >= recs[tc_i].value {
+                    let margin: f64 = std.num.max(sum_hl * 0.15, if tc_u == "mmol/l" { 0.5 } else { 18.0 })
+                    let desired_tc: f64 = sum_hl + margin
+                    if desired_tc <= recs[tc_i].smax {
+                        update_record_value(mut doc, mut recs, tc_i, desired_tc, mut adjustments)
+                    } else {
+                        let avail_ldl: f64 = std.num.max(recs[ldl_i].smin, recs[tc_i].value - recs[hdl_i].value - margin * 0.5)
+                        update_record_value(mut doc, mut recs, ldl_i, avail_ldl, mut adjustments)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Iron < TIBC
+    if find_record_idx(recs, "iron") is .Some(fe_i) && find_record_idx(recs, "tibc") is .Some(tibc_i) {
+        let fe_u: str = recs[fe_i].unit_norm.clone()
+        if fe_u == recs[tibc_i].unit_norm || fe_u.is_empty() {
+            if recs[fe_i].value >= recs[tibc_i].value * 0.90 {
+                let desired_tibc: f64 = recs[fe_i].value * 1.45
+                if desired_tibc <= recs[tibc_i].smax {
+                    update_record_value(mut doc, mut recs, tibc_i, desired_tibc, mut adjustments)
+                } else {
+                    update_record_value(mut doc, mut recs, fe_i, recs[tibc_i].value * 0.55, mut adjustments)
+                }
+            }
+        }
+    }
+
+    // 3. Free Testosterone < Total Testosterone (unit-scale aware; matches `testosterone` & `total_testosterone`!)
+    if find_record_idx(recs, "free_testosterone") is .Some(ft_i) &&
+       find_record_idx(recs, "total_testosterone") is .Some(tt_i) {
+        let ft_ngdl_opt: Option<f64> = testosterone_to_ng_dl(recs[ft_i].value, recs[ft_i].unit_norm)
+        let tt_ngdl_opt: Option<f64> = testosterone_to_ng_dl(recs[tt_i].value, recs[tt_i].unit_norm)
+        if ft_ngdl_opt is .Some(ft_c) && tt_ngdl_opt is .Some(tt_c) {
+            if ft_c >= tt_c * 0.05 {
+                let target_ft_ngdl: f64 = tt_c * 0.02
+                let target_ft_orig_unit: f64 = match recs[ft_i].unit_norm {
+                    "pg/ml" | "ng/l" => target_ft_ngdl * 10.0
+                    "pmol/l" => target_ft_ngdl * 34.67
+                    "ng/ml" | "ug/l" => target_ft_ngdl * 0.01
+                    "nmol/l" => target_ft_ngdl * 0.03467
+                    _ => target_ft_ngdl
+                }
+                update_record_value(mut doc, mut recs, ft_i, target_ft_orig_unit, mut adjustments)
+            }
+        } else if recs[ft_i].value >= recs[tt_i].value {
+            update_record_value(mut doc, mut recs, ft_i, recs[tt_i].value * 0.02, mut adjustments)
+        }
+    }
+
+    // 4. Direct Bilirubin < Total Bilirubin (matches `bilirubin` & `total_bilirubin`!)
+    if find_record_idx(recs, "direct_bilirubin") is .Some(db_i) &&
+       find_record_idx(recs, "total_bilirubin") is .Some(tb_i) {
+        let db_u: str = recs[db_i].unit_norm.clone()
+        if db_u == recs[tb_i].unit_norm || db_u.is_empty() {
+            if recs[db_i].value >= recs[tb_i].value * 0.85 {
+                update_record_value(mut doc, mut recs, db_i, recs[tb_i].value * 0.35, mut adjustments)
+            }
+        }
+    }
+}
+
+/// Partitions `primary_records` into independent subreport buckets (whenever a canonical marker ID
+/// repeats on a later page, such as merged dual-format PDF C) and enforces all coupled physiological
+/// bounds independently on every subreport!
+priv fn enforce_coupled_bounds(
+    mut doc: DocumentIr,
+    recs: Vec<PerturbedRecord>,
+    mut adjustments: u64,
+) {
+    let cur_bucket: Vec<PerturbedRecord> = []
+    let seen_ids: Set<str> = Set.new()
+    for r in recs {
+        let canon_k: str = if r.marker_id == "total_testosterone" {
+            "testosterone"
+        } else if r.marker_id == "total_bilirubin" {
+            "bilirubin"
+        } else {
+            r.marker_id.clone()
+        }
+        if seen_ids.contains(canon_k) && !cur_bucket.is_empty() {
+            enforce_coupled_bounds_group(mut doc, mut cur_bucket, mut adjustments)
+            cur_bucket = []
+            seen_ids = Set.new()
+        }
+        seen_ids.insert(canon_k)
+        cur_bucket.push(r.clone())
+    }
+    if !cur_bucket.is_empty() {
+        enforce_coupled_bounds_group(mut doc, mut cur_bucket, mut adjustments)
+    }
+}
+
+// ============================================================================
+// Public Entrypoint: `perturb_classified_document`
+// ============================================================================
+
+/// Perturbs ONLY `CellRole.ResultValue` and `CellRole.PriorValue` inside classified `BiomarkerTableRow`s,
+/// enforces coupled clinical bounds (`HDL + LDL < TC`, `Iron < TIBC`, `Free T < Total T`),
+/// and re-syncs `plain_text` / raw `.txt` column gaps cleanly.
+pub fn perturb_classified_document(
+    classified_in: ClassifiedDocument,
+    cat: ClinicalCatalog,
+    opts: PerturbOptions,
+) -> (ClassifiedDocument, PerturbStats) needs { std.sys.Random } fails { AppError } {
+    let classified: ClassifiedDocument = classified_in.clone()
+    let rng: std.rand.Rng = make_perturb_rng(opts.seed)?
+    let stats: PerturbStats = PerturbStats {}
+    let primary_records: Vec<PerturbedRecord> = []
+
+    for ri in 0u64..classified.rows.len() {
+        let row: VisualRow = classified.rows[ri].clone()
+        if !(row.zone is .BiomarkerTableRow) {
+            if (row.zone is .UnknownZone) && row.is_scrambled_hint {
+                classified.diagnostics.push(
+                    "UNPERTURBED_ORPHAN_VALUE: page ${row.page_num} y=${std.text.fmt_f64_fixed(row.y_mid, 3u64)} contains detached value/unit in UnknownZone — run `bloodwork inspect --force-ocr` to align rows before perturbation"
+                )
+            }
+            continue
+        }
+
+        // Gather row-level unit, ref_range, and flag cells from explicit structural roles
+        let row_unit_raw: str = ""
+        let ref_iv: ParsedRefInterval = ParsedRefInterval { low: .None, high: .None }
+        let flag_cell_opt: Option<VisualCell> = .None
+        let flag_text: str = ""
+
+        for c in row.cells {
+            let ct: str = classified.doc.pages[c.page_idx].blocks[c.block_idx].text.clone()
+            match c.role {
+                .Unit => {
+                    if row_unit_raw.is_empty() { row_unit_raw = ct }
+                }
+                .RefRange => {
+                    let parsed: ParsedRefInterval = parse_ref_interval(ct)
+                    if parsed.low.is_some() || parsed.high.is_some() {
+                        ref_iv = parsed
+                    }
+                }
+                .Flag => {
+                    flag_cell_opt = .Some(c)
+                    flag_text = ct
+                }
+                _ => {}
+            }
+        }
+
+        // Perturb ONLY `ResultValue` and `PriorValue` cells
+        let new_primary_zone: Option<ClinicalZone> = .None
+        for c in row.cells {
+            if !(c.role is .ResultValue) && !(c.role is .PriorValue) { continue }
+            let orig_text: str = classified.doc.pages[c.page_idx].blocks[c.block_idx].text.clone()
+            let .Some(fp) = capture_num_fingerprint(orig_text) else { continue }
+
+            // Preserve censored detection limits (`<0.5`, `<=0.3`, `>90`) verbatim when enabled
+            if opts.preserve_censored_loq && !fp.comparator.is_empty() {
+                stats.censored_preserved += 1u64
+                continue
+            }
+
+            // If inline unit was attached in suffix and row_unit_raw was empty, extract it for sanity bounds
+            let eff_unit: str = if !row_unit_raw.is_empty() {
+                row_unit_raw.clone()
+            } else {
+                fp.suffix.trim()
+            }
+            let (smin, smax): (f64, f64) = effective_sanity_bounds(cat, row.matched_marker_id, eff_unit, fp.value, ref_iv)
+
+            let target_zone: ClinicalZone = match opts.mode {
+                .ParserDebug => {
+                    // ~13% synthetic abnormal (~6% Low, ~7% High) when ref range exists; decorrelated from true health!
+                    let u: f64 = rng.unit()
+                    if ref_iv.low.is_some() && u < 0.06 { .Low }
+                    else if ref_iv.high.is_some() && u >= 0.06 && u < 0.13 { .High }
+                    else { .Normal }
+                }
+                .PreserveZones => detect_original_zone(fp.value, ref_iv, flag_text)
+            }
+
+            // Always avoid colliding with the original real measurement in BOTH modes!
+            let syn_val: f64 = sample_value_for_zone(mut rng, target_zone, fp.value, ref_iv, smin, smax, fp.decimals, true)
+            let rendered: str = format_with_fingerprint(fp, syn_val)
+            classified.doc.pages[c.page_idx].blocks[c.block_idx].text = rendered
+
+            if c.role is .ResultValue {
+                stats.values_perturbed += 1u64
+                new_primary_zone = .Some(target_zone)
+                if row.matched_marker_id is .Some(mid) {
+                    primary_records.push(PerturbedRecord {
+                        page_idx: c.page_idx,
+                        block_idx: c.block_idx,
+                        marker_id: mid.clone(),
+                        unit_norm: normalize_unit_with_catalog(cat, eff_unit),
+                        value: syn_val,
+                        fp,
+                        smin,
+                        smax,
+                    })
+                }
+            } else {
+                stats.prior_values_perturbed += 1u64
+            }
+        }
+
+        // In ParserDebug mode, update Flag cell to match synthetic zone so flags stay consistent
+        if (opts.mode is .ParserDebug) && new_primary_zone is .Some(nz) {
+            if flag_cell_opt is .Some(fc) {
+                let updated_flag: str = render_updated_flag(flag_text, nz)
+                if updated_flag != flag_text.trim() {
+                    classified.doc.pages[fc.page_idx].blocks[fc.block_idx].text = updated_flag
+                    stats.flags_updated += 1u64
+                }
+            }
+        }
+    }
+
+    // Post-pass: enforce coupled clinical bounds per subreport (`HDL + LDL < TC`, `Iron < TIBC`, `Free T < Total T`, `Direct Bili < Total Bili`)
+    enforce_coupled_bounds(mut classified.doc, primary_records, mut stats.coupled_adjustments)
+
+    // Re-sync `plain_text` deterministically from updated `pages[].blocks[]`
+    if classified.is_raw_text_mode {
+        classified.doc.plain_text = reconstruct_raw_text_lines(classified.doc, classified.raw_lines)
+    } else {
+        classified.doc.plain_text = reconstruct_docir_plain_text(classified.doc)
+    }
+
+    (classified, stats)
+}

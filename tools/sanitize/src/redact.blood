@@ -1,0 +1,2132 @@
+/// Future-shippable PII Redaction & 2D Structural Block-Classifier Module.
+/// ZERO dependency on `perturb.blood` — can be extracted directly into a shippable package.
+///
+/// Pipeline:
+///   1. Layer 0: `source_path` / filename scrubbing
+///   2. 2D visual row clustering (`pages[].blocks[]` by `(page, mid_y)` tolerance)
+///      or column-preserving raw `.txt` splitting (`\t` or `>= 2` spaces)
+///   3. Explicit structural zone & cell-role classification:
+///      `HeaderFooterZone`, `MetadataKVRow`, `BiomarkerTableRow`, `ProseOrLegendRow`, `UnknownZone`
+///   4. Layer 1: `sanitize.toml` secrets (exact + umlaut-folded + OCR `damerau_levenshtein <= 1`
+///      for tokens >= 5 chars, wiped via `std.text.zeroize`) + German lab regexes +
+///      Clinical Allowlist Guard + keyed BLAKE3/HMAC format-preserving pseudonymization +
+///      fail-closed `UnknownZone` scrubbing
+///   5. Deterministic `plain_text` regeneration (mirroring `native/pdf_mac.m`) & `>= 2` space gap preservation
+namespace sanitize
+
+/// Personal PII blocklist loaded from gitignored `sanitize.toml`.
+/// Call `wipe_secrets(mut cfg)` when finished to zeroize all secret string buffers in memory.
+@derive(Eq)
+pub struct SecretsConfig {
+    pub key_passphrase: Option<str> = .None
+    pub patient_names: Vec<str> = []
+    pub doctor_names: Vec<str> = []
+    pub org_names: Vec<str> = []
+    pub addresses: Vec<str> = []
+    pub ids: Vec<str> = []
+    pub phones: Vec<str> = []
+    pub emails: Vec<str> = []
+    pub ibans: Vec<str> = []
+    pub dobs: Vec<str> = []
+    pub extra_terms: Vec<str> = []
+}
+
+/// Configuration for `redact_document` / `redact_raw_text`.
+@derive(Copy, Eq)
+pub struct RedactOptions {
+    pub doc_index: u64 = 1u64
+    /// Optional keyed pseudonymization seed (if `.None`, draws 32 bytes from `std.sys.Random`).
+    pub key_seed: Option<u64> = .None
+    /// Optional batch-consistent day shift for clinical dates (DOB is ALWAYS uncorrelated `01.01.1970`).
+    /// When `.None` and `scrub_unshifted_dates` is true, clinical dates are replaced with a neutral synthetic date.
+    pub clinical_date_shift_days: Option<i64> = .None
+    pub scrub_unshifted_dates: bool = true
+    pub synthetic_dob_year: i32 = 1970i32
+    pub synthetic_dob_month: u8 = 1u8
+    pub synthetic_dob_day: u8 = 1u8
+    pub fail_closed_unknown_zone: bool = true
+}
+
+/// Explicit zeroization of all loaded personal secrets in memory.
+pub fn wipe_secrets(mut cfg: SecretsConfig) {
+    if cfg.key_passphrase is .Some(kp) {
+        let owned_kp: str = kp.clone()
+        std.text.zeroize(mut owned_kp)
+    }
+    cfg.key_passphrase = .None
+    for i in 0u64..cfg.patient_names.len() { std.text.zeroize(mut cfg.patient_names[i]) }
+    for i in 0u64..cfg.doctor_names.len() { std.text.zeroize(mut cfg.doctor_names[i]) }
+    for i in 0u64..cfg.org_names.len() { std.text.zeroize(mut cfg.org_names[i]) }
+    for i in 0u64..cfg.addresses.len() { std.text.zeroize(mut cfg.addresses[i]) }
+    for i in 0u64..cfg.ids.len() { std.text.zeroize(mut cfg.ids[i]) }
+    for i in 0u64..cfg.phones.len() { std.text.zeroize(mut cfg.phones[i]) }
+    for i in 0u64..cfg.emails.len() { std.text.zeroize(mut cfg.emails[i]) }
+    for i in 0u64..cfg.ibans.len() { std.text.zeroize(mut cfg.ibans[i]) }
+    for i in 0u64..cfg.dobs.len() { std.text.zeroize(mut cfg.dobs[i]) }
+    for i in 0u64..cfg.extra_terms.len() { std.text.zeroize(mut cfg.extra_terms[i]) }
+    cfg.patient_names.clear()
+    cfg.doctor_names.clear()
+    cfg.org_names.clear()
+    cfg.addresses.clear()
+    cfg.ids.clear()
+    cfg.phones.clear()
+    cfg.emails.clear()
+    cfg.ibans.clear()
+    cfg.dobs.clear()
+    cfg.extra_terms.clear()
+}
+
+priv fn toml_str_list(tbl_opt: Option<toml.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(tbl) = tbl_opt else { return out }
+    let .Some(arr) = tbl.get_array(key) else { return out }
+    for item in arr {
+        match item {
+            toml.Value.Str { v } => {
+                let t: str = v.trim()
+                if !t.is_empty() { out.push(t) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses `sanitize.toml` text into `SecretsConfig`.
+pub fn parse_secrets_toml(toml_text: str) -> SecretsConfig fails { AppError } {
+    let root: toml.Value = try { toml.parse(toml_text)? } catch {
+        e => fail AppError { message: "failed parsing secrets TOML: ${std.text.show(e)}" }
+    }
+    let secrets_tbl: Option<toml.Value> = root.get_table("secrets")
+    let key_passphrase: Option<str> = match secrets_tbl {
+        .Some(st) => match st.get_str("key") {
+            .Some(k) if !k.trim().is_empty() => .Some(k.trim())
+            _ => .None
+        }
+        .None => .None
+    }
+    let patient_tbl: Option<toml.Value> = root.get_table("patient")
+    let providers_tbl: Option<toml.Value> = root.get_table("providers")
+    let extra_tbl: Option<toml.Value> = root.get_table("extra")
+
+    SecretsConfig {
+        key_passphrase,
+        patient_names: toml_str_list(patient_tbl, "names"),
+        dobs: toml_str_list(patient_tbl, "dobs"),
+        addresses: toml_str_list(patient_tbl, "addresses"),
+        ids: toml_str_list(patient_tbl, "ids"),
+        phones: toml_str_list(patient_tbl, "phones"),
+        emails: toml_str_list(patient_tbl, "emails"),
+        ibans: toml_str_list(patient_tbl, "ibans"),
+        doctor_names: toml_str_list(providers_tbl, "doctors"),
+        org_names: toml_str_list(providers_tbl, "orgs"),
+        extra_terms: toml_str_list(extra_tbl, "terms"),
+    }
+}
+
+/// Loads `sanitize.toml` from disk and immediately zeroizes the raw TOML file string.
+pub fn load_secrets_file(path: str) -> SecretsConfig needs { std.sys.Fs } fails { AppError } {
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: "failed reading secrets file '$path' ($p): ${std.text.show(kind)}" }
+        std.Malformed { .. } => fail AppError { message: "secrets file '$path' is not valid UTF-8" }
+    }
+    let cfg: SecretsConfig = parse_secrets_toml(raw)?
+    std.text.zeroize(mut raw)
+    cfg
+}
+
+// ============================================================================
+// Layer 0: Filename / `source_path` scrubbing
+// ============================================================================
+
+/// Scrubs any real directory paths or patient-identifying filenames from `source_path`.
+pub fn scrub_source_path(raw_path: str, doc_index: u64) -> str {
+    let t: str = raw_path.trim()
+    let ext: str = "pdf"
+    if !t.is_empty() {
+        let low: str = std.text.ascii_lower_str(t)
+        if low.ends_with(".docir.json") { ext = "docir.json" }
+        else if low.ends_with(".json") { ext = "json" }
+        else if low.ends_with(".txt") { ext = "txt" }
+        else if low.ends_with(".csv") { ext = "csv" }
+        else if low.ends_with(".tsv") { ext = "tsv" }
+        else if low.ends_with(".pdf") { ext = "pdf" }
+    }
+    let idx_s: str = if doc_index < 10u64 { "0$doc_index" } else { "$doc_index" }
+    "sanitized_report_$idx_s.$ext"
+}
+
+// ============================================================================
+// Keyed Format-Preserving Pseudonymization (BLAKE3-keyed + HMAC-SHA256 + Secret<[u8; 32]>)
+// ============================================================================
+
+/// Derives a 32-byte pseudonymization key (from explicit `--seed`, `[secrets] key` passphrase,
+/// or OS CSPRNG) wrapped in Blood's linear `std.crypto.Secret<[u8; 32]>` so key bytes are wiped on exit.
+pub fn derive_pseudonym_secret(key_seed: Option<u64>, key_passphrase: Option<str>) -> std.crypto.Secret<[u8; 32]> needs { std.sys.Random } fails { AppError } {
+    let raw_key: [u8; 32] = match key_seed {
+        .Some(seed) => {
+            let mat: Vec<u8> = std.rand.stream_bytes(seed, 32u64)
+            std.hash.blake3_derive_key("bloodwork.sanitize.pseudonym.v1", mat.view_of())
+        }
+        .None => match key_passphrase {
+            .Some(pass) if !pass.trim().is_empty() => {
+                let mat: Vec<u8> = std.bytes.of_str(pass.trim())
+                std.hash.blake3_derive_key("bloodwork.sanitize.pseudonym.v1", mat.view_of())
+            }
+            _ => {
+                let rbytes: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch {
+                    e => fail AppError { message: "OS CSPRNG failed generating pseudonym key: ${std.text.show(e)}" }
+                }
+                std.hash.blake3_derive_key("bloodwork.sanitize.pseudonym.v1", rbytes.view_of())
+            }
+        }
+    }
+    std.crypto.Secret.new(move raw_key)
+}
+
+/// Format-preserving keyed digit/alnum pseudonymization (`123456-78` -> `904182-15`,
+/// preserving punctuation, separators, casing, and length consistently across all pages/files).
+pub fn pseudonymize_id_with_key(key: [u8], domain: str, raw_id: str) -> str {
+    let t: str = raw_id.trim()
+    if t.is_empty() { return "" }
+    let payload: str = "$domain|${fold_token_for_match(t)}"
+    let digest: [u8; 32] = if key.len() == 32u64 {
+        let k32: [u8; 32] = [
+            key[0u64], key[1u64], key[2u64], key[3u64], key[4u64], key[5u64], key[6u64], key[7u64],
+            key[8u64], key[9u64], key[10u64], key[11u64], key[12u64], key[13u64], key[14u64], key[15u64],
+            key[16u64], key[17u64], key[18u64], key[19u64], key[20u64], key[21u64], key[22u64], key[23u64],
+            key[24u64], key[25u64], key[26u64], key[27u64], key[28u64], key[29u64], key[30u64], key[31u64],
+        ]
+        std.hash.blake3_keyed(k32, std.bytes.of_str(payload).view_of())
+    } else {
+        std.crypto.hmac_sha256(key, std.bytes.of_str(payload).view_of())
+    }
+    // Also chain an HMAC-SHA256 second block if string > 32 chars
+    let digest2: [u8; 32] = std.crypto.hmac_sha256(key, std.bytes.of_str("ext|$payload").view_of())
+
+    let out: str = ""
+    let k_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let dec: std.text.Decoded = std.text.decode_char(t, i)
+        let cp: u32 = dec.c
+        let hash_b: u8 = if k_idx < 32u64 { digest[k_idx] } else { digest2[k_idx % 32u64] }
+        if cp >= 48u32 && cp <= 57u32 {
+            // Preserve non-zero leading digit when original first digit was non-zero
+            let d: u8 = if k_idx == 0u64 && cp != 48u32 {
+                (hash_b % 9u8) + 1u8
+            } else {
+                hash_b % 10u8
+            }
+            out.push_byte('0' + d)
+            k_idx += 1u64
+        } else if cp >= 65u32 && cp <= 90u32 {
+            // Keep IBAN country prefix `DE` intact if domain == "iban" and i < 2
+            if domain == "iban" && i < 2u64 {
+                out.push_byte(cp.to_u8())
+            } else {
+                out.push_byte('A' + (hash_b % 26u8))
+            }
+            k_idx += 1u64
+        } else if cp >= 97u32 && cp <= 122u32 {
+            out.push_byte('a' + (hash_b % 26u8))
+            k_idx += 1u64
+        } else {
+            out.push(t[i..i + dec.len])
+        }
+        i += dec.len
+    }
+    out
+}
+
+/// Consistent surrogate name generator preserving `LAST, FIRST` vs `First Last` and honorifics.
+pub fn surrogate_patient_name(original: str) -> str {
+    let t: str = original.trim()
+    if t.contains(",") {
+        // Check if mostly uppercase like `MUSTERMANN, MAX`
+        let upper_cnt: u64 = 0u64
+        let alpha_cnt: u64 = 0u64
+        for i in 0u64..t.len() {
+            let b: u8 = t.byte(i)
+            if b >= 'A' && b <= 'Z' { upper_cnt += 1u64; alpha_cnt += 1u64 }
+            else if b >= 'a' && b <= 'z' { alpha_cnt += 1u64 }
+        }
+        if alpha_cnt > 0u64 && upper_cnt * 2u64 >= alpha_cnt {
+            return "MUSTERMANN, MAX"
+        }
+        return "Mustermann, Max"
+    }
+    let low: str = std.text.ascii_lower_str(t)
+    if low.starts_with("herr ") { return "Herr Max Mustermann" }
+    if low.starts_with("frau ") { return "Frau Erika Mustermann" }
+    "Max Mustermann"
+}
+
+pub fn surrogate_doctor_name(original: str) -> str {
+    let low: str = std.text.ascii_lower_str(original.trim())
+    if low.contains("prof") {
+        if low.contains("med") { return "Prof. Dr. med. Erika Muster" }
+        return "Prof. Dr. Erika Muster"
+    }
+    if low.contains("med") { return "Dr. med. Erika Muster" }
+    if low.contains("dr.") || low.starts_with("dr ") { return "Dr. Erika Muster" }
+    "Dr. med. Erika Muster"
+}
+
+// ============================================================================
+// Calendar Date Parsing, Shifting (`std.time.add_days`), and Formatting
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum DateFmt {
+    DmyDot
+    IsoDash
+    MdySlash
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParsedDateSpan {
+    pub start: u64
+    pub end: u64
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub fmt: DateFmt
+}
+
+priv fn parse_u64_ascii(s: view str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn make_std_date(yyyy: i32, mm: u8, dd: u8) -> Option<std.time.Date> {
+    if mm < 1u8 || mm > 12u8 || dd < 1u8 || dd > 31u8 || yyyy < 1900i32 || yyyy > 2199i32 {
+        return .None
+    }
+    let m_ref: std.time.Month = mm
+    let d_ref: std.time.Day = dd
+    (try std.time.date(yyyy, m_ref, d_ref)).ok()
+}
+
+priv fn fmt_2d(v: u8) -> str {
+    if v < 10u8 { "0$v" } else { "$v" }
+}
+
+pub fn format_date_parts(year: i32, month: u8, day: u8, fmt: DateFmt) -> str {
+    let ms: str = fmt_2d(month)
+    let ds: str = fmt_2d(day)
+    match fmt {
+        .DmyDot => "$ds.$ms.$year"
+        .IsoDash => "$year-$ms-$ds"
+        .MdySlash => "$ms/$ds/$year"
+    }
+}
+
+/// Shifts `(year, month, day)` by `delta_days` using `std.time.date` + `std.time.add_days`.
+pub fn shift_date_str(year: i32, month: u8, day: u8, fmt: DateFmt, delta_days: i64) -> str {
+    let .Some(d0) = make_std_date(year, month, day) else {
+        return format_date_parts(year, month, day, fmt)
+    }
+    let shifted: std.time.Date = std.time.add_days(d0, delta_days)
+    format_date_parts(shifted.year, shifted.month, shifted.day, fmt)
+}
+
+/// Finds all 10-char calendar dates (`DD.MM.YYYY`, `YYYY-MM-DD`, `MM/DD/YYYY`) in `s`.
+pub fn find_date_spans(s: str) -> Vec<ParsedDateSpan> {
+    let out: Vec<ParsedDateSpan> = []
+    if s.len() < 10u64 { return out }
+    let i: u64 = 0u64
+    while i + 10u64 <= s.len() {
+        if !s.is_char_boundary(i) || !s.is_char_boundary(i + 10u64) {
+            i += 1u64
+            continue
+        }
+        let prev_dig: bool = i > 0u64 && std.text.is_ascii_digit(s.byte(i - 1u64))
+        let next_dig: bool = i + 10u64 < s.len() && std.text.is_ascii_digit(s.byte(i + 10u64))
+        if prev_dig || next_dig {
+            i += 1u64
+            continue
+        }
+        let sub: view str = s[i..i + 10u64]
+        let matched: Option<ParsedDateSpan> = .None
+        if sub.byte(2u64) == '.' && sub.byte(5u64) == '.' {
+            if parse_u64_ascii(sub[0u64..2u64]) is .Some(dd) &&
+               parse_u64_ascii(sub[3u64..5u64]) is .Some(mm) &&
+               parse_u64_ascii(sub[6u64..10u64]) is .Some(yy) {
+                if make_std_date(yy.to_i32(), mm.to_u8(), dd.to_u8()).is_some() {
+                    matched = .Some(ParsedDateSpan { start: i, end: i + 10u64, year: yy.to_i32(), month: mm.to_u8(), day: dd.to_u8(), fmt: .DmyDot })
+                }
+            }
+        } else if sub.byte(4u64) == '-' && sub.byte(7u64) == '-' {
+            if parse_u64_ascii(sub[0u64..4u64]) is .Some(yy) &&
+               parse_u64_ascii(sub[5u64..7u64]) is .Some(mm) &&
+               parse_u64_ascii(sub[8u64..10u64]) is .Some(dd) {
+                if make_std_date(yy.to_i32(), mm.to_u8(), dd.to_u8()).is_some() {
+                    matched = .Some(ParsedDateSpan { start: i, end: i + 10u64, year: yy.to_i32(), month: mm.to_u8(), day: dd.to_u8(), fmt: .IsoDash })
+                }
+            }
+        } else if sub.byte(2u64) == '/' && sub.byte(5u64) == '/' {
+            if parse_u64_ascii(sub[0u64..2u64]) is .Some(a) &&
+               parse_u64_ascii(sub[3u64..5u64]) is .Some(b) &&
+               parse_u64_ascii(sub[6u64..10u64]) is .Some(yy) {
+                if make_std_date(yy.to_i32(), a.to_u8(), b.to_u8()).is_some() {
+                    matched = .Some(ParsedDateSpan { start: i, end: i + 10u64, year: yy.to_i32(), month: a.to_u8(), day: b.to_u8(), fmt: .MdySlash })
+                } else if make_std_date(yy.to_i32(), b.to_u8(), a.to_u8()).is_some() {
+                    matched = .Some(ParsedDateSpan { start: i, end: i + 10u64, year: yy.to_i32(), month: b.to_u8(), day: a.to_u8(), fmt: .MdySlash })
+                }
+            }
+        }
+        if matched is .Some(sp) {
+            out.push(sp)
+            i = sp.end
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 2D Visual Row Clustering & Raw `.txt` Column Parsing
+// ============================================================================
+
+/// Parses raw plain text (`.txt` / `bloodwork text`) into a synthetic `DocumentIr`
+/// PLUS `Vec<RawTextLine>` recording exact inter-column separators (`\t` or `>= 2` spaces),
+/// mirroring `bloodwork/src/layout.blood:split_columns`.
+pub fn parse_raw_text_document(source_path: str, plain_text: str) -> (DocumentIr, Vec<RawTextLine>) {
+    let raw_lines_str: Vec<str> = plain_text.lines()
+    let total_lines: u64 = if raw_lines_str.is_empty() { 1u64 } else { raw_lines_str.len() }
+    let max_cols: u64 = 80u64
+    for ln in raw_lines_str {
+        let c: u64 = std.text.char_count(ln)
+        if c > max_cols { max_cols = c }
+    }
+    let max_cols_f: f64 = max_cols.to_f64()
+    let total_lines_f: f64 = total_lines.to_f64()
+    let line_h: f64 = 1.0 / total_lines_f
+
+    let blocks: Vec<TextBlock> = []
+    let raw_lines: Vec<RawTextLine> = []
+
+    for line_idx in 0u64..raw_lines_str.len() {
+        let ln: str = raw_lines_str[line_idx].clone()
+        let y_pos: f64 = line_idx.to_f64() / total_lines_f
+        let uses_tabs: bool = ln.contains("\t")
+        let spans: Vec<RawTextSpan> = []
+
+        let i: u64 = 0u64
+        let col: u64 = 0u64
+        let in_tok: bool = false
+        let tok_start_col: u64 = 0u64
+        let tok_text: str = ""
+        let pending_sep: str = ""
+        let pending_spaces: u64 = 0u64
+        let sep_for_tok: str = ""
+
+        while i < ln.len() {
+            let dec: std.text.Decoded = std.text.decode_char(ln, i)
+            let cp: u32 = dec.c
+            if cp == 0x0du32 {
+                i += dec.len
+                continue
+            }
+            if cp == 0x09u32 || cp == 0x20u32 {
+                if !in_tok {
+                    pending_sep.push(ln[i..i + dec.len])
+                } else {
+                    if cp == 0x09u32 {
+                        // Flush current token on tab
+                        let trimmed: str = tok_text.trim()
+                        if !trimmed.is_empty() {
+                            let blk_idx: u64 = blocks.len()
+                            let w_chars: u64 = std.num.max(std.text.char_count(trimmed), 1u64)
+                            blocks.push(TextBlock {
+                                x: tok_start_col.to_f64() / max_cols_f,
+                                y: y_pos,
+                                w: w_chars.to_f64() / max_cols_f,
+                                h: line_h,
+                                text: trimmed,
+                                confidence: 1.0,
+                            })
+                            spans.push(RawTextSpan {
+                                block_idx: blk_idx,
+                                lead_sep: sep_for_tok.clone(),
+                                orig_col_start: tok_start_col,
+                                orig_width: w_chars,
+                            })
+                        }
+                        in_tok = false
+                        tok_text = ""
+                        pending_sep = "\t"
+                        pending_spaces = 0u64
+                    } else {
+                        pending_spaces += 1u64
+                        if pending_spaces >= 2u64 {
+                            // Flush current token on >= 2 spaces (matches `split_columns`)
+                            let trimmed: str = tok_text.trim()
+                            if !trimmed.is_empty() {
+                                let blk_idx: u64 = blocks.len()
+                                let w_chars: u64 = std.num.max(std.text.char_count(trimmed), 1u64)
+                                blocks.push(TextBlock {
+                                    x: tok_start_col.to_f64() / max_cols_f,
+                                    y: y_pos,
+                                    w: w_chars.to_f64() / max_cols_f,
+                                    h: line_h,
+                                    text: trimmed,
+                                    confidence: 1.0,
+                                })
+                                spans.push(RawTextSpan {
+                                    block_idx: blk_idx,
+                                    lead_sep: sep_for_tok.clone(),
+                                    orig_col_start: tok_start_col,
+                                    orig_width: w_chars,
+                                })
+                            }
+                            in_tok = false
+                            tok_text = ""
+                            pending_sep = "  "
+                            pending_spaces = 0u64
+                        }
+                    }
+                }
+                col += if cp == 0x09u32 { 4u64 } else { 1u64 }
+                i += dec.len
+                continue
+            }
+
+            if !in_tok {
+                in_tok = true
+                tok_start_col = col
+                sep_for_tok = pending_sep.clone()
+                pending_sep = ""
+                pending_spaces = 0u64
+                tok_text = ""
+            } else if pending_spaces == 1u64 {
+                tok_text.push_byte(' ')
+                pending_spaces = 0u64
+            }
+            tok_text.push(ln[i..i + dec.len])
+            col += 1u64
+            i += dec.len
+        }
+
+        if in_tok {
+            let trimmed: str = tok_text.trim()
+            if !trimmed.is_empty() {
+                let blk_idx: u64 = blocks.len()
+                let w_chars: u64 = std.num.max(std.text.char_count(trimmed), 1u64)
+                blocks.push(TextBlock {
+                    x: tok_start_col.to_f64() / max_cols_f,
+                    y: y_pos,
+                    w: w_chars.to_f64() / max_cols_f,
+                    h: line_h,
+                    text: trimmed,
+                    confidence: 1.0,
+                })
+                spans.push(RawTextSpan {
+                    block_idx: blk_idx,
+                    lead_sep: sep_for_tok.clone(),
+                    orig_col_start: tok_start_col,
+                    orig_width: w_chars,
+                })
+            }
+        }
+
+        raw_lines.push(RawTextLine {
+            raw_original: ln,
+            spans,
+            uses_tabs,
+        })
+    }
+
+    let pages: Vec<DocPage> = if blocks.is_empty() {
+        []
+    } else {
+        [DocPage {
+            page_num: 1u64,
+            width: 612.0,
+            height: 792.0,
+            blocks,
+        }]
+    }
+    let doc: DocumentIr = DocumentIr {
+        source_path: source_path.clone(),
+        media_type: "text/plain",
+        extractor: "sanitize-text",
+        plain_text: plain_text.clone(),
+        pages,
+    }
+    (doc, raw_lines)
+}
+
+@derive(Copy, Eq)
+priv struct IndexedBlock {
+    pub block_idx: u64
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub mid_y: f64
+}
+
+/// Clusters `doc.pages[].blocks[]` into 2D `VisualRow`s by `(page, mid_y)` tolerance
+/// (`max(0.0065, h * 0.50)` — matching `native/pdf_mac.m:reconstruct_plain_text`),
+/// sorting rows top-to-bottom and cells left-to-right by `x`.
+pub fn cluster_document_rows(doc: DocumentIr, mut diagnostics: Vec<str>) -> Vec<VisualRow> {
+    let all_rows: Vec<VisualRow> = []
+    for p_idx in 0u64..doc.pages.len() {
+        let page: DocPage = doc.pages[p_idx].clone()
+        if page.blocks.is_empty() { continue }
+
+        let items: Vec<IndexedBlock> = []
+        for b_idx in 0u64..page.blocks.len() {
+            let b: TextBlock = page.blocks[b_idx].clone()
+            if b.text.trim().is_empty() { continue }
+            items.push(IndexedBlock {
+                block_idx: b_idx,
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+                mid_y: b.y + b.h * 0.5,
+            })
+        }
+        if items.is_empty() { continue }
+
+        // Insertion sort by (mid_y, x) for deterministic total ordering on floats
+        for i in 1u64..items.len() {
+            let key: IndexedBlock = items[i]
+            let j: u64 = i
+            while j > 0u64 {
+                let prev: IndexedBlock = items[j - 1u64]
+                let greater: bool = (prev.mid_y > key.mid_y) || (prev.mid_y == key.mid_y && prev.x > key.x)
+                if greater {
+                    items[j] = prev
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            items[j] = key
+        }
+
+        let cur_cells: Vec<VisualCell> = []
+        let anchor_y: f64 = items[0u64].mid_y
+        let row_tol: f64 = std.num.max(0.0065, items[0u64].h * 0.50)
+        let row_ymin: f64 = items[0u64].y
+        let row_ymax: f64 = items[0u64].y + items[0u64].h
+
+        for idx in 0u64..items.len() {
+            let it: IndexedBlock = items[idx]
+            let dy: f64 = (it.mid_y - anchor_y).abs()
+            let eff_tol: f64 = std.num.max(row_tol, it.h * 0.50)
+            if !cur_cells.is_empty() && dy > eff_tol {
+                let row: VisualRow = finalize_visual_row(p_idx, page.page_num, anchor_y, row_ymin, row_ymax, cur_cells)
+                if row.is_scrambled_hint {
+                    diagnostics.push("SCRAMBLED_OCR_HINT: page ${page.page_num} y=${std.text.fmt_f64_fixed(anchor_y, 3u64)} has overlapping horizontal block geometry")
+                }
+                all_rows.push(row)
+                cur_cells = []
+                anchor_y = it.mid_y
+                row_tol = std.num.max(0.0065, it.h * 0.50)
+                row_ymin = it.y
+                row_ymax = it.y + it.h
+            }
+            if cur_cells.is_empty() {
+                anchor_y = it.mid_y
+                row_tol = std.num.max(0.0065, it.h * 0.50)
+                row_ymin = it.y
+                row_ymax = it.y + it.h
+            } else {
+                if it.y < row_ymin { row_ymin = it.y }
+                if it.y + it.h > row_ymax { row_ymax = it.y + it.h }
+            }
+            cur_cells.push(VisualCell {
+                page_idx: p_idx,
+                block_idx: it.block_idx,
+                x: it.x,
+                y: it.y,
+                w: it.w,
+                h: it.h,
+                role: .Unknown,
+            })
+        }
+
+        if !cur_cells.is_empty() {
+            let row: VisualRow = finalize_visual_row(p_idx, page.page_num, anchor_y, row_ymin, row_ymax, cur_cells)
+            if row.is_scrambled_hint {
+                diagnostics.push("SCRAMBLED_OCR_HINT: page ${page.page_num} y=${std.text.fmt_f64_fixed(anchor_y, 3u64)} has overlapping horizontal block geometry")
+            }
+            all_rows.push(row)
+        }
+    }
+    all_rows
+}
+
+priv fn finalize_visual_row(
+    page_idx: u64,
+    page_num: u64,
+    y_mid: f64,
+    y_min: f64,
+    y_max: f64,
+    cells_in: Vec<VisualCell>,
+) -> VisualRow {
+    let cells: Vec<VisualCell> = cells_in.clone()
+    // Sort cells left-to-right by x
+    for i in 1u64..cells.len() {
+        let key: VisualCell = cells[i]
+        let j: u64 = i
+        while j > 0u64 && cells[j - 1u64].x > key.x {
+            cells[j] = cells[j - 1u64]
+            j -= 1u64
+        }
+        cells[j] = key
+    }
+    // Check for horizontal overlap indicative of scrambled/double-layered OCR
+    let scrambled: bool = false
+    for i in 1u64..cells.len() {
+        let prev: VisualCell = cells[i - 1u64]
+        let cur: VisualCell = cells[i]
+        if prev.w > 0.0 && (prev.x + prev.w) > (cur.x + 0.015) {
+            scrambled = true
+        }
+    }
+    VisualRow {
+        page_idx,
+        page_num,
+        y_mid,
+        y_min,
+        y_max,
+        zone: .UnknownZone,
+        meta_kind: .Other,
+        matched_marker_id: .None,
+        cells,
+        is_scrambled_hint: scrambled,
+    }
+}
+
+/// Regenerates `doc.plain_text` deterministically from `doc.pages[].blocks[]`,
+/// mirroring `native/pdf_mac.m:reconstruct_plain_text` so `blocks[]` and `plain_text` NEVER diverge.
+pub fn reconstruct_docir_plain_text(doc: DocumentIr) -> str {
+    let diag: Vec<str> = []
+    let rows: Vec<VisualRow> = cluster_document_rows(doc, mut diag)
+    let out: str = ""
+    let prev_page: Option<u64> = .None
+    for row in rows {
+        if prev_page is .Some(pp) && pp != row.page_idx {
+            out.push("\n")
+        }
+        prev_page = .Some(row.page_idx)
+        for ci in 0u64..row.cells.len() {
+            if ci > 0u64 { out.push_byte('\t') }
+            let cell: VisualCell = row.cells[ci]
+            out.push(doc.pages[cell.page_idx].blocks[cell.block_idx].text)
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Re-renders raw `.txt` lines from transformed `doc.pages[0].blocks[]` while guaranteeing
+/// **`>= 2` spaces** (or `\t`) between every pair of adjacent columns so `split_columns` never collapses!
+pub fn reconstruct_raw_text_lines(doc: DocumentIr, raw_lines: Vec<RawTextLine>) -> str {
+    let out: str = ""
+    for li in 0u64..raw_lines.len() {
+        let rl: RawTextLine = raw_lines[li].clone()
+        if rl.spans.is_empty() || doc.pages.is_empty() {
+            out.push(rl.raw_original)
+        } else {
+            let line_buf: str = ""
+            let cur_col: u64 = 0u64
+            let emitted_any: bool = false
+            for si in 0u64..rl.spans.len() {
+                let sp: RawTextSpan = rl.spans[si].clone()
+                let cell_text: str = doc.pages[0u64].blocks[sp.block_idx].text.clone()
+                if cell_text.is_empty() { continue }
+                if !emitted_any {
+                    line_buf.push(sp.lead_sep)
+                    cur_col += std.text.char_count(sp.lead_sep)
+                } else if sp.lead_sep.contains("\t") {
+                    line_buf.push(sp.lead_sep)
+                    cur_col += 4u64
+                } else {
+                    // Preserve original column alignment when it fits, ALWAYS enforcing >= 2 spaces!
+                    let eff_gap: u64 = if sp.orig_col_start >= cur_col + 2u64 {
+                        sp.orig_col_start - cur_col
+                    } else {
+                        2u64
+                    }
+                    for _ in 0u64..eff_gap { line_buf.push_byte(' ') }
+                    cur_col += eff_gap
+                }
+                line_buf.push(cell_text)
+                cur_col += std.text.char_count(cell_text)
+                emitted_any = true
+            }
+            out.push(line_buf)
+        }
+        if li + 1u64 < raw_lines.len() {
+            out.push_byte('\n')
+        }
+    }
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    out
+}
+
+// ============================================================================
+// Cell-Level Lexical Helpers (Numbers, Flags, Ranges, Metadata Keys)
+// ============================================================================
+
+/// Returns true if `s` is an abnormal/normal clinical flag token (`H`, `L`, `▲`, `▼`, `↑`, `↓`, `↑↑`, `+`, `-`, `*`).
+pub fn is_flag_cell(s: str) -> bool {
+    let t: str = s.trim()
+    if t.is_empty() || t.contains("/") || t.contains("%") { return false }
+    if t == "\u{25b2}" || t == "\u{25b4}" || t == "\u{25bc}" || t == "\u{25be}" ||
+       t == "\u{2191}" || t == "\u{2193}" || t == "\u{2191}\u{2191}" || t == "\u{2193}\u{2193}" ||
+       t == "+" || t == "-" || t == "++" || t == "--" || t == "*" || t == "!" {
+        return true
+    }
+    let k: str = normalize_key(t)
+    k == "h" || k == "l" || k == "hh" || k == "ll" || k == "high" || k == "low" || k == "hi" || k == "lo" ||
+    k == "a" || k == "v" || k == "abn" || k == "normal"
+}
+
+/// Returns true if `s` looks like a reference interval (`65 - 99`, `3,9 bis 5,5`, `< 5.7`, `>= 60`, `4.3 - <5.7`, `günstig: 20 - 170`).
+pub fn looks_like_ref_range(s: str) -> bool {
+    let t: str = s.trim()
+    if t.is_empty() { return false }
+    let low: str = std.text.ascii_lower_str(t)
+    // Conversion legends like `1 ng/ml = 3.47 nmol/l` are NOT ref ranges
+    if t.contains("=") && !t.contains("<=") && !t.contains(">=") { return false }
+    // Calendar dates are NOT ref ranges
+    if !find_date_spans(t).is_empty() { return false }
+    // Contains range separator (`-`, `–`, ` bis `, ` to `) between digits
+    let has_digit: bool = for i in 0u64..t.len() {
+        if std.text.is_ascii_digit(t.byte(i)) { break true }
+    } else { false }
+    if !has_digit { return false }
+    if low.contains(" bis ") || low.contains(" to ") { return true }
+    if t.contains("\u{2013}") || t.contains("\u{2014}") { return true }
+    // Binary dash `lo - hi` or `lo-hi` (must have digit before and after dash, ignoring negative sign at index 0)
+    let dash_opt: Option<u64> = try { .Some(t.find_from("-", 1u64)?) } catch { NotFound { .. } => .None }
+    if dash_opt is .Some(dpos) && dpos > 0u64 && dpos + 1u64 < t.len() {
+        let left: str = t[0u64..dpos].trim()
+        let right: str = t[dpos + 1u64..t.len()].trim()
+        let l_has_dig: bool = !left.is_empty() && std.text.is_ascii_digit(left.byte(left.len() - 1u64))
+        let r_has_dig: bool = for ri in 0u64..right.len() {
+            if std.text.is_ascii_digit(right.byte(ri)) { break true }
+        } else { false }
+        if l_has_dig && r_has_dig && !left.contains("25") {
+            return true
+        }
+    }
+    // Descriptive prefix + bound like `günstig: < 100` or `normal: >= 60`
+    if t.contains(":") && (t.contains("<") || t.contains(">") || t.contains("\u{2264}") || t.contains("\u{2265}")) {
+        return true
+    }
+    false
+}
+
+/// Returns true if `s` looks like a measurement result cell (pure number, comparator + number like `<0.5`,
+/// or number + inline unit/flag like `84.2 mg/dl H` or `4,20 *`), strictly rejecting dates & ref ranges.
+pub fn looks_like_value_cell(cat: ClinicalCatalog, s: str) -> bool {
+    let t: str = s.trim()
+    if t.is_empty() || !find_date_spans(t).is_empty() || looks_like_ref_range(t) { return false }
+    if t.contains("=") && !t.starts_with("<=") && !t.starts_with(">=") { return false }
+    // Qualitative result tokens
+    let k: str = normalize_key(t)
+    if k == "negativ" || k == "negative" || k == "positiv" || k == "positive" ||
+       k == "reaktiv" || k == "reactive" || k == "nicht reaktiv" || k == "non reactive" {
+        return true
+    }
+    // Skip leading flag (`+`, `-`, `*`, `▲`, `▼`, `A `, `V `, `H `, `L `) or comparator (`<`, `<=`, `>`, `>=`, `≤`, `≥`)
+    let norm: str = t
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .replace("\u{25b2}", "")
+        .replace("\u{25bc}", "")
+        .replace("\u{2191}", "")
+        .replace("\u{2193}", "")
+        .trim()
+    // Strip OCR-corrupted single-char flag prefix followed by whitespace (e.g. `A 5.1`, `V 3.2`, `H 14.0`, `* 8.5`)
+    if norm.len() >= 3u64 && norm.byte(1u64) == ' ' {
+        let b0: u8 = norm.byte(0u64)
+        if b0 == 'A' || b0 == 'V' || b0 == 'H' || b0 == 'L' || b0 == '+' || b0 == '-' || b0 == '*' {
+            norm = norm[2u64..norm.len()].trim()
+        }
+    }
+    let i: u64 = 0u64
+    while i < norm.len() {
+        let b: u8 = norm.byte(i)
+        if b == '<' || b == '>' || b == '=' || b == '+' || b == ' ' { i += 1u64 } else { break }
+    }
+    if i >= norm.len() { return false }
+    let num_start: u64 = i
+    let digit_cnt: u64 = 0u64
+    let sep_cnt: u64 = 0u64
+    while i < norm.len() {
+        let b: u8 = norm.byte(i)
+        if b == '-' && i == num_start {
+            i += 1u64
+        } else if std.text.is_ascii_digit(b) {
+            digit_cnt += 1u64
+            i += 1u64
+        } else if b == '.' || b == ',' {
+            sep_cnt += 1u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if digit_cnt == 0u64 || sep_cnt > 2u64 { return false }
+    // Reject 5-digit PLZ or long barcode/ID numbers (>= 6 contiguous digits with no decimal)
+    if sep_cnt == 0u64 && digit_cnt >= 5u64 { return false }
+    let tail: str = norm[i..norm.len()].trim()
+    if tail.is_empty() { return true }
+    // Allow trailing inline unit or flag (`84.2 mg/dl`, `4,20 H`, `12.1 *`)
+    if is_flag_cell(tail) || is_clinical_unit(cat, tail) { return true }
+    // Allow `<unit> <flag>` tail
+    let parts: Vec<str> = std.text.split_whitespace(tail)
+    if parts.len() == 2u64 {
+        if (is_clinical_unit(cat, parts[0u64]) && is_flag_cell(parts[1u64])) ||
+           (is_flag_cell(parts[0u64]) && is_clinical_unit(cat, parts[1u64])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detects metadata label keywords and returns its `MetadataFieldKind`.
+pub fn classify_metadata_label(cat: ClinicalCatalog, raw: str) -> Option<MetadataFieldKind> {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    let k: str = normalize_key(raw)
+    if k.is_empty() { return .None }
+    // DOB
+    for kw in cat.dob_keywords {
+        if low.contains(kw) { return .Some(.Dob) }
+    }
+    if k == "geb" || k.starts_with("geb ") || k.contains("geburtsdat") || k.contains("geburt") || k == "dob" {
+        return .Some(.Dob)
+    }
+    if k == "alter" || k.starts_with("alter ") || k == "age" { return .Some(.Age) }
+    if k == "geschlecht" || k.starts_with("geschlecht ") || k == "sex" || k == "gender" { return .Some(.Sex) }
+    if k.contains("auftragsn") || k.contains("auftr nr") || k == "auftrag" || k.contains("accession") || k.contains("specimen id") || k.contains("proben nr") {
+        return .Some(.OrderId)
+    }
+    if k.contains("befundn") || k == "befund nr" || k == "befund" || k.contains("report id") {
+        return .Some(.ReportId)
+    }
+    if k == "pid" || k.starts_with("pid ") || k.contains("patienten id") || k.contains("patient id") || k.contains("pat nr") || k.contains("versichertennr") {
+        return .Some(.PatientId)
+    }
+    if k == "lanr" || k.starts_with("lanr ") { return .Some(.Lanr) }
+    if k == "bsnr" || k.starts_with("bsnr ") { return .Some(.Bsnr) }
+    if k.contains("einsender") || k.contains("ueberweiser") || k.contains("anforderer") || k.contains("ordering physician") {
+        return .Some(.Sender)
+    }
+    if k.contains("kasse") || k.contains("krankenkasse") || k.contains("abrechnung") || k.contains("kostentraeger") || k.contains("versicherung") {
+        return .Some(.Insurance)
+    }
+    if k.contains("entnahme") || k.contains("abnahme") || k.contains("collection") || k.contains("draw date") {
+        return .Some(.CollectionDate)
+    }
+    if k.contains("eingang") || k.contains("received") { return .Some(.ReceiptDate) }
+    if k.contains("ausgang") || k.contains("befunddatum") || k.contains("druckdatum") || k.contains("befundausdruck") || k.contains("endbefund") || k.contains("reported") {
+        return .Some(.ReleaseDate)
+    }
+    if k == "patient" || k.starts_with("patient ") || k == "name" || k == "vorname" || k == "nachname" || k == "patientin" {
+        return .Some(.PatientName)
+    }
+    if k.contains("icd") || k.contains("diagnose") { return .Some(.Icd10) }
+    if k.contains("barcode") || k.contains("bar code") { return .Some(.Barcode) }
+    if k.contains("geprueft durch") || k.contains("validiert") || k.contains("freigabe") || k.contains("arzt") || k.contains("aerztin") || k.contains("laborleitung") {
+        return .Some(.Physician)
+    }
+    if k.contains("adresse") || k.contains("anschrift") || k.contains("strasse") || k.contains("wohnort") {
+        return .Some(.Address)
+    }
+    if k.contains("tel") || k.contains("fax") || k.contains("telefon") || k.contains("email") || k.contains("e mail") || k.contains("iban") || k.contains("bic") {
+        return .Some(.Contact)
+    }
+    .None
+}
+
+priv fn is_header_or_footer_row_text(row_text: str) -> bool {
+    let k: str = normalize_key(row_text)
+    if k.is_empty() { return false }
+    k.contains("seite ") || k.contains("page ") || k.contains("akkreditiert") ||
+    k.contains("mvz") || k.contains("gmbh") || k.contains("laborbefund") ||
+    k.contains("laborbericht") || k.contains("endbefund") || k.contains("teilbefund") ||
+    k.contains("befundausdruck") || k.contains("steuer nr") || k.contains("handelsregister") ||
+    k.contains("bankverbindung") || k.contains("iban") || k.contains("bic") ||
+    k.contains("geschaeftsfuehr") || k.contains("amtsgericht")
+}
+
+priv fn is_prose_or_legend_row_text(row_text: str) -> bool {
+    let t: str = row_text.trim()
+    let k: str = normalize_key(t)
+    if k.is_empty() { return false }
+    // Conversion legends: `1 ng/ml = 3.47 nmol/l` or `Umrechnungsfaktor`
+    if t.contains("=") && !t.contains("<=") && !t.contains(">=") { return true }
+    if k.starts_with("hinweis") || k.starts_with("bewertung") || k.starts_with("kommentar") ||
+       k.starts_with("interpretation") || k.starts_with("beurteilung") || k.starts_with("anmerkung") ||
+       k.starts_with("empfehlung") || k.starts_with("methode") || k.starts_with("umrechnung") ||
+       k.starts_with("referenzbereiche") || k.starts_with("zielwerte") || k.starts_with("normwerte") ||
+       t.starts_with("\u{00b9}") || t.starts_with("\u{00b2}") || t.starts_with("\u{00b3}") ||
+       t.starts_with("*)") || t.starts_with("1)") || t.starts_with("2)") {
+        return true
+    }
+    // Long German clinical prose sentence (>= 8 words and ends with `.` or contains clinical prose connectors)
+    let words: Vec<str> = std.text.split_whitespace(t)
+    if words.len() >= 8u64 && (t.ends_with(".") || k.contains("mangel") || k.contains("insuffizienz") ||
+       k.contains("risiko") || k.contains("empfohlen") || k.contains("leitlinie") || k.contains("konzentration") ||
+       k.contains("ergebnis") || k.contains("bereich") || k.contains("patienten")) {
+        return true
+    }
+    // Threshold legend tiers like `< 20 ng/ml: Mangel` or `20 - <30 ng/ml: Insuffizienz`
+    if t.contains(":") && (k.contains("mangel") || k.contains("insuffizienz") || k.contains("ausreichend") ||
+       k.contains("optimal") || k.contains("guenstig") || k.contains("toxisch") || k.contains("grenzwertig") ||
+       k.contains("normal") || k.contains("erhoeht") || k.contains("risiko")) {
+        return true
+    }
+    false
+}
+
+priv fn is_table_header_row(row_texts: Vec<str>) -> bool {
+    let score: u64 = 0u64
+    for cell in row_texts {
+        let k: str = normalize_key(cell)
+        if k == "untersuchung" || k == "untersuchungsparameter" || k == "parameter" || k == "analyse" || k == "test" ||
+           k == "ergebnis" || k == "result" || k == "results" || k == "wert" ||
+           k == "einheit" || k == "unit" || k == "units" ||
+           k == "vorwerte" || k == "vorwert" ||
+           k == "referenzbereich" || k == "referenz" || k == "normbereich" || k == "normwerte" || k == "reference range" ||
+           k == "methode" || k == "ind" || k == "flag" {
+            score += 1u64
+        }
+    }
+    score >= 2u64
+}
+
+// ============================================================================
+// Structural Row & Cell Classifier
+// ============================================================================
+
+priv fn is_standalone_comparator_cell(s: str) -> bool {
+    let t: str = s.trim()
+    t == "<" || t == ">" || t == "<=" || t == ">=" || t == "\u{2264}" || t == "\u{2265}"
+}
+
+priv fn is_age_unit_word(s: str) -> bool {
+    let k: str = normalize_key(s)
+    k == "jahre" || k == "jahr" || k == "j" || k == "years" || k == "year" || k == "yrs" || k == "yr"
+}
+
+/// Classifies every `VisualRow` into an explicit `RowZone` and every cell into a `CellRole`.
+pub fn classify_document(
+    cat: ClinicalCatalog,
+    doc: DocumentIr,
+    is_raw_text_mode: bool,
+    raw_lines: Vec<RawTextLine>,
+) -> ClassifiedDocument {
+    let diagnostics: Vec<str> = []
+    let rows: Vec<VisualRow> = cluster_document_rows(doc, mut diagnostics)
+
+    let in_table_region: bool = false
+    let prev_vertical_meta_row: Option<u64> = .None
+    for ri in 0u64..rows.len() {
+        let row_texts: Vec<str> = []
+        for c in rows[ri].cells {
+            row_texts.push(doc.pages[c.page_idx].blocks[c.block_idx].text.clone())
+        }
+        let joined: str = std.text.join(row_texts, " ")
+
+        // 1. Table header banner row -> ProseOrLegendRow (structural header, not a patient PII row, still scanned for secrets)
+        if is_table_header_row(row_texts) {
+            in_table_region = true
+            prev_vertical_meta_row = .None
+            rows[ri].zone = .ProseOrLegendRow
+            for ci in 0u64..rows[ri].cells.len() {
+                rows[ri].cells[ci].role = .Prose
+            }
+            continue
+        }
+
+        // 2. Check MetadataKVRow first (explicit German/English metadata labels like Geb., AuftragsNr., Einsender, etc.)
+        //    Handles two-column `Key | Value`, horizontal multi-KV header strips, AND 2-row vertical header tables!
+        let meta_hit: Option<MetadataFieldKind> = .None
+        let all_bare_meta_keys: bool = rows[ri].cells.len() >= 2u64
+        for ci in 0u64..row_texts.len() {
+            if classify_metadata_label(cat, row_texts[ci]) is .Some(mk) {
+                if meta_hit.is_none() { meta_hit = .Some(mk) }
+                // Inline `Key: Value` is not a bare column header
+                let c_opt: Option<u64> = try { .Some(row_texts[ci].find(":")?) } catch { NotFound { .. } => .None }
+                if c_opt is .Some(cp) && cp + 1u64 < row_texts[ci].len() && !row_texts[ci][cp + 1u64..row_texts[ci].len()].trim().is_empty() {
+                    all_bare_meta_keys = false
+                }
+            } else {
+                all_bare_meta_keys = false
+            }
+        }
+        if meta_hit is .Some(mk) {
+            rows[ri].zone = .MetadataKVRow
+            rows[ri].meta_kind = mk
+            for ci in 0u64..rows[ri].cells.len() {
+                if classify_metadata_label(cat, row_texts[ci]) is .Some(ck) {
+                    rows[ri].cells[ci].role = .MetaKey
+                    rows[ri].cells[ci].meta_kind = ck
+                } else {
+                    rows[ri].cells[ci].role = .MetaValue
+                }
+            }
+            prev_vertical_meta_row = if all_bare_meta_keys { .Some(ri) } else { .None }
+            continue
+        }
+
+        // 2b. Check 2-row vertical header value row (e.g., PDF B: `Name | Geburtsdatum | Geschlecht | Befund`
+        //     on row N, values on row N+1 aligned by x-coordinate).
+        if prev_vertical_meta_row is .Some(hdr_ri) {
+            let hdr_row: VisualRow = rows[hdr_ri].clone()
+            let same_page: bool = hdr_row.page_idx == rows[ri].page_idx
+            let close_y: bool = is_raw_text_mode || (rows[ri].y_mid >= hdr_row.y_mid && (rows[ri].y_mid - hdr_row.y_mid) <= 0.065)
+            prev_vertical_meta_row = .None
+            if same_page && close_y && !rows[ri].cells.is_empty() {
+                // Only bind as vertical metadata values if row does NOT look like a biomarker table row
+                let first_is_marker: bool = resolve_clinical_marker(cat, row_texts[0u64]).is_some()
+                if !first_is_marker {
+                    rows[ri].zone = .MetadataKVRow
+                    rows[ri].meta_kind = hdr_row.meta_kind
+                    for ci in 0u64..rows[ri].cells.len() {
+                        let cx: f64 = rows[ri].cells[ci].x
+                        // Match nearest x-aligned header cell from row N
+                        let best_kind: MetadataFieldKind = hdr_row.cells[0u64].meta_kind
+                        let best_dx: f64 = (cx - hdr_row.cells[0u64].x).abs()
+                        for hi in 1u64..hdr_row.cells.len() {
+                            let dx: f64 = (cx - hdr_row.cells[hi].x).abs()
+                            if dx < best_dx {
+                                best_dx = dx
+                                best_kind = hdr_row.cells[hi].meta_kind
+                            }
+                        }
+                        rows[ri].cells[ci].role = .MetaValue
+                        rows[ri].cells[ci].meta_kind = best_kind
+                    }
+                    continue
+                }
+            }
+        }
+        prev_vertical_meta_row = .None
+
+        // 3. Check BiomarkerTableRow:
+        //    (a) First non-empty cell (or second if leading bullet/flag) matches ClinicalCatalog marker
+        //        AND row has a value, unit, or ref-range; OR
+        //    (b) Inside table region with (label, value, unit|ref_range) structure and NOT prose/header
+        let matched_marker: Option<str> = .None
+        let label_cell_idx: Option<u64> = .None
+        for ci in 0u64..row_texts.len() {
+            if ci > 1u64 { break }
+            if resolve_clinical_marker(cat, row_texts[ci]) is .Some(mid) {
+                matched_marker = .Some(mid)
+                label_cell_idx = .Some(ci)
+                break
+            }
+        }
+
+        let has_val_cell: bool = false
+        let has_unit_cell: bool = false
+        let has_ref_cell: bool = false
+        for ci in 0u64..row_texts.len() {
+            let is_lbl: bool = match label_cell_idx { .Some(li) => ci == li, .None => false }
+            if is_lbl { continue }
+            let ct: str = row_texts[ci].clone()
+            if looks_like_ref_range(ct) { has_ref_cell = true }
+            else if is_clinical_unit(cat, ct) { has_unit_cell = true }
+            else if looks_like_value_cell(cat, ct) { has_val_cell = true }
+        }
+
+        let looks_prose: bool = is_prose_or_legend_row_text(joined)
+        let is_biomarker_row: bool = if matched_marker.is_some() && !looks_prose {
+            has_val_cell || has_unit_cell || has_ref_cell || in_table_region
+        } else if in_table_region && !looks_prose && row_texts.len() >= 3u64 && has_val_cell && (has_unit_cell || has_ref_cell) {
+            // Unlisted specialty biomarker (e.g., fatty acid or sub-panel analyte) in table region
+            let first_t: str = row_texts[0u64].trim()
+            !first_t.is_empty() && !looks_like_value_cell(cat, first_t) && !is_header_or_footer_row_text(joined)
+        } else {
+            false
+        }
+
+        if is_biomarker_row {
+            in_table_region = true
+            rows[ri].zone = .BiomarkerTableRow
+            rows[ri].matched_marker_id = matched_marker
+            let lbl_idx: u64 = label_cell_idx ?? 0u64
+            let seen_result_val: bool = false
+            let prev_was_standalone_comp: bool = false
+            for ci in 0u64..rows[ri].cells.len() {
+                let ct: str = row_texts[ci].clone()
+                let ct_trim: str = ct.trim()
+                let starts_comp: bool = ct_trim.starts_with("<") || ct_trim.starts_with(">") || ct_trim.starts_with("\u{2264}") || ct_trim.starts_with("\u{2265}")
+                if prev_was_standalone_comp {
+                    // Split-block comparator reference bound (`>` | `40`, `<` | `100`): force following numeric cell to RefRange!
+                    prev_was_standalone_comp = false
+                    rows[ri].cells[ci].role = .RefRange
+                } else if ci == lbl_idx {
+                    rows[ri].cells[ci].role = .Label
+                } else if is_assay_method_token(ct) || (ct_trim.starts_with("(") && ct_trim.ends_with(")") && !looks_like_ref_range(ct)) {
+                    rows[ri].cells[ci].role = .Method
+                } else if looks_like_ref_range(ct) {
+                    rows[ri].cells[ci].role = .RefRange
+                } else if seen_result_val && is_standalone_comparator_cell(ct_trim) {
+                    rows[ri].cells[ci].role = .RefRange
+                    prev_was_standalone_comp = true
+                } else if seen_result_val && starts_comp {
+                    // One-sided reference bound (`< 5.7`, `> 40`, `>= 60`) after the result value!
+                    rows[ri].cells[ci].role = .RefRange
+                } else if is_flag_cell(ct) {
+                    rows[ri].cells[ci].role = .Flag
+                } else if is_clinical_unit(cat, ct) {
+                    rows[ri].cells[ci].role = .Unit
+                } else if looks_like_value_cell(cat, ct) {
+                    if !seen_result_val {
+                        rows[ri].cells[ci].role = .ResultValue
+                        seen_result_val = true
+                    } else {
+                        rows[ri].cells[ci].role = .PriorValue
+                    }
+                } else {
+                    rows[ri].cells[ci].role = .Unknown
+                }
+            }
+            // Diagnostic if a biomarker row has no value cell (possible scrambled OCR separation!)
+            if !seen_result_val && has_unit_cell {
+                rows[ri].is_scrambled_hint = true
+                diagnostics.push("SCRAMBLED_OCR_HINT: page ${rows[ri].page_num} biomarker row '${row_texts[lbl_idx]}' missing aligned value cell")
+            }
+            continue
+        }
+
+        // 4. Header/Footer margin zone (for 2D PDF coordinates) or explicit header/footer text
+        let in_margin_band: bool = !is_raw_text_mode && (rows[ri].y_mid < 0.14 || rows[ri].y_mid > 0.90)
+        if in_margin_band || is_header_or_footer_row_text(joined) {
+            rows[ri].zone = .HeaderFooterZone
+            for ci in 0u64..rows[ri].cells.len() {
+                rows[ri].cells[ci].role = .MetaValue
+            }
+            continue
+        }
+
+        // 5. Clinical prose, conversion legends, threshold tiers, or section subheaders
+        if looks_prose || (row_texts.len() == 1u64 && is_allowlisted_clinical_token(cat, row_texts[0u64])) {
+            rows[ri].zone = .ProseOrLegendRow
+            for ci in 0u64..rows[ri].cells.len() {
+                rows[ri].cells[ci].role = .Prose
+            }
+            continue
+        }
+
+        // 6. Fail-closed UnknownZone!
+        rows[ri].zone = .UnknownZone
+        // Detect orphan value/unit rows that indicate scrambled OCR layers
+        if (has_val_cell || has_unit_cell) && row_texts.len() <= 2u64 {
+            rows[ri].is_scrambled_hint = true
+            diagnostics.push("SCRAMBLED_OCR_HINT: page ${rows[ri].page_num} y=${std.text.fmt_f64_fixed(rows[ri].y_mid, 3u64)} orphan value/unit block classified as UnknownZone")
+        }
+        for ci in 0u64..rows[ri].cells.len() {
+            rows[ri].cells[ci].role = .Unknown
+        }
+    }
+
+    ClassifiedDocument {
+        doc: doc.clone(),
+        rows,
+        is_raw_text_mode,
+        raw_lines: raw_lines.clone(),
+        diagnostics,
+    }
+}
+
+// ============================================================================
+// Compiled German Lab Regex Pack
+// ============================================================================
+
+priv struct GermanLabRegexes {
+    pub email: regex.Matcher
+    pub iban: regex.Matcher
+    pub phone: regex.Matcher
+    pub plz_city: regex.Matcher
+    pub street_addr: regex.Matcher
+    pub icd10: regex.Matcher
+    pub barcode_digits: regex.Matcher
+    pub alter_jahre: regex.Matcher
+    pub doc_title_name: regex.Matcher
+    pub salutation_name: regex.Matcher
+    pub id_kv_inline: regex.Matcher
+    pub dob_kv_inline: regex.Matcher
+}
+
+priv fn compile_rx(pat: str) -> regex.Matcher fails { AppError } {
+    try { regex.Matcher.compile(pat, regex.CompileOptions {})? } catch {
+        e => fail AppError { message: "failed compiling regex '$pat': ${std.text.show(e)}" }
+    }
+}
+
+priv fn compile_german_lab_regexes() -> GermanLabRegexes fails { AppError } {
+    GermanLabRegexes {
+        email: compile_rx(r#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)?,
+        iban: compile_rx(r#"\b[A-Z]{2}[0-9]{2}(?:[ ]?[0-9A-Z]{4}){3,7}(?:[ ]?[0-9A-Z]{1,4})?\b"#)?,
+        phone: compile_rx(r#"(?:\+49|0049|\(0[0-9]{2,5}\)|0[1-9][0-9]{1,4})[ \-/]?[0-9]{3,}(?:[ \-/]?[0-9]{2,}){0,3}"#)?,
+        plz_city: compile_rx(r#"\b[0-9]{5}[ ]+[A-ZÄÖÜ][a-zäöüßA-ZÄÖÜ\-]{2,}(?:[ ][A-ZÄÖÜ][a-zäöüß\-]{2,})?"#)?,
+        street_addr: compile_rx(r#"\b[A-ZÄÖÜ][a-zäöüßA-ZÄÖÜ\-]{2,}(?:straße|strasse|str\.|weg|allee|platz|gasse|ring|damm)[ ]+[0-9]{1,4}[a-zA-Z]?\b"#)?,
+        icd10: compile_rx(r#"\b[A-Z][0-9]{2}(?:\.[0-9]{1,2})?\b"#)?,
+        barcode_digits: compile_rx(r#"\b(?:[0-9]{8,}|[0-9]{3,6}-[0-9]{2,6}(?:-[0-9]{2,6})?)\b"#)?,
+        alter_jahre: compile_rx(r#"(?i)\b(?:Alter|Age)\s*:?\s*[0-9]{1,3}\s*(?:Jahre|J\.|yrs|years)?\b"#)?,
+        doc_title_name: compile_rx(r#"\b(?:Prof\.?\s+)?Dr\.?\s+(?:med\.?\s+|rer\.?\s+nat\.?\s+)?[A-ZÄÖÜ][a-zäöüß\-]+(?:\s+[A-ZÄÖÜ][a-zäöüß\-]+){0,2}"#)?,
+        salutation_name: compile_rx(r#"\b(?:Herr|Frau)\s+[A-ZÄÖÜ][a-zäöüß\-]+(?:\s+[A-ZÄÖÜ][a-zäöüß\-]+){0,2}"#)?,
+        id_kv_inline: compile_rx(r#"(?i)\b(?:Auftr\.-?Nr\.?|Auftrags-?Nr\.?|Auftragsnummer|Befund-?Nr\.?|Befundnummer|PID|LANR|BSNR|Versichertennr\.?|Specimen\s+ID)\s*:?\s*[A-Za-z0-9][A-Za-z0-9\-/]{3,}\b"#)?,
+        dob_kv_inline: compile_rx(r#"(?i)\b(?:Geb\.?\s*Dat\.?|Geburtsdatum|Geb\.?|DOB)\s*:?\s*(?:[0-9]{2}\.[0-9]{2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}/[0-9]{2}/[0-9]{4})\b"#)?,
+    }
+}
+
+/// Replaces all non-overlapping regex spans using a callback producing replacement text.
+priv fn replace_regex_spans(
+    s: str,
+    m: regex.Matcher,
+    mut hits: u64,
+    replacer: |str| -> Option<str>,
+) -> str {
+    let spans: buf<regex.Span> = regex.find_all(m, s)
+    if spans.len() == 0u64 { return s.clone() }
+    let out: str = ""
+    let cursor: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let sp: regex.Span = spans[i]
+        if sp.lo < cursor || sp.hi > s.len() || !s.is_char_boundary(sp.lo) || !s.is_char_boundary(sp.hi) {
+            continue
+        }
+        let matched: str = s[sp.lo..sp.hi].clone()
+        if replacer(matched) is .Some(rep) {
+            out.push(s[cursor..sp.lo])
+            out.push(rep)
+            cursor = sp.hi
+            hits += 1u64
+        }
+    }
+    if cursor == 0u64 { return s.clone() }
+    out.push(s[cursor..s.len()])
+    out
+}
+
+// ============================================================================
+// Personal Secrets Matching (Exact + Umlaut-Folded + OCR Damerau-Levenshtein <= 1)
+// ============================================================================
+
+@derive(Eq)
+priv struct SecretTerm {
+    pub raw: str
+    pub folded: str
+    pub replacement: str
+    pub allow_fuzzy: bool
+}
+
+priv fn build_secret_terms(cfg: SecretsConfig, key: [u8]) -> Vec<SecretTerm> {
+    let terms: Vec<SecretTerm> = []
+
+    for name in cfg.patient_names {
+        let rep_full: str = surrogate_patient_name(name)
+        let f: str = fold_token_for_match(name)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: name.clone(), folded: f, replacement: rep_full, allow_fuzzy: true })
+        }
+        // Also split multi-word / hyphenated names (`Müller-Lückner, Jürgen`) into individual tokens >= 3 chars
+        for w in std.text.split_whitespace(name.replace(",", " ").replace("-", " ")) {
+            let clean_w: str = w.trim()
+            let fw: str = fold_token_for_match(clean_w)
+            if fw.len() >= 3u64 {
+                terms.push(SecretTerm {
+                    raw: clean_w,
+                    folded: fw.clone(),
+                    replacement: "MUSTERMANN",
+                    allow_fuzzy: fw.len() >= 5u64,
+                })
+            }
+        }
+    }
+    for doc_n in cfg.doctor_names {
+        let rep_doc: str = surrogate_doctor_name(doc_n)
+        let f: str = fold_token_for_match(doc_n)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: doc_n.clone(), folded: f, replacement: rep_doc, allow_fuzzy: true })
+        }
+        for w in std.text.split_whitespace(doc_n.replace(",", " ").replace("-", " ")) {
+            let clean_w: str = w.trim()
+            let fw: str = fold_token_for_match(clean_w)
+            if fw.len() >= 4u64 && fw != "prof" && fw != "frau" && fw != "herr" {
+                terms.push(SecretTerm {
+                    raw: clean_w,
+                    folded: fw.clone(),
+                    replacement: "Muster",
+                    allow_fuzzy: fw.len() >= 5u64,
+                })
+            }
+        }
+    }
+    for org in cfg.org_names {
+        let f: str = fold_token_for_match(org)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: org.clone(), folded: f, replacement: "Musterlabor GmbH", allow_fuzzy: true })
+        }
+    }
+    for addr in cfg.addresses {
+        let f: str = fold_token_for_match(addr)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: addr.clone(), folded: f, replacement: "Musterstraße 1", allow_fuzzy: true })
+        }
+    }
+    for idv in cfg.ids {
+        let f: str = fold_token_for_match(idv)
+        if !f.is_empty() {
+            let pseudo: str = pseudonymize_id_with_key(key, "lab_id", idv)
+            terms.push(SecretTerm { raw: idv.clone(), folded: f, replacement: pseudo, allow_fuzzy: false })
+        }
+    }
+    for ph in cfg.phones {
+        let f: str = fold_token_for_match(ph)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: ph.clone(), folded: f, replacement: "+49 30 0000000", allow_fuzzy: false })
+        }
+    }
+    for em in cfg.emails {
+        let f: str = fold_token_for_match(em)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: em.clone(), folded: f, replacement: "redacted@example.invalid", allow_fuzzy: false })
+        }
+    }
+    for ib in cfg.ibans {
+        let f: str = fold_token_for_match(ib)
+        if !f.is_empty() {
+            let pseudo: str = pseudonymize_id_with_key(key, "iban", ib)
+            terms.push(SecretTerm { raw: ib.clone(), folded: f, replacement: pseudo, allow_fuzzy: false })
+        }
+    }
+    for dob in cfg.dobs {
+        let f: str = fold_token_for_match(dob)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: dob.clone(), folded: f, replacement: "01.01.1970", allow_fuzzy: false })
+        }
+    }
+    for ex in cfg.extra_terms {
+        let f: str = fold_token_for_match(ex)
+        if !f.is_empty() {
+            terms.push(SecretTerm { raw: ex.clone(), folded: f.clone(), replacement: "[REDACTED]", allow_fuzzy: f.len() >= 5u64 })
+        }
+    }
+    terms
+}
+
+/// Applies Layer 1 secret matching (exact substring, case/umlaut-folded phrase, and per-token
+/// OCR-fuzzy `std.text.damerau_levenshtein <= 1` for tokens >= 5 chars) guarded by `ClinicalCatalog`.
+priv fn apply_secrets_redaction(
+    text: str,
+    terms: Vec<SecretTerm>,
+    cat: ClinicalCatalog,
+    mut hits: u64,
+) -> str {
+    if text.trim().is_empty() || terms.is_empty() { return text.clone() }
+    let s: str = text.clone()
+
+    // Pass 1: Direct literal / folded full-phrase match (handles `Mustermann, Max`, multi-word orgs, addresses, emails, IBANs)
+    for st in terms {
+        if st.raw.len() >= 3u64 && s.contains(st.raw) {
+            if !is_allowlisted_clinical_token(cat, st.raw) {
+                s = s.replace(st.raw, st.replacement)
+                hits += 1u64
+            }
+        }
+    }
+    // Check whole-cell folded match (e.g., `MÜLLER, HANS` vs secret `Mueller, Hans`)
+    let whole_fold: str = fold_token_for_match(s)
+    if !whole_fold.is_empty() && !is_allowlisted_clinical_token(cat, s) {
+        for st in terms {
+            if st.folded == whole_fold && st.folded.len() >= 4u64 {
+                hits += 1u64
+                return st.replacement.clone()
+            }
+        }
+    }
+
+    // Pass 2: Token-by-token case/umlaut-folded exact & OCR-fuzzy (`damerau_levenshtein <= 1` for len >= 5)
+    let out: str = ""
+    let i: u64 = 0u64
+    let changed: bool = false
+    while i < s.len() {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        let is_word: bool = (cp < 128u32 && std.text.is_ascii_alnum(cp.to_u8())) || cp >= 128u32 && std.text.is_alphanumeric(std.text.scalar_char(0u64, dec.len, cp, true))
+        if !is_word {
+            out.push(s[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        let start: u64 = i
+        i += dec.len
+        while i < s.len() {
+            let d2: std.text.Decoded = std.text.decode_char(s, i)
+            let c2: u32 = d2.c
+            let w2: bool = (c2 < 128u32 && std.text.is_ascii_alnum(c2.to_u8())) || (c2 >= 128u32 && std.text.is_alphanumeric(std.text.scalar_char(0u64, d2.len, c2, true)))
+            if !w2 { break }
+            i += d2.len
+        }
+        let tok: str = s[start..i].clone()
+        let tok_fold: str = fold_token_for_match(tok)
+        if tok_fold.len() < 3u64 || is_allowlisted_clinical_token(cat, tok) {
+            out.push(tok)
+            continue
+        }
+        let matched_rep: Option<str> = .None
+        for st in terms {
+            if st.folded.len() < 3u64 { continue }
+            if tok_fold == st.folded {
+                matched_rep = .Some(st.replacement.clone())
+                break
+            }
+            if st.allow_fuzzy && tok_fold.len() >= 5u64 && st.folded.len() >= 5u64 {
+                if std.text.damerau_levenshtein(tok_fold, st.folded, 1u64) is .Some(dist) && dist <= 1u64 {
+                    matched_rep = .Some(st.replacement.clone())
+                    break
+                }
+            }
+        }
+        if matched_rep is .Some(rep) {
+            out.push(rep)
+            hits += 1u64
+            changed = true
+        } else {
+            out.push(tok)
+        }
+    }
+    if changed { out } else { s }
+}
+
+// ============================================================================
+// Zone-Aware Regex, Date, ID, and Fail-Closed UnknownZone Redaction
+// ============================================================================
+
+priv fn is_clinical_icd_false_positive(code: str) -> bool {
+    let up: str = std.text.ascii_upper_str(code.trim())
+    up == "B12" || up == "D3" || up == "B1" || up == "B2" || up == "B6" ||
+    up == "C18" || up == "C20" || up == "C22" || up == "C16" || up == "C14" ||
+    up == "A1C" || up == "T3" || up == "T4" || up == "E2"
+}
+
+priv fn is_synthetic_dob_parts(year: i32, month: u8, day: u8, opts: RedactOptions) -> bool {
+    year == opts.synthetic_dob_year && month == opts.synthetic_dob_month && day == opts.synthetic_dob_day
+}
+
+priv fn replace_dates_in_text(
+    s: str,
+    is_dob_context: bool,
+    opts: RedactOptions,
+    mut hits: u64,
+) -> str {
+    let spans: Vec<ParsedDateSpan> = find_date_spans(s)
+    if spans.is_empty() { return s.clone() }
+    let out: str = ""
+    let cursor: u64 = 0u64
+    for sp in spans {
+        out.push(s[cursor..sp.start])
+        let rep: str = if is_dob_context {
+            // Uncorrelated synthetic DOB — NEVER derived from real DOB!
+            hits += 1u64
+            format_date_parts(opts.synthetic_dob_year, opts.synthetic_dob_month, opts.synthetic_dob_day, sp.fmt)
+        } else if is_synthetic_dob_parts(sp.year, sp.month, sp.day, opts) {
+            // Guard: NEVER double-shift an already-replaced synthetic DOB (`01.01.1970`, `1970-01-01`, `01/01/1970`)!
+            s[sp.start..sp.end].clone()
+        } else if opts.clinical_date_shift_days is .Some(delta) {
+            hits += 1u64
+            shift_date_str(sp.year, sp.month, sp.day, sp.fmt, delta)
+        } else if opts.scrub_unshifted_dates {
+            hits += 1u64
+            format_date_parts(2020i32, 6u8, 1u8, sp.fmt)
+        } else {
+            s[sp.start..sp.end].clone()
+        }
+        out.push(rep)
+        cursor = sp.end
+    }
+    out.push(s[cursor..s.len()])
+    out
+}
+
+priv fn detect_reference_clinical_year(doc: DocumentIr, rows: Vec<VisualRow>, opts: RedactOptions) -> i32 {
+    for r in rows {
+        if r.meta_kind is .Dob { continue }
+        for c in r.cells {
+            if c.meta_kind is .Dob { continue }
+            let txt: str = doc.pages[c.page_idx].blocks[c.block_idx].text.clone()
+            let low: str = std.text.ascii_lower_str(txt)
+            if low.contains("geb") || low.contains("dob") || low.contains("birth") { continue }
+            let dspans: Vec<ParsedDateSpan> = find_date_spans(txt)
+            if !dspans.is_empty() {
+                let sp: ParsedDateSpan = dspans[0u64]
+                if is_synthetic_dob_parts(sp.year, sp.month, sp.day, opts) { continue }
+                if opts.clinical_date_shift_days is .Some(delta) {
+                    if make_std_date(sp.year, sp.month, sp.day) is .Some(d0) {
+                        let shifted: std.time.Date = std.time.add_days(d0, delta)
+                        return shifted.year
+                    }
+                } else if opts.scrub_unshifted_dates {
+                    return 2020i32
+                }
+                return sp.year
+            }
+        }
+    }
+    2025i32
+}
+
+/// Enclosing-span containment promotion: runs structured enclosing PII patterns (email, IBAN,
+/// street address, PLZ+city) BEFORE secret-token matching so a short surname secret never
+/// partially mangles an enclosing email/street (e.g. `lukas.mueller@example.org`).
+priv fn redact_enclosing_structured_pii(
+    s: str,
+    rx: GermanLabRegexes,
+    key: [u8],
+    mut hits: u64,
+) -> str {
+    let cur: str = s.clone()
+    cur = replace_regex_spans(cur, rx.email, mut hits, |_| { .Some("redacted@example.invalid") })
+    cur = replace_regex_spans(cur, rx.iban, mut hits, |m| { .Some(pseudonymize_id_with_key(key, "iban", m)) })
+    cur = replace_regex_spans(cur, rx.street_addr, mut hits, |_| { .Some("Musterstraße 1") })
+    cur = replace_regex_spans(cur, rx.plz_city, mut hits, |_| { .Some("12345 Musterstadt") })
+    cur
+}
+
+priv fn redact_inline_patterns(
+    s: str,
+    zone: RowZone,
+    meta_kind: MetadataFieldKind,
+    rx: GermanLabRegexes,
+    cat: ClinicalCatalog,
+    key: [u8],
+    opts: RedactOptions,
+    synthetic_age: i32,
+    skip_dates: bool,
+    skip_ids: bool,
+    mut hits: u64,
+) -> str {
+    let cur: str = s.clone()
+
+    // 1. Emails, IBANs, Street Addresses, PLZ+City (idempotent second pass for any newly exposed spans), plus Phones
+    cur = redact_enclosing_structured_pii(cur, rx, key, mut hits)
+
+    if !(zone is .BiomarkerTableRow) {
+        cur = replace_regex_spans(cur, rx.phone, mut hits, |m| {
+            // Avoid catching pure ref ranges or dates
+            if !find_date_spans(m).is_empty() || m.len() < 7u64 { .None } else { .Some("+49 30 0000000") }
+        })
+    }
+
+    // 2. Inline DOB (`Geb.: DD.MM.YYYY`, `Geburtsdatum: ...`, `DOB: ...`) -> uncorrelated synthetic DOB
+    if !skip_dates {
+        cur = replace_regex_spans(cur, rx.dob_kv_inline, mut hits, |m| {
+            let dspans: Vec<ParsedDateSpan> = find_date_spans(m)
+            if dspans.is_empty() { return .None }
+            let sp: ParsedDateSpan = dspans[0u64]
+            let prefix: str = m[0u64..sp.start].clone()
+            let syn_dob: str = format_date_parts(opts.synthetic_dob_year, opts.synthetic_dob_month, opts.synthetic_dob_day, sp.fmt)
+            .Some("$prefix$syn_dob")
+        })
+    }
+
+    // 3. `Alter: NN Jahre` -> consistent synthetic age derived from synthetic DOB & shifted clinical year
+    cur = replace_regex_spans(cur, rx.alter_jahre, mut hits, |m| {
+        let low: str = std.text.ascii_lower_str(m)
+        let prefix: str = if low.starts_with("age") { "Age: " } else { "Alter: " }
+        let suffix: str = if low.contains("years") { " years" } else if low.contains("yrs") { " yrs" } else if low.contains("jahre") { " Jahre" } else if low.contains("j.") { " J." } else { " Jahre" }
+        .Some("$prefix$synthetic_age$suffix")
+    })
+
+    // 4. Inline labeled IDs (`AuftragsNr.: 123456-78`, `Befundnummer: ...`, `PID: ...`, `LANR: ...`, `BSNR: ...`)
+    if !skip_ids {
+        cur = replace_regex_spans(cur, rx.id_kv_inline, mut hits, |m| {
+            let colon_opt: Option<u64> = try { .Some(m.find(":")?) } catch { NotFound { .. } => .None }
+            let split_at: u64 = match colon_opt {
+                .Some(cp) => cp + 1u64
+                .None => {
+                    let last_sp: u64 = 0u64
+                    for idx in 0u64..m.len() {
+                        if m.byte(idx) == ' ' { last_sp = idx + 1u64 }
+                    }
+                    last_sp
+                }
+            }
+            if split_at == 0u64 || split_at >= m.len() { return .None }
+            let pfx: str = m[0u64..split_at].clone()
+            let raw_val: str = m[split_at..m.len()].trim()
+            let lead_sp: str = if pfx.ends_with(" ") { "" } else { " " }
+            let pseudo: str = pseudonymize_id_with_key(key, "lab_id", raw_val)
+            .Some("$pfx$lead_sp$pseudo")
+        })
+    }
+
+    // 5. Doctor titles & salutations (`Prof. Dr. med. ...`, `Dr. med. ...`, `Herr ...`, `Frau ...`)
+    cur = replace_regex_spans(cur, rx.doc_title_name, mut hits, |m| {
+        .Some(surrogate_doctor_name(m))
+    })
+    cur = replace_regex_spans(cur, rx.salutation_name, mut hits, |m| {
+        .Some(surrogate_patient_name(m))
+    })
+
+    // 6. ICD-10 codes (outside BiomarkerTableRow; guarded against `B12`, `D3`, fatty acid `C20`)
+    if !(zone is .BiomarkerTableRow) {
+        cur = replace_regex_spans(cur, rx.icd10, mut hits, |m| {
+            if is_clinical_icd_false_positive(m) || is_allowlisted_clinical_token(cat, m) { .None }
+            else { .Some("[ICD-REDACTED]") }
+        })
+    }
+
+    // 7. Barcode / long digit strings (`>= 8` digits or `123456-78`) outside BiomarkerTableRow
+    if !(zone is .BiomarkerTableRow) && !skip_ids {
+        cur = replace_regex_spans(cur, rx.barcode_digits, mut hits, |m| {
+            if !find_date_spans(m).is_empty() { .None }
+            else { .Some(pseudonymize_id_with_key(key, "lab_id", m)) }
+        })
+    }
+
+    // 8. Standalone calendar dates (`DD.MM.YYYY`, `YYYY-MM-DD`, `MM/DD/YYYY`)
+    if !skip_dates {
+        let is_dob: bool = (meta_kind is .Dob) || std.text.ascii_lower_str(cur).contains("geb") || std.text.ascii_lower_str(cur).contains("dob")
+        cur = replace_dates_in_text(cur, is_dob, opts, mut hits)
+    }
+
+    cur
+}
+
+/// Fail-closed scrubber for `UnknownZone` cells: redacts non-allowlisted proper-noun runs,
+/// `LAST, FIRST` name patterns, and numeric IDs (`>= 5` digits), while protecting clinical terms.
+priv fn redact_unknown_zone_fail_closed(
+    s: str,
+    cat: ClinicalCatalog,
+    key: [u8],
+    mut hits: u64,
+    mut fail_closed_hits: u64,
+) -> str {
+    let t: str = s.trim()
+    if t.is_empty() { return s.clone() }
+    if is_allowlisted_clinical_token(cat, t) || is_flag_cell(t) || looks_like_ref_range(t) || looks_like_value_cell(cat, t) {
+        return s.clone()
+    }
+    // Check `LAST, FIRST` pattern (e.g., `SCHMIDT, ANNA` or `Müller, Klaus`)
+    if t.contains(",") {
+        let parts: Vec<str> = t.split(",")
+        if parts.len() == 2u64 {
+            let p0: str = parts[0u64].trim()
+            let p1: str = parts[1u64].trim()
+            if p0.len() >= 2u64 && p1.len() >= 2u64 && !is_allowlisted_clinical_token(cat, p0) && !is_allowlisted_clinical_token(cat, p1) {
+                let d0: std.text.Decoded = std.text.decode_char(p0, 0u64)
+                let d1: std.text.Decoded = std.text.decode_char(p1, 0u64)
+                let c0_up: bool = (d0.c >= 65u32 && d0.c <= 90u32) || d0.c == 0x00c4u32 || d0.c == 0x00d6u32 || d0.c == 0x00dcu32
+                let c1_up: bool = (d1.c >= 65u32 && d1.c <= 90u32) || d1.c == 0x00c4u32 || d1.c == 0x00d6u32 || d1.c == 0x00dcu32
+                if c0_up && c1_up {
+                    hits += 1u64
+                    fail_closed_hits += 1u64
+                    return surrogate_patient_name(t)
+                }
+            }
+        }
+    }
+    // Check >= 5 contiguous digits (unlabeled numeric ID / account / PLZ)
+    let max_dig_run: u64 = 0u64
+    let cur_dig_run: u64 = 0u64
+    for i in 0u64..t.len() {
+        if std.text.is_ascii_digit(t.byte(i)) {
+            cur_dig_run += 1u64
+            if cur_dig_run > max_dig_run { max_dig_run = cur_dig_run }
+        } else {
+            cur_dig_run = 0u64
+        }
+    }
+    if max_dig_run >= 5u64 {
+        hits += 1u64
+        fail_closed_hits += 1u64
+        return pseudonymize_id_with_key(key, "unknown_id", t)
+    }
+
+    // Fail-closed: if the cell consists of 2-4 capitalized non-allowlisted words (likely unseen person/clinic/city name), redact it!
+    let words: Vec<str> = std.text.split_whitespace(t)
+    if words.len() >= 2u64 && words.len() <= 5u64 {
+        let cap_non_clinical: u64 = 0u64
+        let any_clinical: bool = false
+        for w in words {
+            if is_allowlisted_clinical_token(cat, w) {
+                any_clinical = true
+            } else if !w.is_empty() {
+                let d: std.text.Decoded = std.text.decode_char(w, 0u64)
+                let is_up: bool = (d.c >= 65u32 && d.c <= 90u32) || d.c == 0x00c4u32 || d.c == 0x00d6u32 || d.c == 0x00dcu32
+                if is_up { cap_non_clinical += 1u64 }
+            }
+        }
+        if !any_clinical && cap_non_clinical >= 2u64 {
+            hits += 1u64
+            fail_closed_hits += 1u64
+            return "[REDACTED-UNKNOWN]"
+        }
+    }
+    s.clone()
+}
+
+/// Returns true if a segment inside a `HeaderFooterZone` is clinically/structurally safe to keep
+/// (vendor detection cues like `"SYNLAB"`, clinical tokens, metadata keys, synthetic placeholders, or page indicators).
+priv fn is_safe_header_footer_segment(cat: ClinicalCatalog, seg: str) -> bool {
+    let t: str = seg.trim()
+    if t.is_empty() { return true }
+    // Pure digits/dates/punctuation (dates & IDs are already handled by Layer 1)
+    let has_alpha: bool = for i in 0u64..t.len() {
+        let b: u8 = t.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 128u8 { break true }
+    } else { false }
+    if !has_alpha { return true }
+    // Preserve vendor detection tokens from `profiles.json` (`SYNLAB`, `Quest Diagnostics`, `LabCorp`, `Laborbefund`)!
+    if contains_vendor_detect_token(cat, t) { return true }
+    if is_allowlisted_clinical_token(cat, t) { return true }
+    if classify_metadata_label(cat, t).is_some() { return true }
+
+    let k: str = normalize_key(t)
+    // Preserve already-applied synthetic placeholders & standard structural cues
+    if k.contains("mustermann") || k.contains("erika muster") || k.contains("musterlabor") ||
+       k.contains("musterpraxis") || k.contains("musterstrasse") || k.contains("musterkasse") ||
+       k.contains("musterstadt") || k.contains("redacted") || k.contains("example invalid") {
+        return true
+    }
+    if k.starts_with("seite ") || k == "seite" || k.starts_with("page ") || k == "page" ||
+       k == "endbefund" || k == "teilbefund" || k == "befundausdruck" || k == "vorbefund" ||
+       k == "material" || k == "probe" || k == "maennlich" || k == "weiblich" || k == "male" || k == "female" ||
+       k == "datum" || k == "date" || k == "uhrzeit" || k == "time" || k == "jahre" || k == "years" ||
+       k == "m" || k == "w" || k == "f" || k == "d" {
+        return true
+    }
+    false
+}
+
+/// Stricter fail-closed `HeaderFooterZone` segment scrubber (cherry-picked from Rollout A and guarded
+/// by `profiles.json` `detect_contains` so vendor cues like `"SYNLAB"` are NEVER wiped!).
+priv fn scrub_header_footer_cell_strict(
+    s: str,
+    is_footer: bool,
+    cat: ClinicalCatalog,
+    mut hits: u64,
+    mut fail_closed_hits: u64,
+) -> str {
+    let t: str = s.trim()
+    if t.is_empty() { return s.clone() }
+    let tag: str = if is_footer { "[FOOTER_REDACTED]" } else { "[HEADER_REDACTED]" }
+
+    // Split by `\t` or `>= 2` spaces so mixed segments like `Clinic City   SYNLAB` keep `SYNLAB` intact
+    let out: str = ""
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let changed: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let is_sep: bool = b == '\t' || (b == ' ' && i + 1u64 < s.len() && s.byte(i + 1u64) == ' ')
+        if is_sep {
+            if i > seg_start {
+                let seg: str = s[seg_start..i].clone()
+                if is_safe_header_footer_segment(cat, seg) {
+                    out.push(seg)
+                } else {
+                    out.push(tag)
+                    hits += 1u64
+                    fail_closed_hits += 1u64
+                    changed = true
+                }
+            }
+            let sep_start: u64 = i
+            while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+            out.push(s[sep_start..i])
+            seg_start = i
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(s, i)
+            i += dec.len
+        }
+    }
+    if seg_start < s.len() {
+        let seg: str = s[seg_start..s.len()].clone()
+        if is_safe_header_footer_segment(cat, seg) {
+            out.push(seg)
+        } else {
+            out.push(tag)
+            hits += 1u64
+            fail_closed_hits += 1u64
+            changed = true
+        }
+    }
+    if changed { out } else { s.clone() }
+}
+
+/// Redacts a single `MetadataKVRow` value cell according to its `MetadataFieldKind`.
+priv fn redact_metadata_value_cell(
+    txt: str,
+    kind: MetadataFieldKind,
+    key: [u8],
+    opts: RedactOptions,
+    synthetic_age: i32,
+    next_cell_is_age_unit: bool,
+    mut hits: u64,
+) -> str {
+    let t: str = txt.trim()
+    if t.is_empty() { return txt.clone() }
+    match kind {
+        .PatientName => {
+            hits += 1u64
+            surrogate_patient_name(t)
+        }
+        .Dob => {
+            let replaced: str = replace_dates_in_text(t, true, opts, mut hits)
+            if replaced == t {
+                hits += 1u64
+                format_date_parts(opts.synthetic_dob_year, opts.synthetic_dob_month, opts.synthetic_dob_day, .DmyDot)
+            } else {
+                replaced
+            }
+        }
+        .Age => {
+            // Split-block `Alter: | 43 | Jahre`: leave standalone unit cell untouched, emit only number before it!
+            if is_age_unit_word(t) {
+                return txt.clone()
+            }
+            hits += 1u64
+            if next_cell_is_age_unit {
+                "$synthetic_age"
+            } else if std.text.ascii_lower_str(t).contains("year") {
+                "$synthetic_age years"
+            } else {
+                "$synthetic_age Jahre"
+            }
+        }
+        .OrderId | .ReportId | .PatientId | .Lanr | .Bsnr | .Barcode => {
+            hits += 1u64
+            pseudonymize_id_with_key(key, "lab_id", t)
+        }
+        .Sender | .OrgOrLab => {
+            hits += 1u64
+            "Musterpraxis / Musterlabor GmbH"
+        }
+        .Insurance => {
+            hits += 1u64
+            "Musterkasse"
+        }
+        .Physician => {
+            hits += 1u64
+            surrogate_doctor_name(t)
+        }
+        .Address => {
+            hits += 1u64
+            "Musterstraße 1, 12345 Musterstadt"
+        }
+        .Contact => {
+            hits += 1u64
+            if t.contains("@") { "redacted@example.invalid" } else { "+49 30 0000000" }
+        }
+        .Icd10 => {
+            hits += 1u64
+            "[ICD-REDACTED]"
+        }
+        .CollectionDate | .ReceiptDate | .ReleaseDate | .GenericDate => {
+            replace_dates_in_text(t, false, opts, mut hits)
+        }
+        .Sex | .Other => txt.clone()
+    }
+}
+
+/// Redacts inline `Key: Value` inside a single `MetaKey` cell when both key and value are in one block
+/// (e.g. `Einsender: Praxis Dr. Schmidt`, `Patient: MUSTERMANN, MAX`, `Kasse: TK`).
+priv fn redact_single_block_metadata_kv(
+    txt: str,
+    kind: MetadataFieldKind,
+    key: [u8],
+    opts: RedactOptions,
+    synthetic_age: i32,
+    mut hits: u64,
+) -> str {
+    let colon_opt: Option<u64> = try { .Some(txt.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(cpos) = colon_opt else { return txt.clone() }
+    if cpos + 1u64 >= txt.len() { return txt.clone() }
+    let val_part: str = txt[cpos + 1u64..txt.len()].trim()
+    if val_part.is_empty() { return txt.clone() }
+    let key_prefix: str = txt[0u64..cpos + 1u64].clone()
+    let redacted_val: str = redact_metadata_value_cell(val_part, kind, key, opts, synthetic_age, false, mut hits)
+    "$key_prefix $redacted_val"
+}
+
+// ============================================================================
+// Public Entrypoints: `redact_document` and `redact_raw_text`
+// ============================================================================
+
+/// Runs the full Layer 0 + 2D Structural Row Classifier + Layer 1 PII Redaction pipeline
+/// on a `DocumentIr`. Returns `(ClassifiedDocument, RedactStats)` with `plain_text` synced
+/// deterministically from transformed `pages[].blocks[]`.
+pub fn redact_document(
+    doc: DocumentIr,
+    secrets: SecretsConfig,
+    cat: ClinicalCatalog,
+    opts: RedactOptions,
+) -> (ClassifiedDocument, RedactStats) needs { std.sys.Random } fails { AppError } {
+    let classified: ClassifiedDocument = classify_document(cat, doc, false, [])
+    redact_classified_document(classified, secrets, cat, opts)?
+}
+
+/// Runs the full Layer 0 + Column-Preserving Structural Classifier + Layer 1 PII Redaction pipeline
+/// on raw `.txt` input. Preserves `>= 2` space column gaps so `split_columns` never collapses.
+pub fn redact_raw_text(
+    source_path: str,
+    plain_text: str,
+    secrets: SecretsConfig,
+    cat: ClinicalCatalog,
+    opts: RedactOptions,
+) -> (ClassifiedDocument, RedactStats) needs { std.sys.Random } fails { AppError } {
+    let (doc, raw_lines): (DocumentIr, Vec<RawTextLine>) = parse_raw_text_document(source_path, plain_text)
+    let classified: ClassifiedDocument = classify_document(cat, doc, true, raw_lines)
+    redact_classified_document(classified, secrets, cat, opts)?
+}
+
+/// Core redaction executor operating on a `ClassifiedDocument` with linear `std.crypto.Secret<[u8; 32]>`.
+pub fn redact_classified_document(
+    classified_in: ClassifiedDocument,
+    secrets: SecretsConfig,
+    cat: ClinicalCatalog,
+    opts: RedactOptions,
+) -> (ClassifiedDocument, RedactStats) needs { std.sys.Random } fails { AppError } {
+    let classified: ClassifiedDocument = classified_in.clone()
+    let rx: GermanLabRegexes = compile_german_lab_regexes()?
+    let key_sec: std.crypto.Secret<[u8; 32]> = derive_pseudonym_secret(opts.key_seed, secrets.key_passphrase)?
+    defer { std.crypto.Secret.wipe(move key_sec) }
+
+    // Layer 0: Scrub source_path / filename
+    classified.doc.source_path = scrub_source_path(classified.doc.source_path, opts.doc_index)
+
+    let ref_year: i32 = detect_reference_clinical_year(classified.doc, classified.rows, opts)
+    let synthetic_age: i32 = if ref_year > opts.synthetic_dob_year { ref_year - opts.synthetic_dob_year } else { 55i32 }
+
+    let stats: RedactStats = RedactStats {}
+
+    std.crypto.Secret.with_bytes(key_sec, |key_bytes| {
+        let secret_terms: Vec<SecretTerm> = build_secret_terms(secrets, key_bytes)
+
+        for ri in 0u64..classified.rows.len() {
+            let row: VisualRow = classified.rows[ri].clone()
+            match row.zone {
+                .HeaderFooterZone => { stats.header_footer_rows += 1u64 }
+                .MetadataKVRow => { stats.metadata_rows += 1u64 }
+                .BiomarkerTableRow => { stats.biomarker_rows += 1u64 }
+                .ProseOrLegendRow => { stats.prose_legend_rows += 1u64 }
+                .UnknownZone => { stats.unknown_rows += 1u64 }
+            }
+            if row.is_scrambled_hint { stats.scrambled_rows += 1u64 }
+
+            let active_meta_kind: MetadataFieldKind = row.meta_kind
+            let seen_meta_key_on_row: bool = false
+            let active_key_consumed: bool = false
+            for ci in 0u64..row.cells.len() {
+                let cell: VisualCell = row.cells[ci]
+                let orig: str = classified.doc.pages[cell.page_idx].blocks[cell.block_idx].text.clone()
+                let cur: str = orig.clone()
+
+                // Step A0 (Enclosing-span containment promotion): run enclosing structured PII regexes
+                // (email, IBAN, street address, PLZ+city) BEFORE secret tokens so a short surname secret
+                // never partially mangles an enclosing email/street!
+                cur = redact_enclosing_structured_pii(cur, rx, key_bytes, mut stats.redactions_applied)
+
+                // Step A: Personal secrets (exact + umlaut-folded + OCR Damerau-Levenshtein <= 1)
+                let before_sec: str = cur.clone()
+                cur = apply_secrets_redaction(cur, secret_terms, cat, mut stats.redactions_applied)
+                let secret_changed: bool = cur != before_sec
+                let eff_cell_kind: MetadataFieldKind = if !(cell.meta_kind is .Other) {
+                    cell.meta_kind
+                } else if seen_meta_key_on_row {
+                    active_meta_kind
+                } else {
+                    .Other
+                }
+                let secret_changed_id: bool = secret_changed && (eff_cell_kind is .OrderId || eff_cell_kind is .ReportId || eff_cell_kind is .PatientId || eff_cell_kind is .Barcode)
+                let secret_changed_dob: bool = secret_changed && cur.contains(format_date_parts(opts.synthetic_dob_year, opts.synthetic_dob_month, opts.synthetic_dob_day, .DmyDot))
+
+                // Step B: Zone-specific structured redaction (supports horizontal multi-KV strips AND 2-row vertical headers!)
+                let handled_date: bool = secret_changed_dob
+                let handled_id: bool = secret_changed_id
+                let eff_meta_kind: MetadataFieldKind = eff_cell_kind
+
+                if row.zone is .MetadataKVRow {
+                    if cell.role is .MetaKey {
+                        let cell_kind: MetadataFieldKind = classify_metadata_label(cat, orig) ?? row.meta_kind
+                        active_meta_kind = cell_kind
+                        seen_meta_key_on_row = true
+                        eff_meta_kind = cell_kind
+                        let before_kv: str = cur.clone()
+                        cur = redact_single_block_metadata_kv(cur, cell_kind, key_bytes, opts, synthetic_age, mut stats.redactions_applied)
+                        active_key_consumed = (cur != before_kv)
+                        if active_key_consumed {
+                            if cell_kind is .Dob || cell_kind is .CollectionDate || cell_kind is .ReceiptDate || cell_kind is .ReleaseDate || cell_kind is .GenericDate {
+                                handled_date = true
+                            }
+                            if cell_kind is .OrderId || cell_kind is .ReportId || cell_kind is .PatientId || cell_kind is .Lanr || cell_kind is .Bsnr || cell_kind is .Barcode {
+                                handled_id = true
+                            }
+                        }
+                    } else if cell.role is .MetaValue && (!(cell.meta_kind is .Other) || (seen_meta_key_on_row && !active_key_consumed)) {
+                        let val_kind: MetadataFieldKind = if !(cell.meta_kind is .Other) { cell.meta_kind } else { active_meta_kind }
+                        eff_meta_kind = val_kind
+                        let next_is_age_unit: bool = if ci + 1u64 < row.cells.len() {
+                            let nc: VisualCell = row.cells[ci + 1u64]
+                            is_age_unit_word(classified.doc.pages[nc.page_idx].blocks[nc.block_idx].text)
+                        } else {
+                            false
+                        }
+                        if !secret_changed_id && !secret_changed_dob {
+                            cur = redact_metadata_value_cell(cur, val_kind, key_bytes, opts, synthetic_age, next_is_age_unit, mut stats.redactions_applied)
+                        }
+                        if val_kind is .Dob || val_kind is .CollectionDate || val_kind is .ReceiptDate || val_kind is .ReleaseDate || val_kind is .GenericDate {
+                            handled_date = true
+                        }
+                        if val_kind is .OrderId || val_kind is .ReportId || val_kind is .PatientId || val_kind is .Lanr || val_kind is .Bsnr || val_kind is .Barcode {
+                            handled_id = true
+                        }
+                    }
+                }
+
+                // Step C: German lab regexes + dates + IDs + doctor titles + salutations (no double-shift / double-pseudonym!)
+                cur = redact_inline_patterns(cur, row.zone, eff_meta_kind, rx, cat, key_bytes, opts, synthetic_age, handled_date, handled_id, mut stats.redactions_applied)
+
+                // Step D: Strict fail-closed HeaderFooterZone segment scrubber (guarded by `profiles.json` `detect_contains`!)
+                if row.zone is .HeaderFooterZone {
+                    let is_footer: bool = row.y_mid >= 0.85
+                    cur = scrub_header_footer_cell_strict(cur, is_footer, cat, mut stats.redactions_applied, mut stats.fail_closed_redactions)
+                }
+
+                // Step E: Fail-closed UnknownZone scrubbing
+                if (row.zone is .UnknownZone) && opts.fail_closed_unknown_zone {
+                    cur = redact_unknown_zone_fail_closed(cur, cat, key_bytes, mut stats.redactions_applied, mut stats.fail_closed_redactions)
+                }
+
+                classified.doc.pages[cell.page_idx].blocks[cell.block_idx].text = cur
+            }
+        }
+    })
+
+    // Sync `plain_text` deterministically from transformed `pages[].blocks[]`
+    if classified.is_raw_text_mode {
+        classified.doc.plain_text = reconstruct_raw_text_lines(classified.doc, classified.raw_lines)
+    } else {
+        classified.doc.plain_text = reconstruct_docir_plain_text(classified.doc)
+    }
+
+    (classified, stats)
+}

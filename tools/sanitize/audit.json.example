@@ -1,0 +1,10 @@
+{
+  "auditors": [
+    {
+      "name": "gemma4",
+      "command": ["uv", "run", "--python", "3.11", "--script", "/Users/cal/Code/personal/bloodwork/tools/sanitize/scripts/audit_gemma4.py"],
+      "timeout_ms": 180000,
+      "description": "Offline MLX Gemma-4 31B bf16 PII leak audit (strictly fail-closed)"
+    }
+  ]
+}

@@ -1,0 +1,418 @@
+/// CLI Entrypoint for `tools/sanitize` (Rollout B — Visual-Row / Structured Block-Classifier).
+/// Zero `.Net` capability — offline by construction.
+namespace sanitize
+
+@derive(Copy, Eq, Show)
+pub enum CliFormat {
+    Auto
+    DocIr
+    Text
+}
+
+@derive(Copy, Eq, Show)
+pub enum CliMode {
+    ParserDebug
+    PreserveZones
+    RedactOnly
+}
+
+@derive(Eq)
+pub struct CliArgs {
+    pub inputs: Vec<str> = []
+    pub out_dir: Option<str> = .None
+    pub secrets_path: Option<str> = .None
+    pub catalog_markers_path: Option<str> = .None
+    pub catalog_profiles_path: Option<str> = .None
+    pub mode: CliMode = .ParserDebug
+    pub seed: Option<u64> = .None
+    pub format: CliFormat = .Auto
+    pub audit_name: Option<str> = .None
+    pub audit_config_path: Option<str> = .None
+    pub audit_cmd: Option<str> = .None
+    pub show_report: bool = false
+    pub show_help: bool = false
+}
+
+priv fn usage_text() -> str {
+    let s: str = "sanitize (Rollout B — Visual-Row / Structured Block-Classifier)\n\n"
+    s.push("USAGE:\n")
+    s.push("  sanitize [OPTIONS] [INPUT...]\n\n")
+    s.push("OPTIONS:\n")
+    s.push("  --input <PATH|->             Input file or '-' for stdin (repeatable for multi-file batches)\n")
+    s.push("  --out-dir <DIR>              Write sanitized batch files to DIR (scrubbed filenames)\n")
+    s.push("  --secrets <TOML>             Personal PII blocklist TOML (gitignored; zeroized in memory)\n")
+    s.push("  --catalog-markers <JSON>     Live catalog JSON from `bloodwork markers --json`\n")
+    s.push("  --catalog-profiles <JSON>    Live catalog JSON from `bloodwork profiles list --json`\n")
+    s.push("  --mode=parser-debug|preserve-zones|redact-only   Perturbation mode (default: parser-debug)\n")
+    s.push("  --seed <U64>                 Deterministic seed (default: OS CSPRNG)\n")
+    s.push("  --format=auto|docir|text     Input/output format (default: auto)\n")
+    s.push("  --audit <NAME>               Run allowlisted local ML auditor from ~/.config/bloodwork/audit.json\n")
+    s.push("  --audit-config <JSON>        Explicit audit allowlist JSON path\n")
+    s.push("  --audit-cmd <CMD>            Explicit local ML auditor command (fail-closed stdio JSON)\n")
+    s.push("  --report                     Print PII-free structural classification & redaction summary to stderr\n")
+    s.push("  -h, --help                   Show this help message\n")
+    s
+}
+
+priv fn parse_mode(raw: str) -> CliMode fails { AppError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "parser-debug" | "parser_debug" | "debug" => .ParserDebug
+        "preserve-zones" | "preserve_zones" | "zones" => .PreserveZones
+        "redact-only" | "redact_only" | "redact" => .RedactOnly
+        _ => fail AppError { message: "invalid --mode '$raw' (expected parser-debug, preserve-zones, or redact-only)" }
+    }
+}
+
+priv fn parse_format(raw: str) -> CliFormat fails { AppError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "auto" => .Auto
+        "docir" | "docir-json" | "json" => .DocIr
+        "text" | "txt" => .Text
+        _ => fail AppError { message: "invalid --format '$raw' (expected auto, docir, or text)" }
+    }
+}
+
+pub fn parse_cli_args(raw_args: Vec<str>) -> CliArgs fails { AppError } {
+    let args: CliArgs = CliArgs {}
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let a: str = raw_args[i].clone()
+        if a == "-h" || a == "--help" {
+            args.show_help = true
+            i += 1u64
+        } else if a == "--report" || a == "--diagnostics" {
+            args.show_report = true
+            i += 1u64
+        } else if a == "--input" || a == "-i" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --input" } }
+            args.inputs.push(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--input=") {
+            args.inputs.push(a[8u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--out-dir" || a == "-o" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --out-dir" } }
+            args.out_dir = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--out-dir=") {
+            args.out_dir = .Some(a[10u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--secrets" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --secrets" } }
+            args.secrets_path = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--secrets=") {
+            args.secrets_path = .Some(a[10u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--catalog-markers" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --catalog-markers" } }
+            args.catalog_markers_path = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--catalog-markers=") {
+            args.catalog_markers_path = .Some(a[18u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--catalog-profiles" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --catalog-profiles" } }
+            args.catalog_profiles_path = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--catalog-profiles=") {
+            args.catalog_profiles_path = .Some(a[19u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--mode" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --mode" } }
+            args.mode = parse_mode(raw_args[i + 1u64].clone())?
+            i += 2u64
+        } else if a.starts_with("--mode=") {
+            args.mode = parse_mode(a[7u64..a.len()].clone())?
+            i += 1u64
+        } else if a == "--format" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --format" } }
+            args.format = parse_format(raw_args[i + 1u64].clone())?
+            i += 2u64
+        } else if a.starts_with("--format=") {
+            args.format = parse_format(a[9u64..a.len()].clone())?
+            i += 1u64
+        } else if a == "--seed" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --seed" } }
+            let sv: u64 = try { std.num.parse_u64(raw_args[i + 1u64].trim())? } catch {
+                _ => fail AppError { message: "invalid --seed '${raw_args[i + 1u64]}' (expected unsigned integer)" }
+            }
+            args.seed = .Some(sv)
+            i += 2u64
+        } else if a.starts_with("--seed=") {
+            let sraw: str = a[7u64..a.len()].trim()
+            let sv: u64 = try { std.num.parse_u64(sraw)? } catch {
+                _ => fail AppError { message: "invalid --seed '$sraw' (expected unsigned integer)" }
+            }
+            args.seed = .Some(sv)
+            i += 1u64
+        } else if a == "--audit" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --audit" } }
+            args.audit_name = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--audit=") {
+            args.audit_name = .Some(a[8u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--audit-config" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --audit-config" } }
+            args.audit_config_path = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--audit-config=") {
+            args.audit_config_path = .Some(a[15u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--audit-cmd" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --audit-cmd" } }
+            args.audit_cmd = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--audit-cmd=") {
+            args.audit_cmd = .Some(a[12u64..a.len()].clone())
+            i += 1u64
+        } else if a.starts_with("-") && a != "-" {
+            fail AppError { message: "unknown option '$a' (run with --help)" }
+        } else {
+            args.inputs.push(a)
+            i += 1u64
+        }
+    }
+    args
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { AppError } {
+    let buf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let n: u64 = try { std.sys.Stdio.read_in(mut buf_b)? } catch {
+            e => fail AppError { message: "failed reading stdin: ${std.text.show(e)}" }
+        }
+        if n == 0u64 { break }
+    }
+    try { buf_b.to_str()? } catch {
+        _ => fail AppError { message: "stdin input is not valid UTF-8" }
+    }
+}
+
+priv fn is_docir_json_text(raw: str) -> bool {
+    let t: str = raw.trim()
+    if !t.starts_with("{") { return false }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(t).view_of())
+    let has_pages: bool = (try cur.field("pages")).is_ok()
+    let has_plain: bool = (try cur.field("plain_text")).is_ok()
+    has_pages && has_plain
+}
+
+priv fn resolve_auditor_entry(args: CliArgs) -> Option<AuditEntry> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if args.audit_name is .Some(name) {
+        let (cfg, cfg_path): (AuditConfig, str) = load_audit_config(args.audit_config_path)?
+        let .Some(entry) = find_allowlisted_auditor(cfg, name) else {
+            fail AppError { message: "auditor '$name' not found in allowlist '$cfg_path'" }
+        }
+        return .Some(entry)
+    }
+    if args.audit_cmd is .Some(cmd_s) {
+        let argv: Vec<str> = split_cmd_argv(cmd_s)
+        if argv.is_empty() {
+            fail AppError { message: "--audit-cmd is empty" }
+        }
+        return .Some(AuditEntry { name: "cli-audit-cmd", command: argv, timeout_ms: 120000u64 })
+    }
+    .None
+}
+
+priv fn mode_label(m: CliMode) -> str {
+    match m {
+        .ParserDebug => "parser-debug"
+        .PreserveZones => "preserve-zones"
+        .RedactOnly => "redact-only"
+    }
+}
+
+/// Runs the full batch sanitization pipeline (single consistent `Δdays` across all inputs).
+pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { AppError } {
+    if args.show_help {
+        let help_bytes: Vec<u8> = std.bytes.of_str(usage_text())
+        try { std.sys.Stdio.write_out(help_bytes.view_of())? } catch {
+            e => fail AppError { message: "failed writing help to stdout: ${std.text.show(e)}" }
+        }
+        return
+    }
+
+    // 1. Build ClinicalCatalog (built-in fallback + optional live JSON catalogs)
+    let cat: ClinicalCatalog = builtin_catalog()
+    if args.catalog_markers_path is .Some(mp) {
+        let mtxt: str = try { std.sys.Fs.read_text(mp)? } catch {
+            std.sys.IoError { kind, path } => fail AppError { message: "failed reading --catalog-markers '$mp' ($path): ${std.text.show(kind)}" }
+            std.Malformed { .. } => fail AppError { message: "--catalog-markers '$mp' is not valid UTF-8" }
+        }
+        load_catalog_markers_json(mtxt, mut cat)?
+    }
+    if args.catalog_profiles_path is .Some(pp) {
+        let ptxt: str = try { std.sys.Fs.read_text(pp)? } catch {
+            std.sys.IoError { kind, path } => fail AppError { message: "failed reading --catalog-profiles '$pp' ($path): ${std.text.show(kind)}" }
+            std.Malformed { .. } => fail AppError { message: "--catalog-profiles '$pp' is not valid UTF-8" }
+        }
+        load_catalog_profiles_json(ptxt, mut cat)?
+    }
+
+    // 2. Load optional personal secrets TOML (guaranteed wiped on exit via defer!)
+    let secrets: SecretsConfig = match args.secrets_path {
+        .Some(sp) => load_secrets_file(sp)?
+        .None => SecretsConfig {}
+    }
+    defer { wipe_secrets(mut secrets) }
+
+    // 3. Resolve optional local ML auditor (fail-closed)
+    let auditor_opt: Option<AuditEntry> = resolve_auditor_entry(args)?
+
+    // 4. Compute ONE batch-consistent longitudinal date shift Δdays ∈ [-730,-90] ∪ [+90,+730]
+    //    and ONE batch-consistent pseudonym key seed across all files in the batch!
+    //    If `--seed` is omitted and `[secrets] key` passphrase is set, leave `batch_key_seed = .None`
+    //    so `redact` derives the deterministic key from `secrets.key_passphrase`.
+    let batch_key_seed: Option<u64> = match args.seed {
+        .Some(s) => .Some(s)
+        .None => match secrets.key_passphrase {
+            .Some(_) => .None
+            .None => {
+                let bs: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch {
+                    e => fail AppError { message: "CSPRNG failed initializing batch key: ${std.text.show(e)}" }
+                }
+                let acc: u64 = 0u64
+                for i in 0u64..8u64 { acc = (acc << 8u64) | bs[i].to_u64() }
+                .Some(acc)
+            }
+        }
+    }
+    let batch_delta_days: Option<i64> = match args.mode {
+        .RedactOnly => .None
+        .ParserDebug | .PreserveZones => .Some(choose_batch_date_shift_days(args.seed)?)
+    }
+
+    let input_list: Vec<str> = if args.inputs.is_empty() { ["-"] } else { args.inputs.clone() }
+    if input_list.len() > 1u64 && args.out_dir.is_none() {
+        fail AppError { message: "multi-file batch input requires --out-dir <DIR>" }
+    }
+    if args.out_dir is .Some(odir) {
+        try { std.sys.Fs.make_dir_all(odir)? } catch {
+            e => fail AppError { message: "failed creating --out-dir '$odir': ${std.text.show(e)}" }
+        }
+    }
+
+    for idx in 0u64..input_list.len() {
+        let in_path: str = input_list[idx].clone()
+        let raw_content: str = if in_path == "-" {
+            read_stdin_text()?
+        } else {
+            try { std.sys.Fs.read_text(in_path)? } catch {
+                std.sys.IoError { kind, path } => fail AppError { message: "failed reading input '$in_path' ($path): ${std.text.show(kind)}" }
+                std.Malformed { .. } => fail AppError { message: "input '$in_path' is not valid UTF-8" }
+            }
+        }
+
+        let eff_fmt: CliFormat = match args.format {
+            .Auto => if is_docir_json_text(raw_content) { .DocIr } else { .Text }
+            other => other
+        }
+
+        let r_opts: RedactOptions = RedactOptions {
+            doc_index: idx + 1u64,
+            key_seed: batch_key_seed,
+            clinical_date_shift_days: batch_delta_days,
+            scrub_unshifted_dates: true,
+        }
+
+        let (classified, r_stats): (ClassifiedDocument, RedactStats) = match eff_fmt {
+            .DocIr => {
+                let doc: DocumentIr = try { std.json.decode<DocumentIr>(raw_content.trim())? } catch {
+                    e => fail AppError { message: "failed decoding DocumentIr JSON from '$in_path': ${std.text.show(e)}" }
+                }
+                redact_document(doc, secrets, cat, r_opts)?
+            }
+            .Text | .Auto => {
+                redact_raw_text(in_path, raw_content, secrets, cat, r_opts)?
+            }
+        }
+
+        let p_stats: PerturbStats = PerturbStats {}
+        match args.mode {
+            .RedactOnly => {}
+            .ParserDebug => {
+                let p_seed: Option<u64> = match args.seed { .Some(s) => .Some(s + idx + 1u64), .None => .None }
+                let (c2, ps): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+                    classified,
+                    cat,
+                    PerturbOptions { mode: .ParserDebug, seed: p_seed },
+                )?
+                classified = c2
+                p_stats = ps
+            }
+            .PreserveZones => {
+                let p_seed: Option<u64> = match args.seed { .Some(s) => .Some(s + idx + 1u64), .None => .None }
+                let (c2, ps): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+                    classified,
+                    cat,
+                    PerturbOptions { mode: .PreserveZones, seed: p_seed },
+                )?
+                classified = c2
+                p_stats = ps
+            }
+        }
+        p_stats.date_shift_days = batch_delta_days ?? 0i64
+
+        // Fail-closed local ML audit gate BEFORE writing any output!
+        if auditor_opt is .Some(entry) {
+            let req: AuditRequest = AuditRequest {
+                text: classified.doc.plain_text.clone(),
+                source_path: classified.doc.source_path.clone(),
+                mode: mode_label(args.mode),
+            }
+            let (_, audit_warns): (AuditResponse, Vec<str>) = run_audit_entry(entry, req)?
+            for w in audit_warns { std.sys.Stdio.eprintln(w) }
+        }
+
+        let rendered_out: str = match eff_fmt {
+            .DocIr => {
+                let raw_json: str = std.json.encode(classified.doc)
+                (try std.json.format_pretty(raw_json)).ok() ?? raw_json
+            }
+            .Text | .Auto => classified.doc.plain_text.clone()
+        }
+
+        if args.out_dir is .Some(odir) {
+            let num_s: str = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
+            let ext: str = match eff_fmt { .DocIr => "docir.json", _ => "txt" }
+            let out_path: str = std.path.join(odir, "sanitized_$num_s.$ext")
+            try { std.sys.write_text(out_path, rendered_out)? } catch {
+                e => fail AppError { message: "failed writing '$out_path': ${std.text.show(e)}" }
+            }
+        } else {
+            let out_bytes: Vec<u8> = std.bytes.of_str(rendered_out)
+            try { std.sys.Stdio.write_out(out_bytes.view_of())? } catch {
+                e => fail AppError { message: "failed writing output to stdout: ${std.text.show(e)}" }
+            }
+        }
+
+        if args.show_report {
+            std.sys.Stdio.eprintln(
+                "sanitize[doc=${idx + 1u64}]: rows(hdr=${r_stats.header_footer_rows}, meta=${r_stats.metadata_rows}, bio=${r_stats.biomarker_rows}, prose=${r_stats.prose_legend_rows}, unk=${r_stats.unknown_rows}, scrambled=${r_stats.scrambled_rows}) redactions=${r_stats.redactions_applied} fail_closed=${r_stats.fail_closed_redactions} perturbed=${p_stats.values_perturbed} priors=${p_stats.prior_values_perturbed} coupled=${p_stats.coupled_adjustments} delta_days=${p_stats.date_shift_days}"
+            )
+            for d in classified.diagnostics {
+                std.sys.Stdio.eprintln("  diag: $d")
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw: Vec<str> = std.os.args()
+        let res: Result<(), AppError> = try {
+            let parsed: CliArgs = parse_cli_args(raw)?
+            run_cli(parsed)?
+        }
+        match res {
+            .Ok(_) => 0u8
+            .Err(err) => {
+                std.sys.Stdio.eprintln("sanitize: ${err.message}")
+                1u8
+            }
+        }
+    }
+}

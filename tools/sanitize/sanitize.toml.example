@@ -1,0 +1,48 @@
+# Personal PII blocklist for `tools/sanitize` (copy to `sanitize.toml` — NEVER commit!).
+# `sanitize.toml` is gitignored and wiped in memory via `std.text.zeroize` / `std.crypto.Secret`.
+
+[secrets]
+# Optional passphrase for deterministic keyed pseudonymization across runs (without needing `--seed`).
+# key = "change-me-local-dev-passphrase"
+
+[patient]
+names = [
+    "Mustermann, Max",
+    "Max Mustermann",
+]
+dobs = [
+    "15.05.1985",
+]
+addresses = [
+    "Musterweg 12",
+    "10115 Berlin",
+]
+ids = [
+    "123456-78",
+    "A123456789",
+]
+phones = [
+    "+49 30 1234567",
+]
+emails = [
+    "max.mustermann@example.com",
+]
+ibans = [
+    "DE89 3704 0044 0532 0130 00",
+]
+
+[providers]
+doctors = [
+    "Dr. med. Erika Beispiel",
+    "Prof. Dr. med. Hans Beispiel",
+]
+orgs = [
+    "Beispielpraxis Berlin",
+    "MVZ Beispiellabor GmbH",
+]
+
+[extra]
+# Additional arbitrary terms (exact, umlaut-folded, and OCR edit-distance <= 1 for >= 5 chars)
+terms = [
+    "Beispiel-Versicherung",
+]

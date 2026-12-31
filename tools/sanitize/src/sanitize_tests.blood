@@ -1,0 +1,800 @@
+/// Comprehensive deterministic unit test suite for `tools/sanitize` (Rollout B + integrated fixes).
+/// Uses `std.sys.Random.Fixed` and seeded `Rng` — 100% synthetic zero-PII fixtures.
+namespace sanitize
+
+priv fn test_split_columns(line: str) -> Vec<str> {
+    let cols: Vec<str> = []
+    for part in line.replace("\t", "  ").split("  ") {
+        let t: str = part.trim()
+        if !t.is_empty() { cols.push(t) }
+    }
+    cols
+}
+
+priv fn find_row_result_value(classified: ClassifiedDocument, marker_id: str) -> Option<(f64, str)> {
+    for r in classified.rows {
+        if r.matched_marker_id is .Some(mid) && mid == marker_id {
+            for c in r.cells {
+                if c.role is .ResultValue {
+                    let txt: str = classified.doc.pages[c.page_idx].blocks[c.block_idx].text.clone()
+                    if capture_num_fingerprint(txt) is .Some(fp) {
+                        return .Some((fp.value, txt))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_all_row_result_values(classified: ClassifiedDocument, marker_id: str) -> Vec<(f64, str)> {
+    let out: Vec<(f64, str)> = []
+    for r in classified.rows {
+        if r.matched_marker_id is .Some(mid) && mid == marker_id {
+            for c in r.cells {
+                if c.role is .ResultValue {
+                    let txt: str = classified.doc.pages[c.page_idx].blocks[c.block_idx].text.clone()
+                    if capture_num_fingerprint(txt) is .Some(fp) {
+                        out.push((fp.value, txt))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "1. layer0 source_path scrubbing, secrets toml umlaut+ocr-fuzzy, and zeroize" {
+    provide { std.sys.Random.Fixed } {
+        let scrubbed_pdf: str = scrub_source_path("/Users/alice/private/Mueller_Juergen_2026-04-01.pdf", 1u64)
+        assert scrubbed_pdf == "sanitized_report_01.pdf"
+        assert !scrubbed_pdf.contains("Mueller")
+        assert !scrubbed_pdf.contains("private")
+        assert scrub_source_path("report.docir.json", 12u64) == "sanitized_report_12.docir.json"
+
+        let toml_src: str = r#"
+[patient]
+names = ["Müller-Lückner, Jürgen", "Jürgen Müller-Lückner"]
+dobs = ["14.07.1982"]
+addresses = ["Lindenstraße 42", "80331 München"]
+ids = ["123456-78"]
+phones = ["+49 89 7654321"]
+emails = ["juergen.mueller@example.org"]
+ibans = ["DE89 3704 0044 0532 0130 00"]
+
+[providers]
+doctors = ["Prof. Dr. med. Sabine Kröger"]
+orgs = ["Praxis am Marienplatz"]
+
+[extra]
+terms = ["BavariaKrankenkasse"]
+"#
+        let secrets: SecretsConfig = parse_secrets_toml(toml_src)?
+        assert secrets.patient_names.len() == 2u64
+        assert secrets.doctor_names.len() == 1u64
+        assert secrets.ibans.len() == 1u64
+
+        let cat: ClinicalCatalog = builtin_catalog()
+        let raw_txt: str = std.text.join([
+            "Patient: Müller-Lückner, Jürgen  Geb.: 14.07.1982",
+            "Kopie: Mueller Luecknar  Arzt: Prof. Dr. med. Sabine Kroegor",
+            "Einsender: Praxis am Marienplatz  Kasse: BavariaKrankenkasse",
+            "Adresse: Lindenstraße 42, 80331 München  Tel: +49 89 7654321",
+            "E-Mail: juergen.mueller@example.org  IBAN: DE89 3704 0044 0532 0130 00",
+            "Untersuchung        Ergebnis  Einheit   Referenzbereich",
+            "Glukose             92.0      mg/dl     70 - 99",
+        ], "\n")
+
+        let opts: RedactOptions = RedactOptions { key_seed: .Some(42u64), clinical_date_shift_days: .Some(180i64) }
+        let (res, stats): (ClassifiedDocument, RedactStats) = redact_raw_text("/private/Juergen_Mueller.txt", raw_txt, secrets, cat, opts)?
+
+        assert res.doc.source_path == "sanitized_report_01.txt"
+        assert !res.doc.plain_text.contains("Müller")
+        assert !res.doc.plain_text.contains("Mueller")
+        assert !res.doc.plain_text.contains("Lückner")
+        assert !res.doc.plain_text.contains("Luecknar")
+        assert !res.doc.plain_text.contains("Jürgen")
+        assert !res.doc.plain_text.contains("Kröger")
+        assert !res.doc.plain_text.contains("Kroegor")
+        assert !res.doc.plain_text.contains("Marienplatz")
+        assert !res.doc.plain_text.contains("BavariaKrankenkasse")
+        assert !res.doc.plain_text.contains("Lindenstraße")
+        assert !res.doc.plain_text.contains("80331")
+        assert !res.doc.plain_text.contains("7654321")
+        assert !res.doc.plain_text.contains("juergen.mueller@example.org")
+        assert !res.doc.plain_text.contains("3704 0044")
+        assert !res.doc.plain_text.contains("14.07.1982")
+        assert res.doc.plain_text.contains("01.01.1970")
+        assert res.doc.plain_text.contains("Glukose")
+        assert res.doc.plain_text.contains("mg/dl")
+        assert stats.biomarker_rows == 1u64
+        assert stats.redactions_applied >= 10u64
+
+        wipe_secrets(mut secrets)
+        assert secrets.patient_names.is_empty()
+        assert secrets.doctor_names.is_empty()
+        assert secrets.ibans.is_empty()
+    }
+}
+
+test "2. multi-kv metadata strip, german lab regexes, and consistent pseudonymization across merged pages" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/2025_Schmidt_Klaus_merged.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.06, w: 0.25, h: 0.015, text: "Patient: SCHMIDT, KLAUS" },
+                        TextBlock { x: 0.35, y: 0.06, w: 0.18, h: 0.015, text: "Geb.: 14.07.1982" },
+                        TextBlock { x: 0.56, y: 0.06, w: 0.15, h: 0.015, text: "Alter: 43 Jahre" },
+                        TextBlock { x: 0.74, y: 0.06, w: 0.22, h: 0.015, text: "AuftragsNr.: 123456-78" },
+                        TextBlock { x: 0.05, y: 0.10, w: 0.25, h: 0.015, text: "Entnahme: 15.03.2025" },
+                        TextBlock { x: 0.35, y: 0.10, w: 0.25, h: 0.015, text: "Eingang: 16.03.2025 08:30" },
+                        TextBlock { x: 0.65, y: 0.10, w: 0.25, h: 0.015, text: "Ausgang: 17.03.2025" },
+                        TextBlock { x: 0.05, y: 0.14, w: 0.25, h: 0.015, text: "LANR: 123456789" },
+                        TextBlock { x: 0.35, y: 0.14, w: 0.25, h: 0.015, text: "BSNR: 987654321" },
+                        TextBlock { x: 0.65, y: 0.14, w: 0.25, h: 0.015, text: "ICD-10: E78.0" },
+                        TextBlock { x: 0.05, y: 0.22, w: 0.25, h: 0.015, text: "Untersuchung" },
+                        TextBlock { x: 0.35, y: 0.22, w: 0.12, h: 0.015, text: "Ergebnis" },
+                        TextBlock { x: 0.50, y: 0.22, w: 0.10, h: 0.015, text: "Einheit" },
+                        TextBlock { x: 0.65, y: 0.22, w: 0.20, h: 0.015, text: "Referenzbereich" },
+                        TextBlock { x: 0.05, y: 0.26, w: 0.25, h: 0.015, text: "Vitamin B12" },
+                        TextBlock { x: 0.35, y: 0.26, w: 0.10, h: 0.015, text: "450" },
+                        TextBlock { x: 0.50, y: 0.26, w: 0.10, h: 0.015, text: "pg/ml" },
+                        TextBlock { x: 0.65, y: 0.26, w: 0.20, h: 0.015, text: "200 - 900" },
+                    ],
+                },
+                DocPage {
+                    page_num: 2u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.06, w: 0.15, h: 0.015, text: "AuftragsNr.:" },
+                        TextBlock { x: 0.22, y: 0.06, w: 0.18, h: 0.015, text: "123456-78" },
+                        TextBlock { x: 0.05, y: 0.10, w: 0.15, h: 0.015, text: "Entnahme:" },
+                        TextBlock { x: 0.22, y: 0.10, w: 0.18, h: 0.015, text: "15.03.2025" },
+                        TextBlock { x: 0.05, y: 0.92, w: 0.55, h: 0.015, text: "Medizinisch validiert von Prof. Dr. med. Heinrich Weber" },
+                    ],
+                },
+            ],
+        }
+
+        let opts: RedactOptions = RedactOptions { key_seed: .Some(999u64), clinical_date_shift_days: .Some(365i64) }
+        let (res, _): (ClassifiedDocument, RedactStats) = redact_document(doc, SecretsConfig {}, cat, opts)?
+
+        let p1_order_block: str = res.doc.pages[0u64].blocks[3u64].text.clone()
+        let p2_order_val: str = res.doc.pages[1u64].blocks[1u64].text.clone()
+        assert !p1_order_block.contains("123456-78")
+        assert p2_order_val != "123456-78"
+        assert p2_order_val.len() == 9u64
+        assert p2_order_val.byte(6u64) == '-'
+        assert p1_order_block.ends_with(p2_order_val)
+
+        assert res.doc.pages[0u64].blocks[4u64].text.contains("15.03.2026")
+        assert res.doc.pages[0u64].blocks[5u64].text.contains("16.03.2026 08:30")
+        assert res.doc.pages[0u64].blocks[6u64].text.contains("17.03.2026")
+        assert res.doc.pages[1u64].blocks[3u64].text == "15.03.2026"
+
+        assert res.doc.pages[0u64].blocks[1u64].text.contains("01.01.1970")
+        assert res.doc.pages[0u64].blocks[2u64].text == "Alter: 56 Jahre"
+
+        assert res.doc.pages[0u64].blocks[9u64].text.contains("[ICD-REDACTED]")
+        assert !res.doc.plain_text.contains("E78.0")
+        assert res.doc.plain_text.contains("Vitamin B12")
+
+        assert res.doc.pages[1u64].blocks[4u64].text.contains("Prof. Dr. med. Erika Muster")
+        assert !res.doc.plain_text.contains("Heinrich Weber")
+    }
+}
+
+test "3. live catalog JSON decoding (core-src schema) and allowlist protection for broken SYNLAB OCR units & methods" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+
+        let markers_json: str = r#"[{"id":"apob","name":"ApoB","panel":"lipids","us_unit":"mg/dL","si_unit":"g/L","us_to_si_scale":0.01,"us_to_si_offset":0.0,"ref_low_us":null,"ref_high_us":90.0,"opt_low_us":35.0,"opt_high_us":70.0,"sanity_min_us":10.0,"sanity_max_us":400.0,"decimals":0,"aliases":["apolipoprotein b","apolipoprotein b 100","apo b"]},{"id":"custom_lp_test","name":"SuperTestMarker","panel":"custom","us_unit":"µmol/L","si_unit":"µmol/L","us_to_si_scale":1.0,"us_to_si_offset":0.0,"ref_low_us":1.0,"ref_high_us":10.0,"opt_low_us":null,"opt_high_us":null,"sanity_min_us":0.1,"sanity_max_us":100.0,"decimals":2,"aliases":["super test marker"]}]"#
+        load_catalog_markers_json(markers_json, mut cat)?
+        assert resolve_clinical_marker(cat, "SuperTestMarker") is .Some(mid) && mid == "custom_lp_test"
+
+        let profiles_json: str = r#"[{"id":"synlab_de","display_name":"SYNLAB Germany","lab_name":"SYNLAB","detect_contains":["synlab"],"detect_exclude":[],"date_order":"dmy","decimal_style":"comma","ocr_languages":["de-DE","en-US"],"date_keywords":["entnahmedatum"],"dob_keywords":["geburtsdatum"],"range_connectors":["bis"],"aliases":{"kreatinin jaffe":"creatinine","hbaic":"hba1c"},"unit_rewrites":{"x103/gl":"10^3/ul","x103/iji":"10^3/ul","pu/ml":"uiu/ml","mlu/1":"miu/l"}}]"#
+        load_catalog_profiles_json(profiles_json, mut cat)?
+
+        assert is_clinical_unit(cat, "x103/gl")
+        assert is_clinical_unit(cat, "x103/ijI")
+        assert is_clinical_unit(cat, "µmol/l")
+        assert is_clinical_unit(cat, "µg/l")
+        assert is_clinical_unit(cat, "pU/ml")
+        assert is_clinical_unit(cat, "mlU/1")
+        assert is_assay_method_token("(cobas pure)")
+        assert is_assay_method_token("(Jaffe)")
+
+        let synlab_txt: str = std.text.join([
+            "Untersuchung           Ergebnis  Einheit    Referenzbereich  Methode",
+            "Leukozyten             5.80      x103/gl    4.0 - 10.0       (cobas pure)",
+            "Kreatinin (Jaffe)      0,92      mg/dl      0,70 - 1,20      (Jaffe)",
+            "TSH basal              1,85      mlU/1      0,40 - 4,00      (Abbott Alinity)",
+            "Homocystein            9.4       µmol/l     < 12.0           (ECLIA)",
+            "HBAIc                  5.4       %          4.3 - <5.7       (HPLC)",
+        ], "\n")
+
+        let (redacted, rstats): (ClassifiedDocument, RedactStats) = redact_raw_text(
+            "synlab.txt",
+            synlab_txt,
+            SecretsConfig {},
+            cat,
+            RedactOptions { key_seed: .Some(7u64) },
+        )?
+        assert rstats.biomarker_rows == 5u64
+        assert redacted.doc.plain_text.contains("x103/gl")
+        assert redacted.doc.plain_text.contains("µmol/l")
+        assert redacted.doc.plain_text.contains("(cobas pure)")
+        assert redacted.doc.plain_text.contains("(Jaffe)")
+        assert redacted.doc.plain_text.contains("(Abbott Alinity)")
+        assert redacted.doc.plain_text.contains("4.3 - <5.7")
+    }
+}
+
+test "4. raw txt >=2 space gap preservation, mixed comma/dot decimals, comparators, and legend protection" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let raw_txt: str = std.text.join([
+            "Patient: Weber, Anna  Geb.: 03.11.1990  Entnahme: 10.02.2026",
+            "Untersuchung          Ergebnis  Vorwert   Einheit          Referenzbereich",
+            "hs-CRP                <0.5      <0.5      mg/l             < 5.0",
+            "Vitamin D (25-OH)     42,50     38,10     ng/ml            30,0 bis 100,0",
+            "eGFR (CKD-EPI)        >=90      88        ml/min/1.73 m2   >= 60",
+            "TSH                   1,450     1,620     mU/l             0,450-4,500",
+            "Glukose               94.20     91.00     mg/dl            70.00 - 99.00",
+            "Hinweis: 1 ng/ml = 2.496 nmol/l; < 20 ng/ml: Mangel, 20 - <30 ng/ml: Insuffizienz",
+        ], "\n")
+
+        let (redacted, _): (ClassifiedDocument, RedactStats) = redact_raw_text(
+            "mixed.txt",
+            raw_txt,
+            SecretsConfig {},
+            cat,
+            RedactOptions { key_seed: .Some(11u64), clinical_date_shift_days: .Some(-120i64) },
+        )?
+        let (perturbed, pstats): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            redacted,
+            cat,
+            PerturbOptions { mode: .PreserveZones, seed: .Some(12345u64) },
+        )?
+
+        assert pstats.censored_preserved >= 2u64
+        assert perturbed.doc.plain_text.contains("<0.5")
+        assert perturbed.doc.plain_text.contains(">=90")
+
+        assert perturbed.doc.plain_text.contains("Vitamin D (25-OH)")
+        assert perturbed.doc.plain_text.contains("ml/min/1.73 m2")
+        assert perturbed.doc.plain_text.contains("1 ng/ml = 2.496 nmol/l")
+        assert perturbed.doc.plain_text.contains("< 20 ng/ml: Mangel")
+        assert perturbed.doc.plain_text.contains("30,0 bis 100,0")
+        assert perturbed.doc.plain_text.contains("0,450-4,500")
+        assert perturbed.doc.plain_text.contains("70.00 - 99.00")
+
+        let .Some((_, vitd_s)) = find_row_result_value(perturbed, "vit_d") else { assert false }
+        assert vitd_s.contains(",")
+        let vitd_parts: Vec<str> = vitd_s.split(",")
+        assert vitd_parts.len() == 2u64 && vitd_parts[1u64].len() == 2u64
+        assert vitd_s != "42,50"
+
+        let .Some((_, tsh_s)) = find_row_result_value(perturbed, "tsh") else { assert false }
+        assert tsh_s.contains(",")
+        let tsh_parts: Vec<str> = tsh_s.split(",")
+        assert tsh_parts.len() == 2u64 && tsh_parts[1u64].len() == 3u64
+
+        let .Some((_, glu_s)) = find_row_result_value(perturbed, "glucose") else { assert false }
+        assert glu_s.contains(".")
+        let glu_parts: Vec<str> = glu_s.split(".")
+        assert glu_parts.len() == 2u64 && glu_parts[1u64].len() == 2u64
+
+        let out_lines: Vec<str> = perturbed.doc.plain_text.lines()
+        assert test_split_columns(out_lines[2u64]).len() == 5u64
+        assert test_split_columns(out_lines[3u64]).len() == 5u64
+        assert test_split_columns(out_lines[4u64]).len() == 5u64
+        assert test_split_columns(out_lines[5u64]).len() == 5u64
+        assert test_split_columns(out_lines[6u64]).len() == 5u64
+    }
+}
+
+test "5. perturb modes: preserve-zones stays inside original zone with wide shift; parser-debug decorrelates" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let txt: str = std.text.join([
+            "Untersuchung     Ergebnis  Einheit  Flag  Referenzbereich",
+            "LDL-Cholesterin  165.0     mg/dl    ▲     50.0 - 130.0",
+            "HDL-Cholesterin  32.0      mg/dl    ▼     40.0 - 90.0",
+            "Glukose          88.0      mg/dl          70.0 - 99.0",
+        ], "\n")
+
+        let (redacted, _): (ClassifiedDocument, RedactStats) = redact_raw_text("zones.txt", txt, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(5u64) })?
+        let (pz, _): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            redacted,
+            cat,
+            PerturbOptions { mode: .PreserveZones, seed: .Some(777u64) },
+        )?
+
+        let .Some((ldl_v, _)) = find_row_result_value(pz, "ldl") else { assert false }
+        let .Some((hdl_v, _)) = find_row_result_value(pz, "hdl") else { assert false }
+        let .Some((glu_v, _)) = find_row_result_value(pz, "glucose") else { assert false }
+
+        assert ldl_v > 130.0 && ldl_v <= 600.0 && (ldl_v - 165.0).abs() >= 5.0
+        assert hdl_v < 40.0 && hdl_v >= 5.0 && (hdl_v - 32.0).abs() >= 2.0
+        assert glu_v >= 70.0 && glu_v <= 99.0 && (glu_v - 88.0).abs() >= 2.0
+
+        let many_txt: str = std.text.join([
+            "Untersuchung     Ergebnis  Einheit  Flag  Referenzbereich",
+            "Glukose          140.0     mg/dl    H     70.0 - 99.0",
+            "HbA1c            6.8       %        H     4.3 - 5.6",
+            "Kreatinin        0.95      mg/dl          0.70 - 1.20",
+            "Natrium          140       mmol/l         136 - 145",
+            "Kalium           4.2       mmol/l         3.5 - 5.1",
+            "Calcium          9.4       mg/dl          8.6 - 10.2",
+            "ALT              24        U/l            10 - 50",
+            "AST              22        U/l            10 - 50",
+            "GGT              19        U/l            10 - 60",
+            "Albumin          4.5       g/dl           3.5 - 5.2",
+            "Ferritin         110       ng/ml          30 - 400",
+            "TSH              2.10      mU/l           0.40 - 4.00",
+            "Free T4          1.25      ng/dl          0.80 - 1.80",
+            "Free T3          3.10      pg/ml          2.00 - 4.40",
+            "Leukozyten       6.10      10^3/ul        4.00 - 10.00",
+            "Thrombozyten     245       10^3/ul        150 - 400",
+        ], "\n")
+        let (r_many, _): (ClassifiedDocument, RedactStats) = redact_raw_text("panel.txt", many_txt, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(8u64) })?
+        let (pd, pd_stats): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            r_many,
+            cat,
+            PerturbOptions { mode: .ParserDebug, seed: .Some(2026u64) },
+        )?
+        assert pd_stats.values_perturbed == 16u64
+        assert pd_stats.flags_updated >= 1u64
+        // Verify avoid_orig in ParserDebug: HbA1c (6.8) does not stay 6.8
+        let .Some((_, hba_s)) = find_row_result_value(pd, "hba1c") else { assert false }
+        assert hba_s != "6.8"
+    }
+}
+
+test "6. coupled clinical bounds post-pass: HDL+LDL < TC, Iron < TIBC, Free T < Total T, Direct < Total Bili" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let txt: str = std.text.join([
+            "Untersuchung        Ergebnis  Einheit  Referenzbereich",
+            "Gesamtcholesterin   150.0     mg/dl    120.0 - 200.0",
+            "HDL-Cholesterin     75.0      mg/dl    40.0 - 95.0",
+            "LDL-Cholesterin     110.0     mg/dl    70.0 - 160.0",
+            "Eisen               155.0     ug/dl    60.0 - 170.0",
+            "TIBC                175.0     ug/dl    160.0 - 400.0",
+            "Testosteron gesamt  5.20      ng/ml    2.50 - 8.40",
+            "Freies Testosteron  14.50     pg/ml    4.50 - 25.00",
+            "Bilirubin gesamt    0.85      mg/dl    0.10 - 1.20",
+            "Bilirubin direkt    0.75      mg/dl    0.05 - 0.80",
+        ], "\n")
+
+        for seed in [101u64, 202u64, 303u64, 404u64, 505u64] {
+            let (redacted, _): (ClassifiedDocument, RedactStats) = redact_raw_text("coupled.txt", txt, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(seed) })?
+            let (res, _): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+                redacted,
+                cat,
+                PerturbOptions { mode: .ParserDebug, seed: .Some(seed) },
+            )?
+            let .Some((tc, _)) = find_row_result_value(res, "tc") else { assert false }
+            let .Some((hdl, _)) = find_row_result_value(res, "hdl") else { assert false }
+            let .Some((ldl, _)) = find_row_result_value(res, "ldl") else { assert false }
+            let .Some((iron, _)) = find_row_result_value(res, "iron") else { assert false }
+            let .Some((tibc, _)) = find_row_result_value(res, "tibc") else { assert false }
+            let .Some((tot_t, _)) = find_row_result_value(res, "testosterone") else { assert false }
+            let .Some((free_t, _)) = find_row_result_value(res, "free_testosterone") else { assert false }
+            let .Some((tot_b, _)) = find_row_result_value(res, "bilirubin") else { assert false }
+            let .Some((dir_b, _)) = find_row_result_value(res, "direct_bilirubin") else { assert false }
+
+            assert hdl + ldl < tc
+            assert iron < tibc
+            assert (free_t * 0.1) < (tot_t * 100.0)
+            assert dir_b < tot_b
+        }
+    }
+}
+
+test "7. batch-consistent delta_days in [-730,-90] U [+90,+730], duplicate-draw merge, and uncorrelated DOB" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let delta_fixed: i64 = choose_batch_date_shift_days(.None)?
+        let abs_df: i64 = if delta_fixed < 0i64 { -delta_fixed } else { delta_fixed }
+        assert abs_df >= 90i64 && abs_df <= 730i64
+
+        let r2024: str = "Patient: Test, Max  Geb.: 22.09.1984  Alter: 39 Jahre\nEntnahme: 10.04.2024  Eingang: 11.04.2024\n"
+        let r2025a: str = "Patient: Test, Max  Geb.: 22.09.1984  Alter: 40 Jahre\nEntnahme: 10.04.2025  Eingang: 11.04.2025\n"
+        let r2025b: str = "Patient: Test, Max  Geb.: 22.09.1984  Alter: 40 Jahre\nEntnahme: 10.04.2025  Eingang: 11.04.2025\n"
+        let r2026: str = "Patient: Test, Max  Geb.: 22.09.1984  Alter: 41 Jahre\nEntnahme: 10.04.2026  Eingang: 11.04.2026\n"
+
+        let opts: RedactOptions = RedactOptions { key_seed: .Some(55u64), clinical_date_shift_days: .Some(delta_fixed) }
+        let (c24, _): (ClassifiedDocument, RedactStats) = redact_raw_text("2024.txt", r2024, SecretsConfig {}, cat, opts)?
+        let (c25a, _): (ClassifiedDocument, RedactStats) = redact_raw_text("2025a.txt", r2025a, SecretsConfig {}, cat, opts)?
+        let (c25b, _): (ClassifiedDocument, RedactStats) = redact_raw_text("2025b.txt", r2025b, SecretsConfig {}, cat, opts)?
+        let (c26, _): (ClassifiedDocument, RedactStats) = redact_raw_text("2026.txt", r2026, SecretsConfig {}, cat, opts)?
+
+        assert c25a.doc.plain_text == c25b.doc.plain_text
+        assert c24.doc.plain_text.contains("01.01.1970")
+        assert c25a.doc.plain_text.contains("01.01.1970")
+        assert c26.doc.plain_text.contains("01.01.1970")
+        assert !c24.doc.plain_text.contains("22.09.1984")
+
+        let d24_spans: Vec<ParsedDateSpan> = find_date_spans(c24.doc.plain_text)
+        let d25_spans: Vec<ParsedDateSpan> = find_date_spans(c25a.doc.plain_text)
+        let d26_spans: Vec<ParsedDateSpan> = find_date_spans(c26.doc.plain_text)
+        assert d24_spans.len() == 3u64 && d25_spans.len() == 3u64 && d26_spans.len() == 3u64
+        let ent24: std.time.Date = std.time.date(d24_spans[1u64].year, std.time.Month(d24_spans[1u64].month), std.time.Day(d24_spans[1u64].day))?
+        let ein24: std.time.Date = std.time.date(d24_spans[2u64].year, std.time.Month(d24_spans[2u64].month), std.time.Day(d24_spans[2u64].day))?
+        let ent25: std.time.Date = std.time.date(d25_spans[1u64].year, std.time.Month(d25_spans[1u64].month), std.time.Day(d25_spans[1u64].day))?
+        let ent26: std.time.Date = std.time.date(d26_spans[1u64].year, std.time.Month(d26_spans[1u64].month), std.time.Day(d26_spans[1u64].day))?
+
+        assert std.time.days_from_civil(ein24) - std.time.days_from_civil(ent24) == 1i64
+        assert std.time.days_from_civil(ent25) - std.time.days_from_civil(ent24) == 365i64
+        assert std.time.days_from_civil(ent26) - std.time.days_from_civil(ent25) == 365i64
+    }
+}
+
+test "8. scrambled-block OCR layout detection, fail-closed UnknownZone, and blocks[] <-> plain_text sync" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/scanned_scrambled_A.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            plain_text: "STALE_SHOULD_BE_REGENERATED",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.45, y: 0.30, w: 0.10, h: 0.015, text: "mg/dl" },
+                        TextBlock { x: 0.05, y: 0.30, w: 0.22, h: 0.015, text: "Glukose" },
+                        TextBlock { x: 0.65, y: 0.30, w: 0.20, h: 0.015, text: "70 - 99" },
+                        TextBlock { x: 0.32, y: 0.30, w: 0.10, h: 0.015, text: "88.5" },
+                        TextBlock { x: 0.20, y: 0.45, w: 0.25, h: 0.015, text: "42.1" },
+                        TextBlock { x: 0.30, y: 0.45, w: 0.15, h: 0.015, text: "ng/ml" },
+                        TextBlock { x: 0.05, y: 0.60, w: 0.40, h: 0.015, text: "Karl Unbekannt" },
+                        TextBlock { x: 0.50, y: 0.60, w: 0.25, h: 0.015, text: "99887766" },
+                    ],
+                },
+            ],
+        }
+
+        let (redacted, rstats): (ClassifiedDocument, RedactStats) = redact_document(
+            doc,
+            SecretsConfig {},
+            cat,
+            RedactOptions { key_seed: .Some(17u64) },
+        )?
+
+        assert rstats.biomarker_rows == 1u64
+        assert rstats.scrambled_rows >= 1u64
+        assert !redacted.diagnostics.is_empty()
+        assert rstats.fail_closed_redactions >= 1u64
+        assert !redacted.doc.plain_text.contains("Karl Unbekannt")
+        assert !redacted.doc.plain_text.contains("99887766")
+        assert !redacted.doc.plain_text.contains("STALE_SHOULD_BE_REGENERATED")
+
+        let (perturbed, pstats): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            redacted,
+            cat,
+            PerturbOptions { mode: .ParserDebug, seed: .Some(17u64) },
+        )?
+        assert pstats.values_perturbed == 1u64
+        assert perturbed.doc.plain_text == reconstruct_docir_plain_text(perturbed.doc)
+        let has_orphan_diag: bool = for d in perturbed.diagnostics {
+            if d.contains("UNPERTURBED_ORPHAN_VALUE") { break true }
+        } else { false }
+        assert has_orphan_diag
+    }
+}
+
+test "9. fail-closed local ML audit hook (structured & legacy JSON, PII-safe stderr omitting quote)" {
+    provide { std.sys.SystemProcess } {
+        let ok_entry: AuditEntry = AuditEntry {
+            name: "mock-pass",
+            command: ["/bin/sh", "-c", r#"cat >/dev/null; printf '{"pass":true,"findings":[]}'"#],
+            timeout_ms: 5000u64,
+        }
+        let req: AuditRequest = AuditRequest { text: "Glukose 85 mg/dl", source_path: "sanitized_report_01.txt", mode: "parser-debug" }
+        let (resp, warns): (AuditResponse, Vec<str>) = run_audit_entry(ok_entry, req)?
+        assert resp.pass
+        assert resp.findings.is_empty()
+        assert warns.len() >= 1u64
+
+        // Structured finding with `quote`: MUST fail-closed AND NEVER echo `quote` in error message!
+        let fail_entry: AuditEntry = AuditEntry {
+            name: "mock-reject",
+            command: ["/bin/sh", "-c", r#"cat >/dev/null; printf '{"pass":false,"findings":[{"kind":"person","quote":"SECRET_SURNAME_XYZ","reason":"residual surname in header"}]}'"#],
+            timeout_ms: 5000u64,
+        }
+        let reject_res: Result<(AuditResponse, Vec<str>), AppError> = try run_audit_entry(fail_entry, req)
+        assert reject_res.is_err()
+        if reject_res is .Err(err) {
+            assert err.message.contains("[person] residual surname in header")
+            assert !err.message.contains("SECRET_SURNAME_XYZ")
+        }
+
+        // Legacy string findings still fail-closed cleanly
+        let legacy_entry: AuditEntry = AuditEntry {
+            name: "mock-legacy",
+            command: ["/bin/sh", "-c", r#"cat >/dev/null; printf '{"pass":false,"findings":["leaked id"]}'"#],
+            timeout_ms: 5000u64,
+        }
+        let leg_res: Result<(AuditResponse, Vec<str>), AppError> = try run_audit_entry(legacy_entry, req)
+        assert leg_res.is_err()
+
+        let bad_entry: AuditEntry = AuditEntry {
+            name: "mock-bad-json",
+            command: ["/bin/sh", "-c", "cat >/dev/null; printf 'NOT JSON'"],
+            timeout_ms: 5000u64,
+        }
+        let bad_res: Result<(AuditResponse, Vec<str>), AppError> = try run_audit_entry(bad_entry, req)
+        assert bad_res.is_err()
+
+        let argv: Vec<str> = split_cmd_argv("uv run 'scripts/audit_gemma4.py' --flag")
+        assert argv.len() == 4u64
+        assert argv[2u64] == "scripts/audit_gemma4.py"
+
+        let cli: CliArgs = parse_cli_args(["--mode=preserve-zones", "--format=docir", "--seed", "42", "--report", "a.json"])?
+        assert cli.mode is .PreserveZones
+        assert cli.format is .DocIr
+        assert cli.seed is .Some(42u64)
+        assert cli.show_report
+        assert cli.inputs.len() == 1u64
+    }
+}
+
+test "10. Fix #1: 2-row vertical header table and synthetic DOB NEVER double-shifted under negative delta_days" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        // Mirrors PDF B: row 1 has column headers (`Name | Geburtsdatum | Geschlecht | Befund`), row 2 has values!
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/pdf_b_vertical.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.08, w: 0.20, h: 0.015, text: "Name" },
+                        TextBlock { x: 0.30, y: 0.08, w: 0.20, h: 0.015, text: "Geburtsdatum" },
+                        TextBlock { x: 0.55, y: 0.08, w: 0.15, h: 0.015, text: "Geschlecht" },
+                        TextBlock { x: 0.75, y: 0.08, w: 0.18, h: 0.015, text: "Befund" },
+                        TextBlock { x: 0.05, y: 0.105, w: 0.22, h: 0.015, text: "Lukas Beispiel" },
+                        TextBlock { x: 0.30, y: 0.105, w: 0.15, h: 0.015, text: "14.07.1982" },
+                        TextBlock { x: 0.55, y: 0.105, w: 0.10, h: 0.015, text: "männlich" },
+                        TextBlock { x: 0.75, y: 0.105, w: 0.18, h: 0.015, text: "556677-01" },
+                        TextBlock { x: 0.05, y: 0.16, w: 0.30, h: 0.015, text: "Entnahme: 15.05.2024" },
+                    ],
+                },
+            ],
+        }
+
+        // Test WITH secrets (where Step A already turns `14.07.1982` into `01.01.1970`) AND delta_days = -420!
+        let secrets: SecretsConfig = SecretsConfig { dobs: ["14.07.1982"], patient_names: ["Lukas Beispiel"] }
+        let opts: RedactOptions = RedactOptions { key_seed: .Some(12u64), clinical_date_shift_days: .Some(-420i64) }
+        let (with_sec, _): (ClassifiedDocument, RedactStats) = redact_document(doc, secrets, cat, opts)?
+
+        assert with_sec.doc.pages[0u64].blocks[5u64].text == "01.01.1970"
+        assert !with_sec.doc.plain_text.contains("07.11.1968")
+        assert !with_sec.doc.plain_text.contains("14.07.1982")
+        assert !with_sec.doc.plain_text.contains("Lukas Beispiel")
+        assert !with_sec.doc.plain_text.contains("556677-01")
+        // Clinical date WAS shifted by -420 days (`15.05.2024` - 420d = `22.03.2023`)
+        assert with_sec.doc.pages[0u64].blocks[8u64].text.contains("22.03.2023")
+
+        // Test WITHOUT secrets: 2-row vertical header alignment STILL catches Name, DOB, and Befund!
+        let (no_sec, _): (ClassifiedDocument, RedactStats) = redact_document(doc, SecretsConfig {}, cat, opts)?
+        assert no_sec.doc.pages[0u64].blocks[5u64].text == "01.01.1970"
+        assert !no_sec.doc.plain_text.contains("Lukas Beispiel")
+        assert !no_sec.doc.plain_text.contains("556677-01")
+        assert no_sec.doc.pages[0u64].blocks[6u64].text == "männlich"
+    }
+}
+
+test "11. Fix #2 & #3: OCR leading flag prefix `A <num>` perturbed with avoid_orig; split-block `> | 40` ref protected" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        // Mirrors PDF A: `A 5.1` OCR-corrupted `▲` flag prefix + split-block `>` | `40` reference bound!
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/pdf_a_synlab.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.25, w: 0.22, h: 0.015, text: "Albumin" },
+                        TextBlock { x: 0.32, y: 0.25, w: 0.12, h: 0.015, text: "A 5.6" },
+                        TextBlock { x: 0.48, y: 0.25, w: 0.08, h: 0.015, text: "g/dl" },
+                        TextBlock { x: 0.62, y: 0.25, w: 0.18, h: 0.015, text: "3.5 - 5.2" },
+                        TextBlock { x: 0.05, y: 0.29, w: 0.22, h: 0.015, text: "Bilirubin gesamt" },
+                        TextBlock { x: 0.32, y: 0.29, w: 0.12, h: 0.015, text: "A 1.45" },
+                        TextBlock { x: 0.48, y: 0.29, w: 0.08, h: 0.015, text: "mg/dl" },
+                        TextBlock { x: 0.62, y: 0.29, w: 0.18, h: 0.015, text: "0.10 - 1.20" },
+                        TextBlock { x: 0.05, y: 0.33, w: 0.22, h: 0.015, text: "HDL-Cholesterin" },
+                        TextBlock { x: 0.32, y: 0.33, w: 0.10, h: 0.015, text: "58" },
+                        TextBlock { x: 0.48, y: 0.33, w: 0.08, h: 0.015, text: "mg/dl" },
+                        TextBlock { x: 0.62, y: 0.33, w: 0.03, h: 0.015, text: ">" },
+                        TextBlock { x: 0.66, y: 0.33, w: 0.06, h: 0.015, text: "40" },
+                        TextBlock { x: 0.78, y: 0.33, w: 0.08, h: 0.015, text: "(PHO)" },
+                    ],
+                },
+            ],
+        }
+
+        let (redacted, rstats): (ClassifiedDocument, RedactStats) = redact_document(doc, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(33u64) })?
+        assert rstats.biomarker_rows == 3u64
+
+        let (perturbed, pstats): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            redacted,
+            cat,
+            PerturbOptions { mode: .PreserveZones, seed: .Some(44u64) },
+        )?
+        assert pstats.values_perturbed == 3u64
+        // `A 5.6` and `A 1.45` MUST be perturbed while preserving `A ` prefix and staying > ref_high!
+        let alb_txt: str = perturbed.doc.pages[0u64].blocks[1u64].text.clone()
+        let bili_txt: str = perturbed.doc.pages[0u64].blocks[5u64].text.clone()
+        assert alb_txt.starts_with("A ") && alb_txt != "A 5.6"
+        assert bili_txt.starts_with("A ") && bili_txt != "A 1.45"
+
+        // Split-block `>` and `40` MUST remain untouched as RefRange!
+        assert perturbed.doc.pages[0u64].blocks[11u64].text == ">"
+        assert perturbed.doc.pages[0u64].blocks[12u64].text == "40"
+        assert perturbed.doc.pages[0u64].blocks[9u64].text != "58"
+    }
+}
+
+test "12. Fix #4: per-subreport coupled bounds on merged dual-format report (PDF C)" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        // Two subreports merged into one document, BOTH containing tc/hdl/ldl + testosterone/free_testosterone
+        let merged_txt: str = std.text.join([
+            "Untersuchung        Ergebnis  Einheit  Referenzbereich",
+            "Gesamtcholesterin   150.0     mg/dl    120.0 - 200.0",
+            "HDL-Cholesterin     75.0      mg/dl    40.0 - 95.0",
+            "LDL-Cholesterin     110.0     mg/dl    70.0 - 160.0",
+            "Testosteron gesamt  5.00      ng/ml    2.50 - 8.40",
+            "Freies Testosteron  15.00     pg/ml    4.50 - 25.00",
+            "Untersuchungsparameter  Ergebnis  Einheit  Normwerte",
+            "Gesamtcholesterin   152.0     mg/dl    120.0 - 200.0",
+            "HDL-Cholesterin     76.0      mg/dl    40.0 - 95.0",
+            "LDL-Cholesterin     112.0     mg/dl    70.0 - 160.0",
+            "Testosteron gesamt  4.90      ng/ml    2.50 - 8.40",
+            "Freies Testosteron  14.80     pg/ml    4.50 - 25.00",
+        ], "\n")
+
+        let (redacted, _): (ClassifiedDocument, RedactStats) = redact_raw_text("merged.txt", merged_txt, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(71u64) })?
+        let (res, _): (ClassifiedDocument, PerturbStats) = perturb_classified_document(
+            redacted,
+            cat,
+            PerturbOptions { mode: .ParserDebug, seed: .Some(71u64) },
+        )?
+        let tcs: Vec<(f64, str)> = find_all_row_result_values(res, "tc")
+        let hdls: Vec<(f64, str)> = find_all_row_result_values(res, "hdl")
+        let ldls: Vec<(f64, str)> = find_all_row_result_values(res, "ldl")
+        let tts: Vec<(f64, str)> = find_all_row_result_values(res, "testosterone")
+        let fts: Vec<(f64, str)> = find_all_row_result_values(res, "free_testosterone")
+
+        assert tcs.len() == 2u64 && hdls.len() == 2u64 && ldls.len() == 2u64
+        assert tts.len() == 2u64 && fts.len() == 2u64
+        // BOTH subreports satisfy coupled bounds independently!
+        assert hdls[0u64].0 + ldls[0u64].0 < tcs[0u64].0
+        assert hdls[1u64].0 + ldls[1u64].0 < tcs[1u64].0
+        assert (fts[0u64].0 * 0.1) < (tts[0u64].0 * 100.0)
+        assert (fts[1u64].0 * 0.1) < (tts[1u64].0 * 100.0)
+    }
+}
+
+test "13. Fix #5: split-block `Alter: | <N> | Jahre` does not duplicate `Jahre`" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/pdf_c_age.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.08, w: 0.10, h: 0.015, text: "Alter:" },
+                        TextBlock { x: 0.16, y: 0.08, w: 0.05, h: 0.015, text: "43" },
+                        TextBlock { x: 0.22, y: 0.08, w: 0.10, h: 0.015, text: "Jahre" },
+                        TextBlock { x: 0.50, y: 0.08, w: 0.30, h: 0.015, text: "Entnahme: 10.03.2025" },
+                    ],
+                },
+            ],
+        }
+
+        let (res, _): (ClassifiedDocument, RedactStats) = redact_document(
+            doc,
+            SecretsConfig {},
+            cat,
+            RedactOptions { key_seed: .Some(88u64), clinical_date_shift_days: .Some(365i64) },
+        )?
+        assert res.doc.pages[0u64].blocks[0u64].text == "Alter:"
+        assert res.doc.pages[0u64].blocks[1u64].text == "56"
+        assert res.doc.pages[0u64].blocks[2u64].text == "Jahre"
+        assert !res.doc.plain_text.contains("Jahre\t56 Jahre")
+        assert !res.doc.plain_text.contains("43")
+    }
+}
+
+test "14. Cherry-picks #1-#3: strict HeaderFooter scrubbing preserves SYNLAB, enclosing email/street containment, and [secrets] key" {
+    provide { std.sys.Random.Fixed } {
+        let cat: ClinicalCatalog = builtin_catalog()
+        let profiles_json: str = r#"[{"id":"synlab_de","display_name":"SYNLAB Germany","lab_name":"SYNLAB","detect_contains":["synlab","entnahmedatum"],"detect_exclude":[],"date_order":"dmy","decimal_style":"comma","ocr_languages":["de-DE"],"date_keywords":[],"dob_keywords":[],"range_connectors":[],"aliases":{},"unit_rewrites":{}}]"#
+        load_catalog_profiles_json(profiles_json, mut cat)?
+
+        // Cherry-pick #1: Strict HeaderFooterZone scrubber wipes unlisted single-word cities & clinic banners,
+        // while PRESERVING `SYNLAB` vendor detection cue!
+        let doc: DocumentIr = DocumentIr {
+            source_path: "/private/synlab_hdr.pdf",
+            media_type: "application/pdf",
+            extractor: "macos-pdfkit",
+            pages: [
+                DocPage {
+                    page_num: 1u64,
+                    width: 595.0,
+                    height: 842.0,
+                    blocks: [
+                        TextBlock { x: 0.05, y: 0.04, w: 0.25, h: 0.015, text: "SYNLAB MVZ" },
+                        TextBlock { x: 0.40, y: 0.04, w: 0.20, h: 0.015, text: "Augsburg" },
+                        TextBlock { x: 0.05, y: 0.94, w: 0.60, h: 0.015, text: "Privatärztliches Zentrum Süddeutschland" },
+                        TextBlock { x: 0.05, y: 0.30, w: 0.20, h: 0.015, text: "Glukose" },
+                        TextBlock { x: 0.35, y: 0.30, w: 0.10, h: 0.015, text: "90.0" },
+                        TextBlock { x: 0.50, y: 0.30, w: 0.10, h: 0.015, text: "mg/dl" },
+                        TextBlock { x: 0.65, y: 0.30, w: 0.15, h: 0.015, text: "70 - 99" },
+                    ],
+                },
+            ],
+        }
+        let (hdr_res, _): (ClassifiedDocument, RedactStats) = redact_document(doc, SecretsConfig {}, cat, RedactOptions { key_seed: .Some(3u64) })?
+        assert hdr_res.doc.pages[0u64].blocks[0u64].text == "SYNLAB MVZ"
+        assert hdr_res.doc.pages[0u64].blocks[1u64].text == "[HEADER_REDACTED]"
+        assert hdr_res.doc.pages[0u64].blocks[2u64].text == "[FOOTER_REDACTED]"
+        assert !hdr_res.doc.plain_text.contains("Augsburg")
+        assert !hdr_res.doc.plain_text.contains("Süddeutschland")
+
+        // Cherry-pick #2 & #3: Enclosing email/street containment + `[secrets] key` deterministic passphrase!
+        let toml_with_key: str = r#"
+[secrets]
+key = "local-dev-passphrase-2026"
+
+[patient]
+names = ["Müller, Lukas"]
+"#
+        let sec: SecretsConfig = parse_secrets_toml(toml_with_key)?
+        assert sec.key_passphrase is .Some(kp) && kp == "local-dev-passphrase-2026"
+
+        let txt: str = "Kontakt: lukas.mueller@example.org  Anschrift: Müllerstraße 42  AuftragsNr.: 123456-78\n"
+        // Run TWICE with key_seed = .None (passphrase-derived key) and verify identical deterministic ID pseudonym!
+        let (run1, _): (ClassifiedDocument, RedactStats) = redact_raw_text("a.txt", txt, sec, cat, RedactOptions { key_seed: .None })?
+        let (run2, _): (ClassifiedDocument, RedactStats) = redact_raw_text("a.txt", txt, sec, cat, RedactOptions { key_seed: .None })?
+        assert run1.doc.plain_text == run2.doc.plain_text
+        // Enclosing email & street were replaced WHOLE (not mangled into `lukas.MUSTERMANN@example.org` or `MUSTERMANNstraße 42`)!
+        assert run1.doc.plain_text.contains("redacted@example.invalid")
+        assert !run1.doc.plain_text.contains("lukas.")
+        assert run1.doc.plain_text.contains("Musterstraße 1")
+        assert !run1.doc.plain_text.contains("MUSTERMANNstraße")
+        assert !run1.doc.plain_text.contains("123456-78")
+
+        wipe_secrets(mut sec)
+        assert sec.key_passphrase.is_none()
+    }
+}

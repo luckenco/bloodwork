@@ -1,0 +1,219 @@
+/// Optional Fail-Closed Local ML Audit Hook (`--audit <name>` / `--audit-cmd <cmd>`).
+/// Mirrors `bloodwork/src/importers.blood`:
+///   - Allowlist config from `--audit-config`, `$SANITIZE_AUDIT_CONFIG`, or `~/.config/bloodwork/audit.json` (NEVER cwd!)
+///   - Non-blocking `std.sys.spawn_stdin` / `PipeChild` stdio JSON exchange
+///   - Strictly FAIL-CLOSED and PII-safe: prints ONLY `[kind] reason` (never echoing leaked quotes to stderr).
+namespace sanitize
+
+@derive(std.Json, Eq)
+pub struct AuditEntry {
+    pub name: str
+    pub command: Vec<str>
+    pub timeout_ms: u64 = 120000u64
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct AuditConfig {
+    pub auditors: Vec<AuditEntry> = []
+}
+
+@derive(std.Json, Eq)
+pub struct AuditRequest {
+    pub text: str
+    pub source_path: str
+    pub mode: str
+}
+
+/// Structured audit finding; `quote` is accepted on decode but NEVER echoed to stderr/errors.
+@derive(std.Json, Eq)
+pub struct AuditFinding {
+    pub kind: str = ""
+    pub quote: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct AuditResponse {
+    pub pass: bool = false
+    pub findings: Vec<AuditFinding> = []
+}
+
+/// Legacy flat-string response shape accepted for backwards compatibility with simple mock auditors.
+@derive(std.Json, Eq)
+priv struct AuditLegacyResponse {
+    pub pass: bool = false
+    pub findings: Vec<str> = []
+}
+
+pub fn resolve_audit_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if explicit is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if std.sys.Env.var("SANITIZE_AUDIT_CONFIG") is .Some(env_p) && !env_p.trim().is_empty() {
+        return .Some(env_p.trim())
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return .Some(std.path.join(home, ".config/bloodwork/audit.json"))
+    }
+    .None
+}
+
+pub fn load_audit_config(explicit: Option<str>) -> (AuditConfig, str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let .Some(cfg_path) = resolve_audit_config_path(explicit) else {
+        fail AppError {
+            message: "no audit allowlist configured (set SANITIZE_AUDIT_CONFIG or create ~/.config/bloodwork/audit.json)",
+        }
+    }
+    let exists: bool = try { std.sys.Fs.exists(cfg_path)? } catch {
+        e => fail AppError { message: "failed checking audit config '$cfg_path': ${std.text.show(e)}" }
+    }
+    if !exists {
+        fail AppError {
+            message: "audit allowlist file not found at '$cfg_path'",
+        }
+    }
+    let text: str = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { kind, path } => fail AppError { message: "failed reading audit config '$cfg_path' ($path): ${std.text.show(kind)}" }
+        std.Malformed { .. } => fail AppError { message: "audit config '$cfg_path' is not valid UTF-8" }
+    }
+    let cfg: AuditConfig = try { std.json.decode<AuditConfig>(text)? } catch {
+        e => fail AppError { message: "invalid audit allowlist JSON in '$cfg_path': ${std.text.show(e)}" }
+    }
+    (cfg, cfg_path)
+}
+
+pub fn find_allowlisted_auditor(cfg: AuditConfig, name: str) -> Option<AuditEntry> {
+    let target_trim: str = name.trim()
+    let target_key: str = normalize_key(name)
+    for entry in cfg.auditors {
+        if entry.name.trim() == target_trim || (!target_key.is_empty() && normalize_key(entry.name) == target_key) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Splits a whitespace-separated `--audit-cmd` string into argv tokens (supporting single/double quotes).
+pub fn split_cmd_argv(raw: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    let cur: str = ""
+    let in_single: bool = false
+    let in_double: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let dec: std.text.Decoded = std.text.decode_char(raw, i)
+        let cp: u32 = dec.c
+        if cp == 0x27u32 && !in_double {
+            in_single = !in_single
+        } else if cp == 0x22u32 && !in_single {
+            in_double = !in_double
+        } else if (cp == 0x20u32 || cp == 0x09u32) && !in_single && !in_double {
+            if !cur.is_empty() {
+                argv.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push(raw[i..i + dec.len])
+        }
+        i += dec.len
+    }
+    if !cur.is_empty() { argv.push(cur) }
+    argv
+}
+
+/// Decodes either structured `AuditFinding` objects or legacy `Vec<str>` findings,
+/// formatting error summaries PII-safely as `[kind] reason` (NEVER echoing `quote`).
+pub fn decode_audit_response(raw_stdout: str) -> Option<AuditResponse> {
+    let t: str = raw_stdout.trim()
+    if t.is_empty() { return .None }
+    if (try std.json.decode<AuditResponse>(t)).ok() is .Some(r) {
+        return .Some(r)
+    }
+    if (try std.json.decode<AuditLegacyResponse>(t)).ok() is .Some(leg) {
+        let converted: Vec<AuditFinding> = []
+        for s in leg.findings {
+            converted.push(AuditFinding { kind: "finding", quote: "", reason: s.clone() })
+        }
+        return .Some(AuditResponse { pass: leg.pass, findings: converted })
+    }
+    .None
+}
+
+/// Formats findings strictly as `[kind] reason` (omitting `quote` so leaked PII is never echoed to stderr).
+pub fn format_pii_safe_findings(findings: Vec<AuditFinding>) -> str {
+    let parts: Vec<str> = []
+    for f in findings {
+        let k: str = if f.kind.trim().is_empty() { "pii" } else { f.kind.trim() }
+        let r: str = if f.reason.trim().is_empty() { "potential residual PII detected" } else { f.reason.trim() }
+        parts.push("[$k] $r")
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Runs an external local ML auditor command over stdio JSON, strictly FAIL-CLOSED.
+pub fn run_audit_entry(
+    entry: AuditEntry,
+    req: AuditRequest,
+) -> (AuditResponse, Vec<str>) needs { std.sys.Process } fails { AppError } {
+    if entry.command.is_empty() || entry.command[0u64].trim().is_empty() {
+        fail AppError { message: "auditor '${entry.name}' has an empty command" }
+    }
+    let prog: str = entry.command[0u64].trim()
+    let warnings: Vec<str> = [
+        "EXTERNAL_AUDITOR: running local auditor '${entry.name}' ('$prog') outside Blood's zero-network (.Net) sandbox",
+    ]
+    let cmd: std.sys.Command = std.sys.command(prog)
+    if entry.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, entry.timeout_ms * 1000000u64)
+    }
+    for i in 1u64..entry.command.len() {
+        std.sys.arg(mut cmd, entry.command[i])
+    }
+
+    let payload: Vec<u8> = std.bytes.of_str(std.json.encode(req))
+    let child: std.sys.PipeChild = try { std.sys.spawn_stdin(cmd)? } catch {
+        e => fail AppError { message: "fail-closed: could not spawn auditor '${entry.name}': ${std.text.show(e)}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, payload.view_of())
+    if write_res is .Err(e) {
+        if !(e.kind is .BrokenPipe) {
+            std.sys.PipeChild.abort(move child)
+            fail AppError { message: "fail-closed: failed writing stdin to auditor '${entry.name}': ${std.text.show(e)}" }
+        }
+    }
+    let out: std.sys.Output = try { std.sys.PipeChild.close(move child)? } catch {
+        e => fail AppError { message: "fail-closed: auditor '${entry.name}' stdio exchange failed: ${std.text.show(e)}" }
+    }
+
+    if !out.stderr.trim().is_empty() {
+        for line in out.stderr.lines() {
+            let t: str = line.trim()
+            if !t.is_empty() { warnings.push("AUDIT_STDERR(${entry.name}): $t") }
+        }
+    }
+
+    let exit_ok: bool = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    let .Some(resp) = decode_audit_response(out.stdout) else {
+        let diag: str = if !out.stderr.trim().is_empty() { " (${out.stderr.trim()})" } else { "" }
+        fail AppError {
+            message: "fail-closed: auditor '${entry.name}' returned invalid/empty JSON (status=${std.text.show(out.status)})$diag",
+        }
+    }
+
+    if !exit_ok || !resp.pass || !resp.findings.is_empty() {
+        let f_summary: str = if resp.findings.is_empty() {
+            "status=${std.text.show(out.status)}, pass=${resp.pass}"
+        } else {
+            format_pii_safe_findings(resp.findings)
+        }
+        fail AppError {
+            message: "fail-closed: PII audit '${entry.name}' REJECTED output (${resp.findings.len()} finding(s)): $f_summary",
+        }
+    }
+
+    (resp, warnings)
+}

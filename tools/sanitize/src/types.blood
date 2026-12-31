@@ -1,0 +1,249 @@
+/// Shared data types for the Rollout B visual-row / structured block-classifier sanitizer.
+/// ZERO dependency on `perturb.blood` so `types` + `catalog` + `redact` remain cleanly
+/// extractable as a future-shippable redaction module.
+namespace sanitize
+
+@derive(Eq, Show)
+pub struct AppError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DateOrder {
+    Auto
+    Mdy
+    Dmy
+    Ymd
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DecimalStyle {
+    Auto
+    Dot
+    Comma
+}
+
+/// 2D spatial text block matching `bloodwork`'s `DocumentIr` schema verbatim.
+@derive(std.Json, Eq)
+pub struct TextBlock {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str
+    pub confidence: f64 = 1.0
+}
+
+@derive(std.Json, Eq)
+pub struct DocPage {
+    pub page_num: u64
+    pub width: f64
+    pub height: f64
+    pub blocks: Vec<TextBlock> = []
+}
+
+@derive(std.Json, Eq)
+pub struct DocumentIr {
+    pub source_path: str = ""
+    pub media_type: str = ""
+    pub extractor: str = ""
+    pub plain_text: str = ""
+    pub pages: Vec<DocPage> = []
+}
+
+/// Explicit structural zone assigned to every clustered visual row.
+@derive(Copy, Eq, Show)
+pub enum RowZone {
+    HeaderFooterZone
+    MetadataKVRow
+    BiomarkerTableRow
+    ProseOrLegendRow
+    UnknownZone
+}
+
+/// Semantic category for `MetadataKVRow` and header/footer metadata rows.
+@derive(Copy, Eq, Show)
+pub enum MetadataFieldKind {
+    PatientName
+    Dob
+    Age
+    Sex
+    OrderId
+    ReportId
+    PatientId
+    Lanr
+    Bsnr
+    Sender
+    Insurance
+    CollectionDate
+    ReceiptDate
+    ReleaseDate
+    GenericDate
+    Address
+    Contact
+    Icd10
+    Barcode
+    Physician
+    OrgOrLab
+    Other
+}
+
+/// Explicit column/cell role inside a classified `VisualRow`.
+@derive(Copy, Eq, Show)
+pub enum CellRole {
+    Label
+    ResultValue
+    PriorValue
+    Unit
+    Flag
+    RefRange
+    Method
+    MetaKey
+    MetaValue
+    Prose
+    Unknown
+}
+
+/// Reference to a single `TextBlock` in `DocumentIr.pages[page_idx].blocks[block_idx]`
+/// augmented with its classified `CellRole` and optional per-cell `MetadataFieldKind`.
+@derive(Copy, Eq, Show)
+pub struct VisualCell {
+    pub page_idx: u64
+    pub block_idx: u64
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub role: CellRole
+    pub meta_kind: MetadataFieldKind = .Other
+}
+
+/// A 2D clustered visual row on a page (or a column-parsed line in raw `.txt` mode).
+@derive(Eq)
+pub struct VisualRow {
+    pub page_idx: u64
+    pub page_num: u64
+    pub y_mid: f64
+    pub y_min: f64
+    pub y_max: f64
+    pub zone: RowZone
+    pub meta_kind: MetadataFieldKind
+    pub matched_marker_id: Option<str> = .None
+    pub cells: Vec<VisualCell> = []
+    pub is_scrambled_hint: bool = false
+}
+
+/// Column span inside a raw `.txt` line so re-rendering preserves `>= 2` space gaps
+/// (guaranteeing `bloodwork/src/layout.blood:split_columns` never collapses a column).
+@derive(Eq)
+pub struct RawTextSpan {
+    pub block_idx: u64
+    pub lead_sep: str
+    pub orig_col_start: u64
+    pub orig_width: u64
+}
+
+@derive(Eq)
+pub struct RawTextLine {
+    pub raw_original: str
+    pub spans: Vec<RawTextSpan> = []
+    pub uses_tabs: bool = false
+}
+
+/// Full classified representation produced by `redact` and consumed by `perturb`.
+@derive(Eq)
+pub struct ClassifiedDocument {
+    pub doc: DocumentIr
+    pub rows: Vec<VisualRow> = []
+    pub is_raw_text_mode: bool = false
+    pub raw_lines: Vec<RawTextLine> = []
+    pub diagnostics: Vec<str> = []
+}
+
+/// Summary counters (strictly PII-free!) for diagnostics and testing.
+@derive(Copy, Eq, Show)
+pub struct RedactStats {
+    pub header_footer_rows: u64 = 0u64
+    pub metadata_rows: u64 = 0u64
+    pub biomarker_rows: u64 = 0u64
+    pub prose_legend_rows: u64 = 0u64
+    pub unknown_rows: u64 = 0u64
+    pub scrambled_rows: u64 = 0u64
+    pub redactions_applied: u64 = 0u64
+    pub fail_closed_redactions: u64 = 0u64
+}
+
+/// Catalog marker record decoded from `bloodwork markers --json` (or built-in fallback).
+@derive(std.Json, Eq)
+pub struct CatalogMarker {
+    pub id: str = ""
+    pub name: str = ""
+    pub panel: str = ""
+    pub us_unit: str = ""
+    pub si_unit: str = ""
+    pub us_to_si_scale: f64 = 1.0
+    pub us_to_si_offset: f64 = 0.0
+    @std.Json(omit_empty)
+    pub ref_low_us: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub ref_high_us: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub opt_low_us: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub opt_high_us: Option<f64> = .None
+    pub sanity_min_us: f64 = 0.0
+    pub sanity_max_us: f64 = 1000000.0
+    pub decimals: u64 = 1u64
+    pub aliases: Vec<str> = []
+    // Optional alternative field names for schema flexibility:
+    @std.Json(omit_empty)
+    pub canonical_unit: Option<str> = .None
+    @std.Json(omit_empty)
+    pub alt_units: Vec<str> = []
+}
+
+/// Wrapper struct if `bloodwork markers --json` emits `{ "markers": [...] }`.
+@derive(std.Json, Eq)
+pub struct CatalogMarkersEnvelope {
+    pub markers: Vec<CatalogMarker> = []
+}
+
+/// Vendor profile matching `bloodwork/src/profiles.blood:VendorProfile` JSON schema verbatim.
+@derive(std.Json, Eq)
+pub struct CatalogProfile {
+    pub id: str = ""
+    pub display_name: str = ""
+    pub lab_name: str = ""
+    pub detect_contains: Vec<str> = []
+    pub detect_exclude: Vec<str> = []
+    pub date_order: DateOrder = .Auto
+    pub decimal_style: DecimalStyle = .Auto
+    pub ocr_languages: Vec<str> = []
+    pub date_keywords: Vec<str> = []
+    pub dob_keywords: Vec<str> = []
+    pub range_connectors: Vec<str> = []
+    pub aliases: Map<str, str> = Map.new()
+    pub unit_rewrites: Map<str, str> = Map.new()
+}
+
+/// Wrapper struct if `bloodwork profiles list --json` emits `{ "profiles": [...] }`.
+@derive(std.Json, Eq)
+pub struct CatalogProfilesEnvelope {
+    pub profiles: Vec<CatalogProfile> = []
+}
+
+/// Unified clinical allowlist and reference catalog used by `redact` and `perturb`.
+@derive(Eq)
+pub struct ClinicalCatalog {
+    pub markers: Vec<CatalogMarker> = []
+    pub marker_by_id: Map<str, u64> = Map.new()
+    pub alias_to_id: Map<str, str> = Map.new()
+    pub known_units: Set<str> = Set.new()
+    pub unit_rewrites: Map<str, str> = Map.new()
+    pub dob_keywords: Vec<str> = []
+    pub date_keywords: Vec<str> = []
+    pub range_connectors: Vec<str> = []
+    pub vendor_detect_tokens: Vec<str> = []
+}

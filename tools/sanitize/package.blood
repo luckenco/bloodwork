@@ -1,0 +1,15 @@
+/// Dev-only local PII redaction and format-preserving bloodwork value perturbation tool.
+/// Standalone Blood 0.0.28 package — zero `.Net` capability (offline by construction).
+Package {
+    name: "sanitize"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "sanitize.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

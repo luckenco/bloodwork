@@ -1,0 +1,658 @@
+/// Clinical Allowlist Guard & JSON Catalog Loader.
+/// Ingests live `bloodwork markers --json` and `bloodwork profiles list --json` catalogs
+/// on top of a comprehensive built-in fallback guard (covering German/English biomarker names,
+/// broken SYNLAB OCR units, and assay method suffixes).
+namespace sanitize
+
+/// Normalizes text to lowercase alphanumeric words, folding German umlauts/eszett and Greek letters
+/// identically to `bloodwork/src/markers.blood:normalize_key`.
+pub fn normalize_key(raw: str) -> str {
+    let out: str = ""
+    let prev_space: bool = true
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        let folded: str = match cp {
+            0x00e4u32 | 0x00c4u32 => "ae"
+            0x00f6u32 | 0x00d6u32 => "oe"
+            0x00fcu32 | 0x00dcu32 => "ue"
+            0x00dfu32 => "ss"
+            0x03b1u32 | 0x0391u32 => "alpha"
+            0x03b2u32 | 0x0392u32 => "beta"
+            0x03b3u32 | 0x0393u32 => "gamma"
+            _ => ""
+        }
+        if !folded.is_empty() {
+            out.push(folded)
+            prev_space = false
+        } else if cp < 128u32 && std.text.is_ascii_alnum(cp.to_u8()) {
+            out.push_byte(std.text.ascii_lower(cp.to_u8()))
+            prev_space = false
+        } else if !prev_space {
+            out.push_byte(' ')
+            prev_space = true
+        }
+    }
+    out.trim()
+}
+
+/// Folds case and German umlauts (`ä->ae`, `ö->oe`, `ü->ue`, `ß->ss`) while keeping letters/digits compact
+/// for single-token OCR-fuzzy matching.
+pub fn fold_token_for_match(raw: str) -> str {
+    let out: str = ""
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        let folded: str = match cp {
+            0x00e4u32 | 0x00c4u32 => "ae"
+            0x00f6u32 | 0x00d6u32 => "oe"
+            0x00fcu32 | 0x00dcu32 => "ue"
+            0x00dfu32 => "ss"
+            0x00e9u32 | 0x00e8u32 | 0x00eau32 | 0x00c9u32 => "e"
+            0x00e1u32 | 0x00e0u32 | 0x00e2u32 | 0x00c1u32 => "a"
+            0x00f3u32 | 0x00f2u32 | 0x00f4u32 | 0x00d3u32 => "o"
+            _ => ""
+        }
+        if !folded.is_empty() {
+            out.push(folded)
+        } else if cp < 128u32 && std.text.is_ascii_alnum(cp.to_u8()) {
+            out.push_byte(std.text.ascii_lower(cp.to_u8()))
+        }
+    }
+    out
+}
+
+/// Canonicalizes clinical unit strings (folding Greek micro signs, UTF-8 superscripts, spacing, case).
+pub fn normalize_unit_basic(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let u: str = ""
+    for ch in trimmed.chars() {
+        let cp: u32 = ch
+        if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0du32 || cp == 0x0au32 || cp == 0x00a0u32 {
+            continue
+        }
+        let mapped: str = match cp {
+            0x00b5u32 | 0x03bcu32 | 0x039cu32 => "u"
+            0x00b2u32 => "2"
+            0x00b3u32 => "^3"
+            0x2076u32 => "^6"
+            0x2079u32 => "^9"
+            0x00b9u32 => "1"
+            0x00d7u32 => "x"
+            _ => ""
+        }
+        if !mapped.is_empty() {
+            u.push(mapped)
+        } else if cp < 128u32 {
+            u.push_byte(std.text.ascii_lower(cp.to_u8()))
+        }
+    }
+    if u.starts_with("x10") {
+        u = u[1u64..u.len()].clone()
+    }
+    u
+}
+
+pub fn normalize_unit_with_catalog(cat: ClinicalCatalog, raw: str) -> str {
+    let base: str = normalize_unit_basic(raw)
+    if base.is_empty() { return "" }
+    // Strip trailing footnote digits like `nmol/l1` or superscripts already folded
+    if cat.unit_rewrites.lookup(base) is .Some(rewritten) {
+        return rewritten
+    }
+    let raw_low: str = std.text.ascii_lower_str(raw.trim())
+    if cat.unit_rewrites.lookup(raw_low) is .Some(rewritten2) {
+        return rewritten2
+    }
+    base
+}
+
+priv fn register_marker(mut cat: ClinicalCatalog, m: CatalogMarker) {
+    if m.id.trim().is_empty() { return }
+    let idx: u64 = if cat.marker_by_id.lookup(m.id) is .Some(existing_idx) {
+        cat.markers[existing_idx] = m.clone()
+        existing_idx
+    } else {
+        let new_idx: u64 = cat.markers.len()
+        cat.markers.push(m.clone())
+        cat.marker_by_id.insert(m.id.clone(), new_idx)
+        new_idx
+    }
+    let _ = idx
+
+    let id_key: str = normalize_key(m.id)
+    if !id_key.is_empty() { cat.alias_to_id.insert(id_key, m.id.clone()) }
+    let name_key: str = normalize_key(m.name)
+    if !name_key.is_empty() { cat.alias_to_id.insert(name_key, m.id.clone()) }
+    for al in m.aliases {
+        let ak: str = normalize_key(al)
+        if !ak.is_empty() { cat.alias_to_id.insert(ak, m.id.clone()) }
+    }
+    let u1: str = normalize_unit_basic(m.us_unit)
+    if !u1.is_empty() { cat.known_units.insert(u1) }
+    let u2: str = normalize_unit_basic(m.si_unit)
+    if !u2.is_empty() { cat.known_units.insert(u2) }
+    if m.canonical_unit is .Some(cu) {
+        let u3: str = normalize_unit_basic(cu)
+        if !u3.is_empty() { cat.known_units.insert(u3) }
+    }
+    for au in m.alt_units {
+        let u4: str = normalize_unit_basic(au)
+        if !u4.is_empty() { cat.known_units.insert(u4) }
+    }
+}
+
+priv struct BuiltinMarkerDef {
+    pub id: str
+    pub name: str
+    pub panel: str
+    pub us_unit: str
+    pub si_unit: str
+    pub scale: f64
+    pub smin: f64
+    pub smax: f64
+    pub decimals: u64
+    pub aliases: Vec<str>
+}
+
+priv fn make_marker(d: BuiltinMarkerDef) -> CatalogMarker {
+    CatalogMarker {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        panel: d.panel.clone(),
+        us_unit: d.us_unit.clone(),
+        si_unit: d.si_unit.clone(),
+        us_to_si_scale: d.scale,
+        sanity_min_us: d.smin,
+        sanity_max_us: d.smax,
+        decimals: d.decimals,
+        aliases: d.aliases.clone(),
+    }
+}
+
+priv fn mk(
+    id: str,
+    name: str,
+    panel: str,
+    units: (str, str),
+    scale: f64,
+    sanity: (f64, f64),
+    decimals: u64,
+    aliases: Vec<str>,
+) -> CatalogMarker {
+    let (us_u, si_u): (str, str) = units
+    let (smin, smax): (f64, f64) = sanity
+    make_marker(BuiltinMarkerDef {
+        id: id.clone(),
+        name: name.clone(),
+        panel: panel.clone(),
+        us_unit: us_u.clone(),
+        si_unit: si_u.clone(),
+        scale,
+        smin,
+        smax,
+        decimals,
+        aliases: aliases.clone(),
+    })
+}
+
+/// Comprehensive built-in clinical fallback catalog (lipids, metabolic, renal, hepatic,
+/// inflammation, CBC, vitamins/iron, hormones/thyroid, fatty acids, + SYNLAB DE OCR aliases/units).
+pub fn builtin_catalog() -> ClinicalCatalog {
+    let cat: ClinicalCatalog = ClinicalCatalog {
+        dob_keywords: [
+            "dob", "date of birth", "birth", "geburtsdatum", "geburt",
+            "geb.", "geb:", "geb. dat.", "geb.dat.", "date de naissance",
+        ],
+        date_keywords: [
+            "date collected", "collection date", "collection", "collected",
+            "draw date", "date drawn", "drawn",
+            "entnahmedatum", "abnahmedatum", "entnahme", "abnahme",
+            "eingang", "laboreingang", "eingangsdatum",
+            "ausgang", "endbefund", "befunddatum", "befundausdruck", "druckdatum",
+        ],
+        range_connectors: ["to", "bis", "a"],
+        vendor_detect_tokens: [
+            "synlab", "quest diagnostics", "labcorp", "laboratory corporation of america",
+            "entnahmedatum", "laborbefund", "laborbericht", "specimen id: qd-", "specimen: lc-",
+        ],
+    }
+
+    // Standard clinical units (US + SI + German)
+    let base_units: Vec<str> = [
+        "mg/dl", "mmol/l", "g/dl", "g/l", "ug/dl", "ug/l", "ug/ml", "ng/ml", "ng/dl", "ng/l",
+        "pg/ml", "pg/l", "pmol/l", "nmol/l", "umol/l", "u/l", "iu/l", "miu/l", "uiu/ml", "mu/l",
+        "meq/l", "%", "fl", "pg", "k/ul", "m/ul", "10^3/ul", "10^6/ul", "10^9/l", "10^12/l",
+        "/ul", "/nl", "/pl", "g/nl", "t/l", "g/l", "mmol/mol", "ml/min/1.73m2", "ml/min",
+        "ratio", "index", "mm/h", "sec", "s", "kpa", "mg/l", "mg/24h", "ug/24h", "ku/l",
+        "ie/l", "mie/l", "uie/ml", "nmol/g", "mg/g",
+    ]
+    for u in base_units {
+        cat.known_units.insert(normalize_unit_basic(u))
+    }
+
+    // Broken SYNLAB / scanner OCR unit rewrites (so allowlist recognizes & protects them!)
+    let rewrites: Vec<(str, str)> = [
+        ("x103/gl", "10^3/ul"), ("103/gl", "10^3/ul"),
+        ("x103/ijl", "10^3/ul"), ("103/ijl", "10^3/ul"),
+        ("x103/iji", "10^3/ul"), ("103/iji", "10^3/ul"),
+        ("x106/gl", "10^6/ul"), ("106/gl", "10^6/ul"),
+        ("x106/ijl", "10^6/ul"), ("106/ijl", "10^6/ul"),
+        ("x106/iji", "10^6/ul"), ("106/iji", "10^6/ul"),
+        ("/gl", "/ul"), ("/ijl", "/ul"), ("/pl", "/ul"), ("fpl", "/ul"), ("lul", "/ul"),
+        ("f9/i", "ng/ml"), ("f9/l", "ng/ml"), ("pu/ml", "uiu/ml"),
+        ("pg/l", "ng/ml"), ("pg/i", "ng/ml"),
+        ("mlu/ml", "u/l"), ("mlu/l", "miu/l"), ("mlu/1", "miu/l"),
+        ("m/u/", "miu/l"), ("m/u/l", "miu/l"),
+        ("mmol/molhb", "mmol/mol"), ("ml/min/1.73m2", "ml/min/1.73m2"),
+        ("ml/min/1.7 3 m2", "ml/min/1.73m2"),
+    ]
+    for pair in rewrites {
+        let (k, v): (str, str) = pair
+        cat.unit_rewrites.insert(k.clone(), v.clone())
+        cat.known_units.insert(k.clone())
+        cat.known_units.insert(v.clone())
+    }
+
+    // Core biomarkers with EN + DE aliases and physiological sanity bounds (US units)
+    let builtins: Vec<CatalogMarker> = [
+        // Lipids
+        mk("tc", "Total Cholesterol", "lipids", ("mg/dl", "mmol/l"), 0.02586, (40.0, 800.0), 0u64,
+            ["cholesterol", "total cholesterol", "cholesterol total", "cholesterin", "gesamtcholesterin", "gesamt cholesterin", "chol"]),
+        mk("hdl", "HDL Cholesterol", "lipids", ("mg/dl", "mmol/l"), 0.02586, (5.0, 200.0), 0u64,
+            ["hdl", "hdl cholesterol", "hdl cholesterin", "hdl chol", "hdl c"]),
+        mk("ldl", "LDL Cholesterol", "lipids", ("mg/dl", "mmol/l"), 0.02586, (5.0, 600.0), 0u64,
+            ["ldl", "ldl cholesterol", "ldl cholesterin", "ldl chol", "ldl chol homogen", "ldl chol calc", "ldl chol calc nih", "ldl c"]),
+        mk("triglycerides", "Triglycerides", "lipids", ("mg/dl", "mmol/l"), 0.01129, (10.0, 4000.0), 0u64,
+            ["triglycerides", "triglyceride", "triglyzeride", "tg", "neutralfette"]),
+        mk("non_hdl", "Non-HDL Cholesterol", "lipids", ("mg/dl", "mmol/l"), 0.02586, (15.0, 700.0), 0u64,
+            ["non hdl", "non hdl cholesterol", "non hdl cholesterin", "nicht hdl cholesterin"]),
+        mk("apob", "Apolipoprotein B", "lipids", ("mg/dl", "g/l"), 0.01, (10.0, 400.0), 0u64,
+            ["apob", "apo b", "apolipoprotein b", "apolipoprotein b 10j"]),
+        mk("apoa1", "Apolipoprotein A-1", "lipids", ("mg/dl", "g/l"), 0.01, (20.0, 350.0), 0u64,
+            ["apoa1", "apo a1", "apolipoprotein a1", "apolipoprotein a 1", "apolipoprotein a 1 10j"]),
+        mk("lpa", "Lipoprotein(a)", "lipids", ("nmol/l", "nmol/l"), 1.0, (0.0, 1500.0), 1u64,
+            ["lpa", "lp a", "lipoprotein a", "lipoprotein(a)"]),
+        mk("oxldl", "Oxidized LDL", "lipids", ("u/l", "u/l"), 1.0, (5.0, 500.0), 1u64,
+            ["oxldl", "ox ldl", "oxidiertes ldl", "oxidized ldl"]),
+        // Metabolic
+        mk("glucose", "Glucose", "metabolic", ("mg/dl", "mmol/l"), 0.05551, (20.0, 900.0), 0u64,
+            ["glucose", "glukose", "glukose nf", "glukose nf nue", "glukose nf nuechtern", "blutzucker", "fasting glucose", "nuechternglukose"]),
+        mk("hba1c", "HbA1c", "metabolic", ("%", "mmol/mol"), 10.929, (3.0, 20.0), 1u64,
+            ["hba1c", "hbaic", "hbalc", "hba1c ifcc", "hba1c ngsp", "hbaic ifcc", "hbaic ngsp", "hemoglobin a1c", "glycohemoglobin"]),
+        mk("insulin", "Insulin", "metabolic", ("uiu/ml", "pmol/l"), 6.945, (0.2, 500.0), 1u64,
+            ["insulin", "fasting insulin", "nuechterninsulin", "insulin basal"]),
+        mk("homa_ir", "HOMA-IR", "metabolic", ("index", "index"), 1.0, (0.05, 50.0), 2u64,
+            ["homa ir", "homa index", "homa"]),
+        mk("uric_acid", "Uric Acid", "metabolic", ("mg/dl", "umol/l"), 59.48, (0.5, 25.0), 1u64,
+            ["uric acid", "harnsaeure", "harnsäure"]),
+        // Renal
+        mk("creatinine", "Creatinine", "renal", ("mg/dl", "umol/l"), 88.4, (0.1, 25.0), 2u64,
+            ["creatinine", "kreatinin", "kreatinin jaffe", "kreatinin enzymatisch", "crea"]),
+        mk("egfr", "eGFR", "renal", ("ml/min/1.73m2", "ml/min/1.73m2"), 1.0, (2.0, 200.0), 0u64,
+            ["egfr", "gfr", "egfr ckd epi", "egfr mdrd", "egfr mdrd kurz", "gfr nach ckd epi"]),
+        mk("cystatin_c", "Cystatin C", "renal", ("mg/l", "mg/l"), 1.0, (0.2, 12.0), 2u64,
+            ["cystatin c", "cystatin"]),
+        mk("bun", "BUN / Urea", "renal", ("mg/dl", "mmol/l"), 0.357, (1.0, 250.0), 0u64,
+            ["bun", "urea", "harnstoff", "blood urea nitrogen", "urea nitrogen", "urea nitrogen bun"]),
+        mk("sodium", "Sodium", "renal", ("meq/l", "mmol/l"), 1.0, (100.0, 180.0), 0u64,
+            ["sodium", "natrium", "na"]),
+        mk("potassium", "Potassium", "renal", ("meq/l", "mmol/l"), 1.0, (1.5, 10.0), 1u64,
+            ["potassium", "kalium", "k"]),
+        mk("chloride", "Chloride", "renal", ("meq/l", "mmol/l"), 1.0, (60.0, 140.0), 0u64,
+            ["chloride", "chlorid", "cl"]),
+        mk("calcium", "Calcium", "renal", ("mg/dl", "mmol/l"), 0.2495, (4.0, 20.0), 1u64,
+            ["calcium", "kalzium", "ca"]),
+        mk("magnesium", "Magnesium", "renal", ("mg/dl", "mmol/l"), 0.4114, (0.4, 10.0), 2u64,
+            ["magnesium", "mg"]),
+        mk("phosphate", "Phosphate", "renal", ("mg/dl", "mmol/l"), 0.3229, (0.5, 15.0), 1u64,
+            ["phosphate", "phosphor", "phosphat", "anorganisches phosphat"]),
+        // Hepatic
+        mk("alt", "ALT (GPT)", "hepatic", ("u/l", "u/l"), 1.0, (1.0, 5000.0), 0u64,
+            ["alt", "gpt", "alat", "alt gpt", "gpt alt", "alt sgpt", "sgpt", "alanine aminotransferase"]),
+        mk("ast", "AST (GOT)", "hepatic", ("u/l", "u/l"), 1.0, (1.0, 5000.0), 0u64,
+            ["ast", "got", "asat", "ast got", "got ast", "ast sgot", "sgot", "aspartate aminotransferase"]),
+        mk("ggt", "GGT", "hepatic", ("u/l", "u/l"), 1.0, (1.0, 3000.0), 0u64,
+            ["ggt", "gamma gt", "gamma glutamyltransferase", "g gt"]),
+        mk("alp", "Alkaline Phosphatase", "hepatic", ("u/l", "u/l"), 1.0, (5.0, 2000.0), 0u64,
+            ["alp", "ap", "alkalische phosphatase", "alkaline phosphatase"]),
+        mk("bilirubin", "Total Bilirubin", "hepatic", ("mg/dl", "umol/l"), 17.1, (0.05, 40.0), 2u64,
+            ["bilirubin", "total bilirubin", "bilirubin gesamt", "gesamtbilirubin", "bili"]),
+        mk("direct_bilirubin", "Direct Bilirubin", "hepatic", ("mg/dl", "umol/l"), 17.1, (0.01, 25.0), 2u64,
+            ["direct bilirubin", "bilirubin direkt", "direktes bilirubin"]),
+        mk("albumin", "Albumin", "hepatic", ("g/dl", "g/l"), 10.0, (1.0, 8.0), 1u64,
+            ["albumin", "serum albumin", "albumin im serum"]),
+        mk("total_protein", "Total Protein", "hepatic", ("g/dl", "g/l"), 10.0, (2.0, 14.0), 1u64,
+            ["total protein", "gesamteiweiss", "gesamteiweiß", "eiweiss gesamt", "protein"]),
+        mk("ldh", "LDH", "hepatic", ("u/l", "u/l"), 1.0, (30.0, 3000.0), 0u64,
+            ["ldh", "laktatdehydrogenase", "lactate dehydrogenase"]),
+        mk("lipase", "Lipase", "hepatic", ("u/l", "u/l"), 1.0, (1.0, 2000.0), 0u64,
+            ["lipase"]),
+        // Inflammation
+        mk("hscrp", "hs-CRP", "inflammation", ("mg/l", "mg/l"), 1.0, (0.01, 500.0), 2u64,
+            ["hscrp", "hs crp", "crp", "c reactive protein", "c reactive protein cardiac", "c reakt protein", "c reakt protein hs", "c reaktives protein"]),
+        mk("homocysteine", "Homocysteine", "inflammation", ("umol/l", "umol/l"), 1.0, (1.0, 150.0), 1u64,
+            ["homocysteine", "homocystein", "homocystein nf"]),
+        mk("nt_probnp", "NT-proBNP", "inflammation", ("pg/ml", "ng/l"), 1.0, (1.0, 50000.0), 0u64,
+            ["nt probnp", "bnp nt propeptid", "pro bnp"]),
+        // CBC
+        mk("wbc", "WBC", "cbc", ("10^3/ul", "10^9/l"), 1.0, (0.2, 200.0), 2u64,
+            ["wbc", "leukozyten", "leukocytes", "white blood cells", "leuko"]),
+        mk("rbc", "RBC", "cbc", ("10^6/ul", "10^12/l"), 1.0, (1.0, 10.0), 2u64,
+            ["rbc", "erythrozyten", "erythrocytes", "red blood cells", "ery"]),
+        mk("hemoglobin", "Hemoglobin", "cbc", ("g/dl", "g/l"), 10.0, (3.0, 25.0), 1u64,
+            ["hemoglobin", "haemoglobin", "hämoglobin", "hb", "hgb"]),
+        mk("hematocrit", "Hematocrit", "cbc", ("%", "l/l"), 0.01, (10.0, 75.0), 1u64,
+            ["hematocrit", "haematokrit", "hämatokrit", "hkt", "hct"]),
+        mk("mcv", "MCV", "cbc", ("fl", "fl"), 1.0, (45.0, 140.0), 1u64,
+            ["mcv", "mittl ery volumen"]),
+        mk("mch", "MCH", "cbc", ("pg", "pg"), 1.0, (12.0, 50.0), 1u64,
+            ["mch", "hbe"]),
+        mk("mchc", "MCHC", "cbc", ("g/dl", "g/l"), 10.0, (20.0, 45.0), 1u64,
+            ["mchc"]),
+        mk("rdw", "RDW", "cbc", ("%", "%"), 1.0, (8.0, 35.0), 1u64,
+            ["rdw", "rdw cv", "ery verteilbreite", "ery verteilbreite rdw", "evb"]),
+        mk("platelets", "Platelets", "cbc", ("10^3/ul", "10^9/l"), 1.0, (5.0, 2000.0), 0u64,
+            ["platelets", "thrombozyten", "plt", "thrombo"]),
+        mk("neutrophils_pct", "Neutrophils %", "cbc", ("%", "%"), 1.0, (0.0, 100.0), 1u64,
+            ["neutrophils", "neutrophile", "neutrophile granulozyten", "neutrophils pct", "neutrophils absolute", "segmentkernige"]),
+        mk("lymphocytes_pct", "Lymphocytes %", "cbc", ("%", "%"), 1.0, (0.0, 100.0), 1u64,
+            ["lymphocytes", "lymphozyten", "lymphocytes pct", "lymphocytes absolute"]),
+        mk("monocytes_pct", "Monocytes %", "cbc", ("%", "%"), 1.0, (0.0, 100.0), 1u64,
+            ["monocytes", "monozyten", "monocytes pct"]),
+        mk("eosinophils_pct", "Eosinophils %", "cbc", ("%", "%"), 1.0, (0.0, 100.0), 1u64,
+            ["eosinophils", "eosinophile", "eosinophile granulozyten"]),
+        mk("basophils_pct", "Basophils %", "cbc", ("%", "%"), 1.0, (0.0, 100.0), 1u64,
+            ["basophils", "basophile", "basophile granulozyten"]),
+        // Nutrients / Iron / Fatty acids
+        mk("vit_d", "Vitamin D (25-OH)", "nutrients", ("ng/ml", "nmol/l"), 2.496, (2.0, 300.0), 1u64,
+            ["vitamin d", "25 oh vitamin d", "25 oh d", "vitamin d 25 oh", "vitamin d 25 hydroxy", "25 hydroxy vitamin d", "calcidiol"]),
+        mk("vit_b12", "Vitamin B12", "nutrients", ("pg/ml", "pmol/l"), 0.7378, (30.0, 5000.0), 0u64,
+            ["vitamin b12", "b12", "cobalamin", "holotranscobalamin", "holo tc"]),
+        mk("folate", "Folate", "nutrients", ("ng/ml", "nmol/l"), 2.266, (0.5, 100.0), 1u64,
+            ["folate", "folic acid", "folsaeure", "folsäure"]),
+        mk("ferritin", "Ferritin", "nutrients", ("ng/ml", "ug/l"), 1.0, (1.0, 5000.0), 1u64,
+            ["ferritin"]),
+        mk("iron", "Iron", "nutrients", ("ug/dl", "umol/l"), 0.1791, (5.0, 500.0), 0u64,
+            ["iron", "eisen", "serum iron", "fe"]),
+        mk("tibc", "TIBC", "nutrients", ("ug/dl", "umol/l"), 0.1791, (50.0, 800.0), 0u64,
+            ["tibc", "total iron binding capacity", "eisenbindungskapazitaet", "transferrin"]),
+        mk("transferrin_sat", "Transferrin Saturation", "nutrients", ("%", "%"), 1.0, (1.0, 100.0), 1u64,
+            ["transferrin saturation", "transferrinsaettigung", "transferrinsättigung", "tsat"]),
+        mk("zinc", "Zinc", "nutrients", ("ug/dl", "umol/l"), 0.153, (10.0, 400.0), 1u64,
+            ["zinc", "zink"]),
+        mk("selenium", "Selenium", "nutrients", ("ug/l", "umol/l"), 0.01266, (10.0, 400.0), 1u64,
+            ["selenium", "selen"]),
+        mk("omega3_index", "Omega-3 Index", "nutrients", ("%", "%"), 1.0, (0.5, 25.0), 2u64,
+            ["omega 3 index", "omega 3 index ery", "omega 3 lndex", "omega 3 lndex ery", "hs omega 3 index"]),
+        // Thyroid & Hormones
+        mk("tsh", "TSH", "hormones", ("uiu/ml", "miu/l"), 1.0, (0.005, 150.0), 2u64,
+            ["tsh", "tsh basal", "thyrotropin", "tsh 3 generation"]),
+        mk("free_t4", "Free T4", "hormones", ("ng/dl", "pmol/l"), 12.87, (0.1, 10.0), 2u64,
+            ["free t4", "ft4", "ft4 fr thyroxin", "freies t4", "freies thyroxin"]),
+        mk("free_t3", "Free T3", "hormones", ("pg/ml", "pmol/l"), 1.536, (0.5, 25.0), 2u64,
+            ["free t3", "ft3", "ft3 fr trijodthyr", "freies t3", "freies trijodthyronin"]),
+        mk("testosterone", "Total Testosterone", "hormones", ("ng/dl", "nmol/l"), 0.03467, (5.0, 2500.0), 1u64,
+            ["testosterone", "total testosterone", "testosteron", "testosteron gesamt", "gesamt testosteron", "testosteron serum"]),
+        mk("free_testosterone", "Free Testosterone", "hormones", ("pg/ml", "pmol/l"), 3.467, (0.2, 500.0), 2u64,
+            ["free testosterone", "freies testosteron", "testosteron frei", "testosteron berechnet", "frei testosteron"]),
+        mk("shbg", "SHBG", "hormones", ("nmol/l", "nmol/l"), 1.0, (2.0, 300.0), 1u64,
+            ["shbg", "sexualhormon bindendes globulin"]),
+        mk("estradiol", "Estradiol (E2)", "hormones", ("pg/ml", "pmol/l"), 3.671, (2.0, 1000.0), 1u64,
+            ["estradiol", "oestradiol", "östradiol", "e2", "17 beta oestradiol"]),
+        mk("lh", "LH", "hormones", ("miu/ml", "iu/l"), 1.0, (0.05, 150.0), 1u64,
+            ["lh", "luteinisierendes hormon"]),
+        mk("fsh", "FSH", "hormones", ("miu/ml", "iu/l"), 1.0, (0.05, 200.0), 1u64,
+            ["fsh", "follikelstimulierendes hormon"]),
+        mk("prolactin", "Prolactin", "hormones", ("ng/ml", "miu/l"), 21.2, (0.5, 500.0), 1u64,
+            ["prolactin", "prolaktin"]),
+        mk("cortisol", "Cortisol", "hormones", ("ug/dl", "nmol/l"), 27.59, (0.5, 80.0), 1u64,
+            ["cortisol", "kortisol"]),
+        mk("dhea_s", "DHEA-S", "hormones", ("ug/dl", "umol/l"), 0.02714, (5.0, 1500.0), 0u64,
+            ["dhea s", "dheas", "dehydroepiandrosteronsulfat"]),
+        mk("igf1", "IGF-1", "hormones", ("ng/ml", "nmol/l"), 0.131, (10.0, 1000.0), 0u64,
+            ["igf 1", "igf1", "somatomedin c"]),
+        mk("psa", "PSA", "hormones", ("ng/ml", "ug/l"), 1.0, (0.01, 200.0), 2u64,
+            ["psa", "psa gesamt", "psa abbott alinity", "prostataspezifisches antigen"]),
+    ]
+
+    for m in builtins {
+        register_marker(mut cat, m)
+    }
+    cat
+}
+
+/// Decodes `bloodwork markers --json` output (supports both top-level JSON array `[...]`
+/// and `{ "markers": [...] }` envelope) and merges into `cat`.
+pub fn load_catalog_markers_json(json_text: str, mut cat: ClinicalCatalog) fails { AppError } {
+    let t: str = json_text.trim()
+    if t.is_empty() {
+        fail AppError { message: "markers catalog JSON is empty" }
+    }
+    let items: Vec<CatalogMarker> = if t.starts_with("[") {
+        try { std.json.decode<Vec<CatalogMarker>>(t)? } catch {
+            e => fail AppError { message: "failed decoding markers catalog array JSON: ${std.text.show(e)}" }
+        }
+    } else {
+        let env: CatalogMarkersEnvelope = try { std.json.decode<CatalogMarkersEnvelope>(t)? } catch {
+            e => fail AppError { message: "failed decoding markers catalog object JSON: ${std.text.show(e)}" }
+        }
+        env.markers
+    }
+    for m in items {
+        register_marker(mut cat, m)
+    }
+}
+
+/// Decodes `bloodwork profiles list --json` output (supports both top-level JSON array `[...]`
+/// and `{ "profiles": [...] }` envelope) and merges aliases, unit rewrites, and date/DOB keywords.
+pub fn load_catalog_profiles_json(json_text: str, mut cat: ClinicalCatalog) fails { AppError } {
+    let t: str = json_text.trim()
+    if t.is_empty() {
+        fail AppError { message: "profiles catalog JSON is empty" }
+    }
+    let profiles: Vec<CatalogProfile> = if t.starts_with("[") {
+        try { std.json.decode<Vec<CatalogProfile>>(t)? } catch {
+            e => fail AppError { message: "failed decoding profiles catalog array JSON: ${std.text.show(e)}" }
+        }
+    } else {
+        let env: CatalogProfilesEnvelope = try { std.json.decode<CatalogProfilesEnvelope>(t)? } catch {
+            e => fail AppError { message: "failed decoding profiles catalog object JSON: ${std.text.show(e)}" }
+        }
+        env.profiles
+    }
+    for p in profiles {
+        for ak in p.aliases.keys_view() {
+            if p.aliases.lookup(ak) is .Some(target_id) {
+                let nk: str = normalize_key(ak)
+                if !nk.is_empty() { cat.alias_to_id.insert(nk, target_id) }
+            }
+        }
+        for uk in p.unit_rewrites.keys_view() {
+            if p.unit_rewrites.lookup(uk) is .Some(canon_u) {
+                let raw_u: str = normalize_unit_basic(uk)
+                let dst_u: str = normalize_unit_basic(canon_u)
+                if !raw_u.is_empty() && !dst_u.is_empty() {
+                    cat.unit_rewrites.insert(raw_u.clone(), dst_u.clone())
+                    cat.unit_rewrites.insert(std.text.ascii_lower_str(uk.trim()), dst_u.clone())
+                    cat.known_units.insert(raw_u)
+                    cat.known_units.insert(dst_u)
+                }
+            }
+        }
+        for kw in p.dob_keywords {
+            let low: str = std.text.ascii_lower_str(kw.trim())
+            if !low.is_empty() && !cat.dob_keywords.contains(low) {
+                cat.dob_keywords.push(low)
+            }
+        }
+        for kw in p.date_keywords {
+            let low: str = std.text.ascii_lower_str(kw.trim())
+            if !low.is_empty() && !cat.date_keywords.contains(low) {
+                cat.date_keywords.push(low)
+            }
+        }
+        for rc in p.range_connectors {
+            let low: str = std.text.ascii_lower_str(rc.trim())
+            if !low.is_empty() && !cat.range_connectors.contains(low) {
+                cat.range_connectors.push(low)
+            }
+        }
+        for dt in p.detect_contains {
+            let low: str = std.text.ascii_lower_str(dt.trim())
+            if !low.is_empty() && !cat.vendor_detect_tokens.contains(low) {
+                cat.vendor_detect_tokens.push(low)
+            }
+        }
+        let lab_low: str = std.text.ascii_lower_str(p.lab_name.trim())
+        if !lab_low.is_empty() && !cat.vendor_detect_tokens.contains(lab_low) {
+            cat.vendor_detect_tokens.push(lab_low)
+        }
+    }
+}
+
+/// Returns true if `raw` contains an allowlisted vendor detection cue from `profiles.json`
+/// (e.g., `"SYNLAB"`, `"Quest Diagnostics"`, `"LabCorp"`) so vendor-profile auto-detection stays intact.
+pub fn contains_vendor_detect_token(cat: ClinicalCatalog, raw: str) -> bool {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() { return false }
+    for tok in cat.vendor_detect_tokens {
+        if !tok.is_empty() && low.contains(tok) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips trailing footnote superscripts (`¹`, `²`, `³`, `*`), bullet prefixes (`•`, `-`),
+/// and trailing parenthetical assay method suffixes (`(cobas pure)`, `(Jaffe)`, `(Abbott Alinity)`, `(10J)`).
+pub fn strip_marker_decorations(raw: str) -> str {
+    let s: str = raw.trim()
+    // Strip leading bullets / list prefixes
+    while s.starts_with("\u{2022}") || s.starts_with("-") || s.starts_with("*") || s.starts_with("+") {
+        let dec: std.text.Decoded = std.text.decode_char(s, 0u64)
+        s = s[dec.len..s.len()].trim()
+    }
+    // Strip trailing superscripts and footnote markers
+    let changed: bool = true
+    while changed && !s.is_empty() {
+        changed = false
+        for sfx in ["\u{00b9}", "\u{00b2}", "\u{00b3}", "*", "\u{2020}"] {
+            if s.ends_with(sfx) {
+                s = s[0u64..s.len() - sfx.len()].trim()
+                changed = true
+            }
+        }
+    }
+    // Strip trailing parenthetical assay method like `(cobas pure)` or `(Jaffe)`
+    if s.ends_with(")") {
+        let open_opt: Option<u64> = try { .Some(s.find("(")?) } catch { NotFound { .. } => .None }
+        if open_opt is .Some(open_idx) && open_idx > 1u64 {
+            let base: str = s[0u64..open_idx].trim()
+            if !base.is_empty() {
+                return base
+            }
+        }
+    }
+    s
+}
+
+/// Returns true if `text` is a recognized assay method or clinical conversion legend phrase
+/// that must never be mangled by PII redaction or value perturbation.
+pub fn is_assay_method_token(text: str) -> bool {
+    let k: str = normalize_key(text)
+    if k.is_empty() { return false }
+    match k {
+        "cobas pure" | "cobas" | "jaffe" | "abbott alinity" | "alinity" | "10j" |
+        "eclia" | "clia" | "cmia" | "elisa" | "hplc" | "lc ms" | "lc ms ms" | "lcms" |
+        "gc ms" | "gcms" | "icp ms" | "icpms" | "phot" | "photometrie" | "photometrisch" |
+        "turb" | "turbidimetrie" | "neph" | "nephelometrie" | "ise" | "fcm" | "pcr" |
+        "enz" | "enzymatisch" | "homogen" | "berechnet" | "calc" | "ckd epi" | "mdrd" |
+        "ifcc" | "ngsp" | "ria" | "fia" | "immunoassay" | "serum" | "edta" | "heparin" |
+        "plasma" | "vollblut" | "urin" | "citrat" | "fluorid" => true
+        _ => k.contains("cobas") || k.contains("alinity") || k.contains("jaffe") || k.contains("eclia") || k.contains("lc ms")
+    }
+}
+
+/// Checks if `text` matches a known clinical biomarker (direct alias, method-stripped alias,
+/// or German sub-panel fatty acid / electrolyte / CBC pattern).
+pub fn resolve_clinical_marker(cat: ClinicalCatalog, raw: str) -> Option<str> {
+    let k1: str = normalize_key(raw)
+    if k1.is_empty() { return .None }
+    if cat.alias_to_id.lookup(k1) is .Some(id1) {
+        return .Some(id1)
+    }
+    let stripped: str = strip_marker_decorations(raw)
+    let k2: str = normalize_key(stripped)
+    if !k2.is_empty() {
+        if cat.alias_to_id.lookup(k2) is .Some(id2) {
+            return .Some(id2)
+        }
+    }
+    // Check fatty-acid sub-panel names (e.g., `EPA (C20:5n3)`, `DHA (C22:6n3)`, `Arachidonsäure`, `AA/EPA-Quotient`)
+    if k1.contains("saeure") || k1.contains("fettsaeure") || k1.contains("omega 3") ||
+       k1.contains("omega 6") || k1.contains("aa epa") || k1.contains("quotient") ||
+       k1.contains("ratio") || k1.contains("c20 5") || k1.contains("c22 6") || k1.contains("c18 2") {
+        return .Some("custom.fatty_acid")
+    }
+    .None
+}
+
+/// Returns true if `raw` is a recognized clinical unit (including broken SYNLAB OCR units).
+pub fn is_clinical_unit(cat: ClinicalCatalog, raw: str) -> bool {
+    let t: str = raw.trim()
+    if t.is_empty() { return false }
+    // Strip wrapping parentheses/brackets or trailing footnote superscripts
+    let inner: str = if t.len() >= 2u64 && ((t.starts_with("(") && t.ends_with(")")) || (t.starts_with("[") && t.ends_with("]"))) {
+        t[1u64..t.len() - 1u64].trim()
+    } else {
+        t
+    }
+    for sfx in ["\u{00b9}", "\u{00b2}", "\u{00b3}"] {
+        if inner.ends_with(sfx) {
+            inner = inner[0u64..inner.len() - sfx.len()].trim()
+        }
+    }
+    if inner.is_empty() { return false }
+    let norm: str = normalize_unit_with_catalog(cat, inner)
+    if cat.known_units.contains(norm) { return true }
+    let low: str = std.text.ascii_lower_str(inner)
+    if cat.unit_rewrites.contains(low) || cat.known_units.contains(low) { return true }
+    // Compound unit check like `mg/dl`, `ng/ml`, `10^3/ul`, `ml/min/1.73 m2`
+    if norm.contains("/1.73m2") || norm.contains("/1.73") { return true }
+    false
+}
+
+/// Looks up full `CatalogMarker` spec by canonical marker ID.
+pub fn find_marker_spec(cat: ClinicalCatalog, marker_id: str) -> Option<CatalogMarker> {
+    if cat.marker_by_id.lookup(marker_id) is .Some(idx) && idx < cat.markers.len() {
+        return .Some(cat.markers[idx].clone())
+    }
+    .None
+}
+
+/// Returns true if a token is protected by the clinical allowlist (marker, unit, assay method,
+/// or standard German/English lab table header / clinical prose vocabulary).
+pub fn is_allowlisted_clinical_token(cat: ClinicalCatalog, tok: str) -> bool {
+    let t: str = tok.trim()
+    if t.is_empty() { return false }
+    if resolve_clinical_marker(cat, t).is_some() { return true }
+    if is_clinical_unit(cat, t) { return true }
+    if is_assay_method_token(t) { return true }
+    let k: str = normalize_key(t)
+    match k {
+        "untersuchung" | "untersuchungsparameter" | "ergebnis" | "einheit" | "einheiten" |
+        "vorwerte" | "vorwert" | "referenzbereich" | "referenz" | "normbereich" | "normwerte" |
+        "methode" | "ind" | "flag" | "test" | "result" | "results" | "unit" | "units" |
+        "parameter" | "analyse" | "bezeichnung" | "messwert" | "wert" | "bereich" |
+        "lipidprofil" | "blutbild" | "differentialblutbild" | "leberwerte" | "nierenwerte" |
+        "schilddruese" | "hormone" | "vitamine" | "spurenelemente" | "fettsaeuren" |
+        "normal" | "optimal" | "guenstig" | "ausreichend" | "mangel" | "insuffizienz" |
+        "erhoeht" | "erniedrigt" | "grenzwertig" | "unauffaellig" | "negativ" | "positiv" |
+        "maenner" | "frauen" | "erwachsene" | "nuechtern" | "therap" | "bzw" |
+        "25 oh" | "b12" | "d3" | "a1c" | "e2" | "t3" | "t4" | "ft3" | "ft4" | "hdl" | "ldl" |
+        "vldl" | "apob" | "apoa1" | "crp" | "tsh" | "psa" | "alt" | "ast" | "ggt" | "got" | "gpt" |
+        "mcv" | "mch" | "mchc" | "rdw" | "wbc" | "rbc" | "plt" | "hgb" | "hct" | "hkt" | "egfr" |
+        "bun" | "ldh" | "lh" | "fsh" | "shbg" | "igf" | "dhea" | "homa" | "epa" | "dha" | "ala" => true
+        _ => false
+    }
+}
