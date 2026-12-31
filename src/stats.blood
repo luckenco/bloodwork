@@ -69,6 +69,8 @@ pub struct RatioPoint {
 pub struct DerivedRatioStats {
     pub id: str
     pub name: str
+    pub panel: Panel
+    pub after_marker_id: str
     pub unit: str
     pub decimals: u64
     pub ref_low: Option<f64>
@@ -77,10 +79,21 @@ pub struct DerivedRatioStats {
     pub opt_high: Option<f64>
     pub points: Vec<RatioPoint>
     pub latest: f64
+    pub latest_date: str
     pub prev: Option<f64>
     pub delta_pct: Option<f64>
+    pub mean: Option<f64>
+    pub sd: Option<f64>
+    pub personal_z: Option<f64>
     pub status: str
+    pub flags: Vec<str>
     pub actionable: bool
+}
+
+@derive(Eq)
+pub enum PanelRow {
+    Marker(MarkerStats)
+    Ratio(DerivedRatioStats)
 }
 
 @derive(Eq)
@@ -171,7 +184,7 @@ priv fn classify_qualitative(
         }
         return ("ABNORMAL", true)
     }
-    if val_k == "reactive" || val_k == "positive" || val_k == "positiv" ||
+    if val_k == "reactive" || val_k == "reaktiv" || val_k == "positive" || val_k == "positiv" ||
        val_k == "detected" || val_k == "nachgewiesen" || val_k == "abnormal" {
         return ("ABNORMAL", true)
     }
@@ -201,15 +214,17 @@ priv fn build_marker_stats(
     units: UnitSystem,
 ) -> MarkerStats {
     let first: StoredMeasurement = raw_points[0u64].clone()
-    let spec: MarkerSpec = match find_marker_by_id(first.marker_id) {
-        .Some(s) => s
-        .None => MarkerSpec {
-            id: first.marker_id.clone(),
-            panel: panel_from_key(first.panel),
-            ..make_custom_spec(first.display_name, first.us_unit)
-        }
+    let (spec, is_custom): (MarkerSpec, bool) = match find_marker_by_id(first.marker_id) {
+        .Some(s) => (s, false)
+        .None => (
+            MarkerSpec {
+                id: first.marker_id.clone(),
+                panel: panel_from_key(first.panel),
+                ..make_custom_spec(first.display_name, first.us_unit)
+            },
+            true,
+        )
     }
-    let is_custom: bool = spec.panel is .Custom
     let points: Vec<SeriesPoint> = []
     let display_vals: Vec<f64> = []
     let us_vals: Vec<f64> = []
@@ -374,12 +389,143 @@ priv fn build_marker_stats(
     }
 }
 
+priv fn cmp_custom_key(
+    a_qual: bool,
+    a_name: str,
+    a_id: str,
+    b_qual: bool,
+    b_name: str,
+    b_id: str,
+) -> Ordering {
+    if a_qual != b_qual {
+        return if !a_qual { .Less } else { .Greater }
+    }
+    let ak: str = normalize_key(a_name)
+    let bk: str = normalize_key(b_name)
+    if ak < bk { return .Less }
+    if ak > bk { return .Greater }
+    if a_id < b_id { return .Less }
+    if a_id > b_id { return .Greater }
+    .Equal
+}
+
+priv fn resolve_ratio_id(query: str) -> Option<str> {
+    if query.starts_with("custom.") {
+        return .None
+    }
+    let k: str = normalize_key(query)
+    if query.contains("%") && (k == "free testosterone" || k == "free t") {
+        return .Some("free_t_pct")
+    }
+    let has_ratio_sep: bool = query.contains("/") || query.contains(":") ||
+        query.contains("\u{2215}") || query.contains("\u{2044}")
+    if has_ratio_sep && (k == "cholesterol hdl" || k == "chol hdl") {
+        return .Some("tc_hdl")
+    }
+    match k {
+        "non hdl" | "non hdl c" | "non hdl cholesterol" | "nonhdl" | "nonhdl c" => .Some("non_hdl")
+        "apob apoa1" | "apo b apo a1" | "apob a1" | "apob apoa1 ratio" => .Some("apob_apoa1")
+        "tg hdl" | "tg hdl mg dl" | "tg hdl mmol l" | "tg hdl ratio" | "trig hdl" | "triglycerides hdl" => .Some("tg_hdl")
+        "tc hdl" | "tc hdl ratio" | "cholesterol hdl ratio" | "chol hdl ratio" | "total cholesterol hdl" => .Some("tc_hdl")
+        "homa ir" | "homair" => .Some("homa_ir")
+        "bun cr" | "bun creatinine" | "bun creatinine mg dl" | "bun creatinine ratio" | "bun cr ratio" => .Some("bun_cr")
+        "ast alt" | "ast alt ratio" | "de ritis" | "de ritis ratio" => .Some("ast_alt")
+        "nlr" | "neutrophil lymphocyte" | "neutrophil lymphocyte ratio" | "neutrophils lymphocytes" => .Some("nlr")
+        "tsat" | "transferrin sat" | "transferrin saturation" | "iron saturation" => .Some("tsat")
+        "free t pct" | "free testosterone pct" | "free testosterone percent" | "percent free testosterone" => .Some("free_t_pct")
+        _ => .None
+    }
+}
+
+priv fn ratio_slot_anchors() -> Vec<(str, str)> {
+    [
+        ("non_hdl", "trig"),
+        ("apob_apoa1", "apoa1"),
+        ("tg_hdl", "apob_apoa1"),
+        ("tc_hdl", "tg_hdl"),
+        ("homa_ir", "insulin"),
+        ("bun_cr", "urea"),
+        ("ast_alt", "ast"),
+        ("nlr", "lymphocytes"),
+        ("tsat", "tibc"),
+        ("free_t_pct", "free_testosterone"),
+    ]
+}
+
+priv fn canonical_slot_ranks() -> Map<str, u64> {
+    let slots: Vec<str> = []
+    for spec in builtin_markers() {
+        slots.push(spec.id.clone())
+    }
+    for (ratio_id, after_id) in ratio_slot_anchors() {
+        let next: Vec<str> = []
+        let inserted: bool = false
+        for s in slots {
+            let is_anchor: bool = s == after_id
+            next.push(s.clone())
+            if is_anchor && !inserted {
+                next.push(ratio_id.clone())
+                inserted = true
+            }
+        }
+        if !inserted {
+            next.push(ratio_id.clone())
+        }
+        slots = next
+    }
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0u64..slots.len() {
+        ranks.insert(slots[i].clone(), i)
+    }
+    ranks
+}
+
+priv fn panel_rows_for_panel(
+    report: AnalysisReport,
+    p: Panel,
+    flagged_only: bool,
+    ranks: Map<str, u64>,
+) -> Vec<PanelRow> {
+    let rows: Vec<PanelRow> = []
+    for m in report.markers {
+        if m.panel == p && (!flagged_only || m.actionable) {
+            rows.push(.Marker(m.clone()))
+        }
+    }
+    for r in report.ratios {
+        if r.panel == p && (!flagged_only || r.actionable) {
+            rows.push(.Ratio(r.clone()))
+        }
+    }
+    rows.sort_by { (a: PanelRow, b: PanelRow) -> Ordering =>
+        let (a_id, a_name, a_qual): (str, str, bool) = match a {
+            .Marker(m) => (m.marker_id.clone(), m.display_name.clone(), m.numeric_count == 0u64)
+            .Ratio(r) => (r.id.clone(), r.name.clone(), false)
+        }
+        let (b_id, b_name, b_qual): (str, str, bool) = match b {
+            .Marker(m) => (m.marker_id.clone(), m.display_name.clone(), m.numeric_count == 0u64)
+            .Ratio(r) => (r.id.clone(), r.name.clone(), false)
+        }
+        match (ranks.lookup(a_id), ranks.lookup(b_id)) {
+            (.Some(ra), .Some(rb)) => ra.cmp(rb)
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => cmp_custom_key(a_qual, a_name, a_id, b_qual, b_name, b_id)
+        }
+    }
+    rows
+}
+
 priv fn push_ratio(
     mut out: Vec<DerivedRatioStats>,
     id: str,
     name: str,
+    panel: Panel,
+    after_marker_id: str,
     unit: str,
     decimals: u64,
+    us_decimals: u64,
+    display_scale: f64,
     ref_low: Option<f64>,
     ref_high: Option<f64>,
     opt_low: Option<f64>,
@@ -390,16 +536,68 @@ priv fn push_ratio(
         return
     }
     let n: u64 = points.len()
+    let vals: Vec<f64> = []
+    for p in points {
+        vals.push(p.value)
+    }
     let latest: f64 = points[n - 1u64].value
+    let latest_date: str = points[n - 1u64].draw_date.clone()
     let prev: Option<f64> = if n >= 2u64 { .Some(points[n - 2u64].value) } else { .None }
     let delta_pct: Option<f64> = match prev {
         .Some(p) => if p.abs() > 0.000001 { .Some(((latest - p) / p) * 100.0) } else { .None }
         .None => .None
     }
-    let (status, actionable): (str, bool) = classify_bounds(latest, ref_low, ref_high, opt_low, opt_high)
+    let (mean_val, sd_opt): (f64, Option<f64>) = mean_and_sd(vals.view_of())
+    let (status, is_out): (str, bool) = classify_bounds(latest, ref_low, ref_high, opt_low, opt_high)
+    let flags: Vec<str> = []
+    let actionable: bool = is_out
+    if is_out {
+        flags.push(status.clone())
+    } else if status == "OPTIMAL" {
+        flags.push("OPTIMAL")
+    }
+
+    let personal_z: Option<f64> = .None
+    if n >= 3u64 {
+        let v0: f64 = vals[n - 3u64]
+        let v1: f64 = vals[n - 2u64]
+        let v2: f64 = vals[n - 1u64]
+        let d0: f64 = if v0.abs() > 0.000000000000001 { v0.abs() } else { 1.0 }
+        let d1: f64 = if v1.abs() > 0.000000000000001 { v1.abs() } else { 1.0 }
+        let step_eps: f64 = 0.01 - 0.000000001
+        let cum_eps: f64 = 0.05 - 0.000000001
+        if ((v1 - v0) / d0) >= step_eps && ((v2 - v1) / d1) >= step_eps && ((v2 - v0) / d0) >= cum_eps {
+            flags.push("RISING_3X")
+            actionable = true
+        } else if ((v0 - v1) / d0) >= step_eps && ((v1 - v2) / d1) >= step_eps && ((v0 - v2) / d0) >= cum_eps {
+            flags.push("FALLING_3X")
+            actionable = true
+        }
+
+        let us_quantum: f64 = match us_decimals {
+            0u64 => 1.0
+            1u64 => 0.1
+            2u64 => 0.01
+            _ => 0.001
+        }
+        let (p_mean, p_sd_opt): (f64, Option<f64>) = mean_and_sd(vals.view_of()[0u64..n - 1u64])
+        let min_sd: f64 = (p_mean.abs() * 0.01).max(us_quantum * display_scale * 0.5).max(0.000001)
+        if p_sd_opt is .Some(p_sd) && (p_sd + 0.000000000001) >= min_sd {
+            let z: f64 = (v2 - p_mean) / p_sd
+            personal_z = .Some(z)
+            let denom: f64 = if p_mean.abs() > 0.000000000000001 { p_mean.abs() } else { 1.0 }
+            if (z.abs() + 0.000000001) >= 2.0 && ((v2 - p_mean).abs() / denom) >= cum_eps {
+                flags.push("Z=${format_signed_z(z)}")
+                actionable = true
+            }
+        }
+    }
+
     out.push(DerivedRatioStats {
         id: id.clone(),
         name: name.clone(),
+        panel,
+        after_marker_id: after_marker_id.clone(),
         unit: unit.clone(),
         decimals,
         ref_low,
@@ -408,9 +606,14 @@ priv fn push_ratio(
         opt_high,
         points,
         latest,
+        latest_date,
         prev,
         delta_pct,
+        mean: .Some(mean_val),
+        sd: sd_opt,
+        personal_z,
         status,
+        flags,
         actionable,
     })
 }
@@ -482,16 +685,16 @@ priv fn compute_derived_ratios(
 
     let is_si: bool = units is .Si
     let out: Vec<DerivedRatioStats> = []
-    push_ratio(mut out, "non_hdl", "Non-HDL-C", if is_si { "mmol/L" } else { "mg/dL" }, if is_si { 2u64 } else { 0u64 }, .None, .Some(if is_si { 130.0 * chol_scale } else { 130.0 }), .None, .Some(if is_si { 100.0 * chol_scale } else { 100.0 }), move non_hdl_pts)
-    push_ratio(mut out, "tg_hdl", if is_si { "TG/HDL (mmol/L)" } else { "TG/HDL (mg/dL)" }, "ratio", 2u64, .None, .Some(if is_si { 2.0 * tg_hdl_si_factor } else { 2.0 }), .None, .Some(if is_si { 1.5 * tg_hdl_si_factor } else { 1.5 }), move tg_hdl_pts)
-    push_ratio(mut out, "tc_hdl", "TC/HDL", "ratio", 2u64, .None, .Some(5.0), .None, .Some(3.5), move tc_hdl_pts)
-    push_ratio(mut out, "apob_apoa1", "ApoB/ApoA1", "ratio", 2u64, .None, .Some(0.80), .None, .Some(0.60), move apob_a1_pts)
-    push_ratio(mut out, "homa_ir", "HOMA-IR", "index", 2u64, .None, .Some(2.5), .None, .Some(1.5), move homa_pts)
-    push_ratio(mut out, "nlr", "Neutrophil/Lymphocyte", "ratio", 2u64, .Some(0.8), .Some(3.5), .Some(1.0), .Some(2.2), move nlr_pts)
-    push_ratio(mut out, "bun_cr", "BUN/Creatinine (mg/dL)", if is_si { "mg/dL ratio" } else { "ratio" }, 1u64, .Some(10.0), .Some(20.0), .Some(10.0), .Some(18.0), move bun_cr_pts)
-    push_ratio(mut out, "ast_alt", "AST/ALT", "ratio", 2u64, .Some(0.6), .Some(1.5), .Some(0.7), .Some(1.3), move ast_alt_pts)
-    push_ratio(mut out, "tsat", "Transferrin Sat.", "%", 1u64, .Some(20.0), .Some(50.0), .Some(25.0), .Some(45.0), move tsat_pts)
-    push_ratio(mut out, "free_t_pct", "Free Testosterone %", "%", 2u64, .Some(1.5), .Some(3.0), .Some(1.8), .Some(2.8), move free_t_pts)
+    push_ratio(mut out, "non_hdl", "Non-HDL-C", .Lipids, "trig", if is_si { "mmol/L" } else { "mg/dL" }, if is_si { 2u64 } else { 0u64 }, 0u64, if is_si { chol_scale } else { 1.0 }, .None, .Some(if is_si { 130.0 * chol_scale } else { 130.0 }), .None, .Some(if is_si { 100.0 * chol_scale } else { 100.0 }), move non_hdl_pts)
+    push_ratio(mut out, "apob_apoa1", "ApoB/ApoA1", .Lipids, "apoa1", "ratio", 2u64, 2u64, 1.0, .None, .Some(0.80), .None, .Some(0.60), move apob_a1_pts)
+    push_ratio(mut out, "tg_hdl", if is_si { "TG/HDL (mmol/L)" } else { "TG/HDL (mg/dL)" }, .Lipids, "apob_apoa1", "ratio", 2u64, 2u64, if is_si { tg_hdl_si_factor } else { 1.0 }, .None, .Some(if is_si { 2.0 * tg_hdl_si_factor } else { 2.0 }), .None, .Some(if is_si { 1.5 * tg_hdl_si_factor } else { 1.5 }), move tg_hdl_pts)
+    push_ratio(mut out, "tc_hdl", "TC/HDL", .Lipids, "tg_hdl", "ratio", 2u64, 2u64, 1.0, .None, .Some(5.0), .None, .Some(3.5), move tc_hdl_pts)
+    push_ratio(mut out, "homa_ir", "HOMA-IR", .Metabolic, "insulin", "index", 2u64, 2u64, 1.0, .None, .Some(2.5), .None, .Some(1.5), move homa_pts)
+    push_ratio(mut out, "bun_cr", "BUN/Creatinine (mg/dL)", .Renal, "urea", if is_si { "mg/dL ratio" } else { "ratio" }, 1u64, 1u64, 1.0, .Some(10.0), .Some(20.0), .Some(10.0), .Some(18.0), move bun_cr_pts)
+    push_ratio(mut out, "ast_alt", "AST/ALT", .Hepatic, "ast", "ratio", 2u64, 2u64, 1.0, .Some(0.6), .Some(1.5), .Some(0.7), .Some(1.3), move ast_alt_pts)
+    push_ratio(mut out, "nlr", "Neutrophil/Lymphocyte", .Cbc, "lymphocytes", "ratio", 2u64, 2u64, 1.0, .Some(0.8), .Some(3.5), .Some(1.0), .Some(2.2), move nlr_pts)
+    push_ratio(mut out, "tsat", "Transferrin Sat.", .Nutrients, "tibc", "%", 1u64, 1u64, 1.0, .Some(20.0), .Some(50.0), .Some(25.0), .Some(45.0), move tsat_pts)
+    push_ratio(mut out, "free_t_pct", "Free Testosterone %", .Hormones, "free_testosterone", "%", 2u64, 2u64, 1.0, .Some(1.5), .Some(3.0), .Some(1.8), .Some(2.8), move free_t_pts)
     out
 }
 
@@ -525,32 +728,40 @@ priv fn analyze_measurements(rows: [StoredMeasurement], units: UnitSystem) -> An
             }
         }
 
-        if r.us_value is .Some(v) {
+        if r.us_value is .Some(v) && r.comparator.is_none() {
             let draw_map: Map<str, f64> = per_draw_us.lookup(r.draw_id) ?? Map.new()
             draw_map.insert(r.marker_id.clone(), v)
             per_draw_us.insert(r.draw_id, draw_map)
         }
     }
 
-    let ordered_ids: Vec<str> = []
+    let markers: Vec<MarkerStats> = []
     let added: Set<str> = Set.new()
     for spec in builtin_markers() {
-        if grouped.contains(spec.id) {
-            ordered_ids.push(spec.id.clone())
+        if grouped.lookup(spec.id) is .Some(pts) && !pts.is_empty() {
+            markers.push(build_marker_stats(move pts, units))
             added.insert(spec.id.clone())
         }
     }
+
+    let custom_markers: Vec<MarkerStats> = []
     for mid in marker_order {
         if !added.contains(mid) {
-            ordered_ids.push(mid.clone())
+            if grouped.lookup(mid) is .Some(pts) && !pts.is_empty() {
+                custom_markers.push(build_marker_stats(move pts, units))
+            }
         }
     }
-
-    let markers: Vec<MarkerStats> = []
-    for mid in ordered_ids {
-        if grouped.lookup(mid) is .Some(pts) && !pts.is_empty() {
-            markers.push(build_marker_stats(move pts, units))
-        }
+    custom_markers.sort_by { (a: MarkerStats, b: MarkerStats) -> Ordering =>
+        let pr: Ordering = panel_rank(a.panel).cmp(panel_rank(b.panel))
+        if !(pr is .Equal) { return pr }
+        cmp_custom_key(
+            a.numeric_count == 0u64, a.display_name, a.marker_id,
+            b.numeric_count == 0u64, b.display_name, b.marker_id,
+        )
+    }
+    for cm in move custom_markers {
+        markers.push(move cm)
     }
 
     AnalysisReport {

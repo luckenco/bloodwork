@@ -63,7 +63,7 @@ Pack & Stats options:
   -u, --units <us|si>          Canonical unit view: 'us' (default: mg/dL, ng/mL, %) or 'si' (mmol/L, nmol/L)
   -n, --last <N>               Include last N draws (default: 5 for pack, all for stats; 0 = all)
       --since <YYYY-MM-DD>     Filter draws on or after date
-  -p, --panel <NAME>           Filter panel (lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)
+  -p, --panel <NAME>           Filter panel (lipids, metabolic, inflammation, renal, electrolytes, hepatic, cbc, nutrients, thyroid, hormones, screening, custom)
       --flagged-only           Only include out-of-range, suboptimal, trending, or personal-outlier rows
       --tsv                    Emit compact TSV instead of Markdown tables (for 'pack')
       --prompt <QUESTION>      Wrap output in <bloodwork_context> tags and append QUESTION for direct LLM piping
@@ -87,7 +87,7 @@ priv fn parse_panel_flag(s: str) -> Panel fails { AppError } {
     if normalize_key(s) == "custom" { return .Custom }
     let p: Panel = panel_from_key(s)
     if p is .Custom {
-        fail AppError { message: "unknown panel '$s' (expected lipids, metabolic, renal, hepatic, inflammation, cbc, nutrients, hormones)" }
+        fail AppError { message: "unknown panel '$s' (expected lipids, metabolic, inflammation, renal, electrolytes, hepatic, cbc, nutrients, thyroid, hormones, screening, custom)" }
     }
     p
 }
@@ -398,26 +398,46 @@ priv fn exec_stats_db(
 ) -> str needs { sql.Db } fails { AppError } {
     if marker_query is .Some(q) {
         init_db()?
-        let target_id: str = match resolve_marker(q) {
-            .Some(spec) => spec.id
-            .None => if q.starts_with("custom.") { q.clone() } else { slugify_custom_id(q) }
+        let all_rows: Vec<StoredMeasurement> = load_measurements(since_date, last_draws)?
+        let ratio_id_opt: Option<str> = resolve_ratio_id(q)
+        if ratio_id_opt is .Some(ratio_id) {
+            let full_report: AnalysisReport = analyze_measurements(all_rows.view_of(), units)
+            for ratio in full_report.ratios {
+                if ratio.id == ratio_id {
+                    if panel_filter is .Some(pf) && ratio.panel != pf {
+                        fail AppError { message: "derived ratio '${ratio.name}' belongs to panel '${panel_key(ratio.panel)}', not '${panel_key(pf)}'" }
+                    }
+                    if flagged_only && !ratio.actionable {
+                        return "${ratio.name} (${ratio.id}): not flagged (${ratio.status}, latest ${format_num(ratio.latest, ratio.decimals)} ${ratio.unit} on ${ratio.latest_date}).\n"
+                    }
+                    return render_single_ratio_detail(ratio, full_report.draws.view_of())
+                }
+            }
+        }
+        let target_id: str = if ratio_id_opt.is_some() {
+            slugify_custom_id(q)
+        } else {
+            match resolve_marker(q) {
+                .Some(spec) => spec.id
+                .None => if q.starts_with("custom.") { q.clone() } else { slugify_custom_id(q) }
+            }
         }
         let rows: Vec<StoredMeasurement> = []
-        for r in load_measurements(since_date, last_draws)? {
+        for r in all_rows {
             if r.marker_id == target_id { rows.push(r.clone()) }
         }
-        if rows.is_empty() {
-            fail AppError { message: "no stored measurements found for '$q' (resolved id: '$target_id')" }
+        if !rows.is_empty() {
+            let m: MarkerStats = analyze_measurements(rows.view_of(), units).markers[0u64].clone()
+            if panel_filter is .Some(pf) && m.panel != pf {
+                fail AppError { message: "biomarker '${m.display_name}' belongs to panel '${panel_key(m.panel)}', not '${panel_key(pf)}'" }
+            }
+            if flagged_only && !m.actionable {
+                let unit_tail: str = if m.unit.is_empty() { "" } else { " ${m.unit}" }
+                return "${m.display_name} (${m.marker_id}): not flagged (${m.range_status}, latest ${format_value_cell(m.latest, m.latest_comparator, m.latest_text, m.decimals)}$unit_tail on ${m.latest_date}).\n"
+            }
+            return render_single_marker_detail(m, rows.view_of())
         }
-        let m: MarkerStats = analyze_measurements(rows.view_of(), units).markers[0u64].clone()
-        if panel_filter is .Some(pf) && m.panel != pf {
-            fail AppError { message: "biomarker '${m.display_name}' belongs to panel '${panel_key(m.panel)}', not '${panel_key(pf)}'" }
-        }
-        if flagged_only && !m.actionable {
-            let unit_tail: str = if m.unit.is_empty() { "" } else { " ${m.unit}" }
-            return "${m.display_name} (${m.marker_id}): not flagged (${m.range_status}, latest ${format_value_cell(m.latest, m.latest_comparator, m.latest_text, m.decimals)}$unit_tail on ${m.latest_date}).\n"
-        }
-        return render_single_marker_detail(m, rows.view_of())
+        fail AppError { message: "no stored measurements found for '$q' (resolved id: '$target_id')" }
     }
 
     exec_pack_db(PackOptions {

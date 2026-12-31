@@ -1265,3 +1265,545 @@ print(json.dumps(out))
         }
     }
 }
+
+priv fn str_pos(hay: str, needle: str) -> u64 {
+    match (try hay.find(needle)).ok() {
+        .Some(idx) => idx
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+test "canonical 11+1 panel hierarchy, exact 67-marker contiguous sequence, CLI panel flags, and zero-migration reclassification" {
+    // 1. Exact 11+1 canonical panel order, keys, and titles
+    let expected_panels: Vec<(Panel, str, str)> = [
+        (.Lipids, "lipids", "Lipids & Lipoproteins"),
+        (.Metabolic, "metabolic", "Metabolic & Glycemic"),
+        (.Inflammation, "inflammation", "Inflammation, Cardiac & Coagulation"),
+        (.Renal, "renal", "Renal Function"),
+        (.Electrolytes, "electrolytes", "Electrolytes & Minerals"),
+        (.Hepatic, "hepatic", "Hepatic (Liver)"),
+        (.Cbc, "cbc", "Complete Blood Count (CBC)"),
+        (.Nutrients, "nutrients", "Iron, Vitamins & Nutrients"),
+        (.Thyroid, "thyroid", "Thyroid Function"),
+        (.Hormones, "hormones", "Hormones & Endocrine"),
+        (.Screening, "screening", "Organ & Oncology Screening"),
+        (.Custom, "custom", "Other / Specialty Biomarkers"),
+    ]
+    let panels: Vec<Panel> = all_panels()
+    assert panels.len() == 12u64
+    for i in 0u64..expected_panels.len() {
+        let (ep, ek, et): (Panel, str, str) = expected_panels[i].clone()
+        assert panels[i] == ep && panel_key(ep) == ek && panel_title(ep) == et
+        assert panel_from_key(ek) == ep
+        assert parse_panel_flag(ek)? == ep
+    }
+
+    // Backward-compatible panel aliases and fail-closed unknown panel
+    let alias_cases: Vec<(str, Panel)> = [
+        ("liver", .Hepatic),
+        ("vitamins", .Nutrients),
+        ("iron", .Nutrients),
+        ("minerals", .Electrolytes),
+        ("oncology", .Screening),
+        ("prostate", .Screening),
+    ]
+    for (alias_k, expected_p) in alias_cases {
+        assert panel_from_key(alias_k) == expected_p
+        assert parse_panel_flag(alias_k)? == expected_p
+    }
+    assert (try parse_panel_flag("not_a_panel")).is_err()
+
+    // 2. Exact 67-marker canonical sequence, strictly contiguous by panel
+    let expected_seq: Vec<(str, Panel)> = [
+        // Lipids (7)
+        ("tc", .Lipids), ("ldl", .Lipids), ("hdl", .Lipids), ("trig", .Lipids),
+        ("apob", .Lipids), ("lp_a", .Lipids), ("apoa1", .Lipids),
+        // Metabolic (4)
+        ("glucose", .Metabolic), ("hba1c", .Metabolic), ("insulin", .Metabolic), ("uric_acid", .Metabolic),
+        // Inflammation (4)
+        ("hscrp", .Inflammation), ("homocysteine", .Inflammation), ("nt_probnp", .Inflammation), ("d_dimer", .Inflammation),
+        // Renal (5)
+        ("creatinine", .Renal), ("cystatin_c", .Renal), ("egfr", .Renal), ("bun", .Renal), ("urea", .Renal),
+        // Electrolytes (6)
+        ("sodium", .Electrolytes), ("potassium", .Electrolytes), ("chloride", .Electrolytes),
+        ("co2", .Electrolytes), ("calcium", .Electrolytes), ("magnesium", .Electrolytes),
+        // Hepatic (7)
+        ("alt", .Hepatic), ("ast", .Hepatic), ("ggt", .Hepatic), ("alp", .Hepatic),
+        ("bilirubin", .Hepatic), ("albumin", .Hepatic), ("total_protein", .Hepatic),
+        // Cbc (11)
+        ("wbc", .Cbc), ("rbc", .Cbc), ("hemoglobin", .Cbc), ("hematocrit", .Cbc),
+        ("mcv", .Cbc), ("mch", .Cbc), ("mchc", .Cbc), ("rdw", .Cbc),
+        ("platelets", .Cbc), ("neutrophils", .Cbc), ("lymphocytes", .Cbc),
+        // Nutrients (7)
+        ("ferritin", .Nutrients), ("iron", .Nutrients), ("tibc", .Nutrients),
+        ("vit_b12", .Nutrients), ("folate", .Nutrients), ("vit_d", .Nutrients), ("omega3_index", .Nutrients),
+        // Thyroid (3)
+        ("tsh", .Thyroid), ("free_t4", .Thyroid), ("free_t3", .Thyroid),
+        // Hormones (12)
+        ("testosterone", .Hormones), ("free_testosterone", .Hormones), ("shbg", .Hormones), ("dht", .Hormones),
+        ("estradiol", .Hormones), ("progesterone", .Hormones), ("lh", .Hormones), ("fsh", .Hormones),
+        ("prolactin", .Hormones), ("dheas", .Hormones), ("cortisol", .Hormones), ("igf1", .Hormones),
+        // Screening (1)
+        ("psa", .Screening),
+    ]
+    let catalog: Vec<MarkerSpec> = builtin_markers()
+    assert catalog.len() == 67u64 && expected_seq.len() == 67u64
+    let max_rank: u64 = 0u64
+    for i in 0u64..catalog.len() {
+        let (eid, ep): (str, Panel) = expected_seq[i].clone()
+        assert catalog[i].id == eid && catalog[i].panel == ep
+        let r: u64 = panel_rank(catalog[i].panel)
+        assert r >= max_rank
+        max_rank = r
+    }
+
+    // 3. Zero-migration compatibility: legacy SQLite rows with pre-split panel strings reclassify dynamically
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = save_draw(NewDraw {
+            draw_date: "2026-02-01",
+            lab_name: "LegacyLab",
+            items: [
+                NewMeasurement { marker_id: "sodium", display_name: "Sodium", panel: "renal", us_value: .Some(140.0), us_unit: "mmol/L" },
+                NewMeasurement { marker_id: "tsh", display_name: "TSH", panel: "hormones", us_value: .Some(1.80), us_unit: "uIU/mL" },
+                NewMeasurement { marker_id: "psa", display_name: "PSA", panel: "hormones", us_value: .Some(0.75), us_unit: "ng/mL" },
+            ],
+        })?
+        let rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
+        assert rep.markers.len() == 3u64
+        assert rep.markers[0u64].marker_id == "sodium" && rep.markers[0u64].panel == .Electrolytes
+        assert rep.markers[1u64].marker_id == "tsh" && rep.markers[1u64].panel == .Thyroid
+        assert rep.markers[2u64].marker_id == "psa" && rep.markers[2u64].panel == .Screening
+
+        let md: str = render_llm_pack(rep, PackOptions { units: .Us, format: .Markdown })
+        assert md.contains("## Electrolytes & Minerals") && md.contains("## Thyroid Function") && md.contains("## Organ & Oncology Screening")
+        assert !md.contains("## Renal Function") && !md.contains("## Hormones & Endocrine")
+    }
+}
+
+test "deterministic marker and custom.* ordering independent of ingest order and --last window" {
+    let draw_early: NewDraw = NewDraw {
+        draw_date: "2025-06-01",
+        lab_name: "LabA",
+        items: [
+            NewMeasurement { marker_id: "custom.zeta_marker", display_name: "Zeta Marker", panel: "custom", us_value: .Some(12.0), us_unit: "ng/mL" },
+            NewMeasurement { marker_id: "custom.alpha_screen", display_name: "Alpha Screen", panel: "custom", text_value: .Some("Negative") },
+            NewMeasurement { marker_id: "psa", display_name: "PSA", panel: "screening", us_value: .Some(0.8), us_unit: "ng/mL" },
+            NewMeasurement { marker_id: "tsh", display_name: "TSH", panel: "thyroid", us_value: .Some(1.5), us_unit: "uIU/mL" },
+            NewMeasurement { marker_id: "tc", display_name: "Total Cholesterol", panel: "lipids", us_value: .Some(180.0), us_unit: "mg/dL" },
+        ],
+    }
+    let draw_late: NewDraw = NewDraw {
+        draw_date: "2026-06-01",
+        lab_name: "LabB",
+        items: [
+            NewMeasurement { marker_id: "custom.omega_screen", display_name: "Omega Screen", panel: "custom", text_value: .Some("Non-Reactive") },
+            NewMeasurement { marker_id: "custom.beta_marker", display_name: "Beta Marker", panel: "custom", us_value: .Some(45.0), us_unit: "ng/mL" },
+            NewMeasurement { marker_id: "custom.alpha_marker", display_name: "Alpha Marker", panel: "custom", us_value: .Some(10.0), us_unit: "ng/mL" },
+            NewMeasurement { marker_id: "custom.alpha_screen", display_name: "Alpha Screen", panel: "custom", text_value: .Some("Negative") },
+            NewMeasurement { marker_id: "custom.zeta_marker", display_name: "Zeta Marker", panel: "custom", us_value: .Some(14.0), us_unit: "ng/mL" },
+            NewMeasurement { marker_id: "glucose", display_name: "Glucose", panel: "metabolic", us_value: .Some(84.0), us_unit: "mg/dL" },
+            NewMeasurement { marker_id: "hdl", display_name: "HDL-C", panel: "lipids", us_value: .Some(60.0), us_unit: "mg/dL" },
+        ],
+    }
+    let draw_late_reversed: NewDraw = NewDraw {
+        items: [
+            draw_late.items[6u64].clone(), draw_late.items[5u64].clone(), draw_late.items[4u64].clone(),
+            draw_late.items[3u64].clone(), draw_late.items[2u64].clone(), draw_late.items[1u64].clone(),
+            draw_late.items[0u64].clone(),
+        ],
+        ..draw_late.clone()
+    }
+
+    let expected_all: Vec<str> = [
+        "tc", "hdl", "glucose", "tsh", "psa",
+        "custom.alpha_marker", "custom.beta_marker", "custom.zeta_marker",
+        "custom.alpha_screen", "custom.omega_screen",
+    ]
+    let expected_last1: Vec<str> = [
+        "hdl", "glucose",
+        "custom.alpha_marker", "custom.beta_marker", "custom.zeta_marker",
+        "custom.alpha_screen", "custom.omega_screen",
+    ]
+
+    let ids_a: Vec<str> = []
+    let ids_a_last1: Vec<str> = []
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = save_draw(draw_early.clone())?
+        let _ = save_draw(draw_late.clone())?
+        for m in analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us).markers {
+            ids_a.push(m.marker_id.clone())
+        }
+        for m in analyze_measurements(load_measurements(.None, .Some(1u64))?.view_of(), .Us).markers {
+            ids_a_last1.push(m.marker_id.clone())
+        }
+    }
+
+    let ids_b: Vec<str> = []
+    let ids_b_last1: Vec<str> = []
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = save_draw(draw_late_reversed)?
+        let _ = save_draw(draw_early)?
+        for m in analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us).markers {
+            ids_b.push(m.marker_id.clone())
+        }
+        let rep_last1: AnalysisReport = analyze_measurements(load_measurements(.None, .Some(1u64))?.view_of(), .Us)
+        for m in rep_last1.markers {
+            ids_b_last1.push(m.marker_id.clone())
+        }
+        let tsv: str = render_llm_pack(rep_last1, PackOptions { units: .Us, format: .Tsv })
+        assert str_pos(tsv, "lipids\tHDL-C") < str_pos(tsv, "metabolic\tGlucose")
+        assert str_pos(tsv, "metabolic\tGlucose") < str_pos(tsv, "custom\tAlpha Marker")
+        assert str_pos(tsv, "custom\tAlpha Marker") < str_pos(tsv, "custom\tBeta Marker")
+        assert str_pos(tsv, "custom\tBeta Marker") < str_pos(tsv, "custom\tZeta Marker")
+        assert str_pos(tsv, "custom\tZeta Marker") < str_pos(tsv, "custom\tAlpha Screen")
+        assert str_pos(tsv, "custom\tAlpha Screen") < str_pos(tsv, "custom\tOmega Screen")
+    }
+
+    assert ids_a == expected_all && ids_b == expected_all
+    assert ids_a_last1 == expected_last1 && ids_b_last1 == expected_last1
+}
+
+test "inline derived clinical ratios: parent panel placement, --panel, --flagged-only, longitudinal stats, and stats <ratio>" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    // 3-draw series spanning all 10 derived ratios with clear longitudinal progression for mean/sd/personal_z
+    let csv_3draw: str = "date,lab,marker,value,unit
+2025-01-10,Quest,Total Cholesterol,170,mg/dL
+2025-01-10,Quest,LDL-C,88,mg/dL
+2025-01-10,Quest,HDL-C,62,mg/dL
+2025-01-10,Quest,Triglycerides,75,mg/dL
+2025-01-10,Quest,ApoB,68,mg/dL
+2025-01-10,Quest,ApoA1,155,mg/dL
+2025-01-10,Quest,Glucose,82,mg/dL
+2025-01-10,Quest,Fasting Insulin,4.5,uIU/mL
+2025-01-10,Quest,Uric Acid,5.0,mg/dL
+2025-01-10,Quest,Creatinine,0.95,mg/dL
+2025-01-10,Quest,BUN,14,mg/dL
+2025-01-10,Quest,Urea (Harnstoff),30,mg/dL
+2025-01-10,Quest,ALT,24,U/L
+2025-01-10,Quest,AST,20,U/L
+2025-01-10,Quest,GGT,18,U/L
+2025-01-10,Quest,Neutrophils (Abs),2.8,10^3/uL
+2025-01-10,Quest,Lymphocytes (Abs),2.0,10^3/uL
+2025-01-10,Quest,Serum Iron,105,ug/dL
+2025-01-10,Quest,TIBC,300,ug/dL
+2025-01-10,Quest,Vitamin B12,650,pg/mL
+2025-01-10,Quest,Total Testosterone,620,ng/dL
+2025-01-10,Quest,Free Testosterone,124,pg/mL
+2025-01-10,Quest,SHBG,34,nmol/L
+2025-07-10,Quest,Total Cholesterol,180,mg/dL
+2025-07-10,Quest,LDL-C,95,mg/dL
+2025-07-10,Quest,HDL-C,60,mg/dL
+2025-07-10,Quest,Triglycerides,90,mg/dL
+2025-07-10,Quest,ApoB,74,mg/dL
+2025-07-10,Quest,ApoA1,150,mg/dL
+2025-07-10,Quest,Glucose,86,mg/dL
+2025-07-10,Quest,Fasting Insulin,5.2,uIU/mL
+2025-07-10,Quest,Uric Acid,5.2,mg/dL
+2025-07-10,Quest,Creatinine,0.98,mg/dL
+2025-07-10,Quest,BUN,15,mg/dL
+2025-07-10,Quest,Urea (Harnstoff),32,mg/dL
+2025-07-10,Quest,ALT,22,U/L
+2025-07-10,Quest,AST,22,U/L
+2025-07-10,Quest,GGT,19,U/L
+2025-07-10,Quest,Neutrophils (Abs),3.2,10^3/uL
+2025-07-10,Quest,Lymphocytes (Abs),1.9,10^3/uL
+2025-07-10,Quest,Serum Iron,112,ug/dL
+2025-07-10,Quest,TIBC,310,ug/dL
+2025-07-10,Quest,Vitamin B12,640,pg/mL
+2025-07-10,Quest,Total Testosterone,600,ng/dL
+2025-07-10,Quest,Free Testosterone,118,pg/mL
+2025-07-10,Quest,SHBG,36,nmol/L
+2026-01-10,Quest,Total Cholesterol,215,mg/dL
+2026-01-10,Quest,LDL-C,122,mg/dL
+2026-01-10,Quest,HDL-C,55,mg/dL
+2026-01-10,Quest,Triglycerides,145,mg/dL
+2026-01-10,Quest,ApoB,96,mg/dL
+2026-01-10,Quest,ApoA1,140,mg/dL
+2026-01-10,Quest,Glucose,96,mg/dL
+2026-01-10,Quest,Fasting Insulin,8.5,uIU/mL
+2026-01-10,Quest,Uric Acid,5.4,mg/dL
+2026-01-10,Quest,Creatinine,0.92,mg/dL
+2026-01-10,Quest,BUN,18,mg/dL
+2026-01-10,Quest,Urea (Harnstoff),38,mg/dL
+2026-01-10,Quest,ALT,20,U/L
+2026-01-10,Quest,AST,26,U/L
+2026-01-10,Quest,GGT,20,U/L
+2026-01-10,Quest,Neutrophils (Abs),4.2,10^3/uL
+2026-01-10,Quest,Lymphocytes (Abs),1.6,10^3/uL
+2026-01-10,Quest,Serum Iron,130,ug/dL
+2026-01-10,Quest,TIBC,315,ug/dL
+2026-01-10,Quest,Vitamin B12,630,pg/mL
+2026-01-10,Quest,Total Testosterone,580,ng/dL
+2026-01-10,Quest,Free Testosterone,105,pg/mL
+2026-01-10,Quest,SHBG,38,nmol/L
+"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let parsed: IngestResult = parse_delimited_with_profiles(
+            std.bytes.of_str(csv_3draw).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of(),
+        )?
+        init_db()?
+        for d in parsed.draws { let _ = save_draw(d)? }
+
+        let rows: Vec<StoredMeasurement> = load_measurements(.None, .None)?
+        let rep_us: AnalysisReport = analyze_measurements(rows.view_of(), .Us)
+        let rep_si: AnalysisReport = analyze_measurements(rows.view_of(), .Si)
+        assert rep_us.ratios.len() == 10u64
+
+        // 1. Parent panel & canonical slot metadata + full longitudinal parity across US and SI
+        let expected_meta: Vec<(str, Panel, str)> = [
+            ("non_hdl", .Lipids, "trig"),
+            ("apob_apoa1", .Lipids, "apoa1"),
+            ("tg_hdl", .Lipids, "apob_apoa1"),
+            ("tc_hdl", .Lipids, "tg_hdl"),
+            ("homa_ir", .Metabolic, "insulin"),
+            ("bun_cr", .Renal, "urea"),
+            ("ast_alt", .Hepatic, "ast"),
+            ("nlr", .Cbc, "lymphocytes"),
+            ("tsat", .Nutrients, "tibc"),
+            ("free_t_pct", .Hormones, "free_testosterone"),
+        ]
+        for (rid, epanel, eafter) in expected_meta {
+            let .Some(ru) = find_ratio_by_id(rep_us.ratios.view_of(), rid) else { assert false; continue }
+            let .Some(rsi) = find_ratio_by_id(rep_si.ratios.view_of(), rid) else { assert false; continue }
+            assert ru.panel == epanel && ru.after_marker_id == eafter
+            assert ru.mean.is_some() && ru.sd.is_some() && ru.personal_z.is_some()
+            assert rsi.mean.is_some() && rsi.sd.is_some() && rsi.personal_z.is_some()
+            if ru.personal_z is .Some(zu) && rsi.personal_z is .Some(zsi) {
+                assert_approx_abs(zu, zsi, 0.001)
+            }
+            assert ru.flags == rsi.flags && ru.status == rsi.status && ru.actionable == rsi.actionable
+        }
+
+        let .Some(non_hdl_r) = find_ratio_by_id(rep_us.ratios.view_of(), "non_hdl") else { assert false; return }
+        assert non_hdl_r.status == "HIGH" && non_hdl_r.flags.contains("RISING_3X")
+        assert non_hdl_r.personal_z is .Some(z_nh) && z_nh > 4.0
+
+        // 2. Markdown renders derived ratios inline inside parent panels (no standalone ratio section)
+        let md_all: str = render_llm_pack(rep_us, PackOptions { units: .Us, format: .Markdown })
+        assert !md_all.contains("## Derived Clinical Ratios")
+        assert str_pos(md_all, "Triglycerides |") < str_pos(md_all, "\u{21b3} Non-HDL-C |")
+        assert str_pos(md_all, "\u{21b3} Non-HDL-C |") < str_pos(md_all, "ApoB |")
+        assert str_pos(md_all, "ApoA1 |") < str_pos(md_all, "\u{21b3} ApoB/ApoA1 |")
+        assert str_pos(md_all, "\u{21b3} ApoB/ApoA1 |") < str_pos(md_all, "\u{21b3} TG/HDL (mg/dL) |")
+        assert str_pos(md_all, "\u{21b3} TG/HDL (mg/dL) |") < str_pos(md_all, "\u{21b3} TC/HDL |")
+        assert str_pos(md_all, "Fasting Insulin |") < str_pos(md_all, "\u{21b3} HOMA-IR |")
+        assert str_pos(md_all, "\u{21b3} HOMA-IR |") < str_pos(md_all, "Uric Acid |")
+        assert str_pos(md_all, "Urea (Harnstoff) |") < str_pos(md_all, "\u{21b3} BUN/Creatinine (mg/dL) |")
+        assert str_pos(md_all, "AST |") < str_pos(md_all, "\u{21b3} AST/ALT |")
+        assert str_pos(md_all, "\u{21b3} AST/ALT |") < str_pos(md_all, "GGT |")
+        assert str_pos(md_all, "Lymphocytes (Abs) |") < str_pos(md_all, "\u{21b3} Neutrophil/Lymphocyte |")
+        assert str_pos(md_all, "TIBC |") < str_pos(md_all, "\u{21b3} Transferrin Sat. |")
+        assert str_pos(md_all, "\u{21b3} Transferrin Sat. |") < str_pos(md_all, "Vitamin B12 |")
+        assert str_pos(md_all, "Free Testosterone |") < str_pos(md_all, "\u{21b3} Free Testosterone % |")
+        assert str_pos(md_all, "\u{21b3} Free Testosterone % |") < str_pos(md_all, "SHBG |")
+
+        // 3. --panel lipids includes lipid ratios inline in both Markdown & TSV and surfaces them in Key Signals
+        let md_lipids: str = render_llm_pack(rep_us, PackOptions { units: .Us, format: .Markdown, panel_filter: .Some(.Lipids) })
+        assert md_lipids.contains("- **Non-HDL-C**:") && md_lipids.contains("\u{21b3} Non-HDL-C")
+        assert md_lipids.contains("\u{21b3} ApoB/ApoA1") && md_lipids.contains("\u{21b3} TG/HDL (mg/dL)") && md_lipids.contains("\u{21b3} TC/HDL")
+        assert !md_lipids.contains("HOMA-IR") && !md_lipids.contains("AST/ALT")
+
+        let tsv_lipids: str = render_llm_pack(rep_us, PackOptions { units: .Us, format: .Tsv, panel_filter: .Some(.Lipids) })
+        assert tsv_lipids.contains("lipids\t\u{21b3} Non-HDL-C\t") && tsv_lipids.contains("lipids\t\u{21b3} TC/HDL\t")
+        assert !tsv_lipids.contains("HOMA-IR") && !tsv_lipids.contains("\nratio\t")
+        assert str_pos(tsv_lipids, "lipids\tTriglycerides\t") < str_pos(tsv_lipids, "lipids\t\u{21b3} Non-HDL-C\t")
+        assert str_pos(tsv_lipids, "lipids\t\u{21b3} Non-HDL-C\t") < str_pos(tsv_lipids, "lipids\tApoB\t")
+
+        // 4. `bloodwork stats <ratio>` renders trajectory with Mean±SD and Personal Z
+        let ratio_detail: str = exec_stats_db(.Us, .None, .None, .Some(.Lipids), false, .Some("non_hdl"))?
+        assert ratio_detail.contains("Non-HDL-C (non_hdl, derived ratio)") && ratio_detail.contains("Personal Z: +")
+    }
+
+    // 5. --flagged-only still renders parent panel when ONLY a derived ratio is actionable
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = save_draw(NewDraw {
+            draw_date: "2026-03-01",
+            lab_name: "Quest",
+            items: [
+                NewMeasurement { marker_id: "tc", display_name: "Total Cholesterol", panel: "lipids", us_value: .Some(175.0), us_unit: "mg/dL" },
+                NewMeasurement { marker_id: "hdl", display_name: "HDL-C", panel: "lipids", us_value: .Some(55.0), us_unit: "mg/dL" },
+            ],
+        })?
+        let rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
+        let md_flagged: str = render_llm_pack(rep, PackOptions { units: .Us, format: .Markdown, flagged_only: true })
+        assert md_flagged.contains("## Lipids & Lipoproteins") && md_flagged.contains("\u{21b3} Non-HDL-C")
+        assert !md_flagged.contains("\nTotal Cholesterol |") && !md_flagged.contains("\nHDL-C |")
+    }
+}
+
+test "ingest --dry-run preview emits canonical panel + marker sorted order" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    let scrambled_csv: str = "date,lab,marker,value,unit
+2026-04-01,Quest,PSA,0.85,ng/mL
+2026-04-01,Quest,Hepatitis C Ab,Non-Reactive,
+2026-04-01,Quest,TSH,1.65,uIU/mL
+2026-04-01,Quest,Sodium,140,mmol/L
+2026-04-01,Quest,Zeta Custom,25.0,ng/mL
+2026-04-01,Quest,Alpha Custom,10.0,ng/mL
+2026-04-01,Quest,Glucose,86,mg/dL
+2026-04-01,Quest,ApoB,74,mg/dL
+2026-04-01,Quest,Total Cholesterol,180,mg/dL
+2026-04-01,Quest,Alpha Screen,Negative,
+"
+    let parsed: IngestResult = parse_delimited_with_profiles(
+        std.bytes.of_str(scrambled_csv).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of(),
+    )?
+    let preview: str = render_dry_run_preview(parsed)
+    assert str_pos(preview, "tc ") < str_pos(preview, "apob ")
+    assert str_pos(preview, "apob ") < str_pos(preview, "glucose ")
+    assert str_pos(preview, "glucose ") < str_pos(preview, "sodium ")
+    assert str_pos(preview, "sodium ") < str_pos(preview, "tsh ")
+    assert str_pos(preview, "tsh ") < str_pos(preview, "psa ")
+    assert str_pos(preview, "psa ") < str_pos(preview, "custom.alpha_custom")
+    assert str_pos(preview, "custom.alpha_custom") < str_pos(preview, "custom.zeta_custom")
+    assert str_pos(preview, "custom.zeta_custom") < str_pos(preview, "custom.alpha_screen")
+    assert str_pos(preview, "custom.alpha_screen") < str_pos(preview, "custom.hepatitis_c_ab")
+}
+
+test "Stage 1 review regressions: ratio stats lookup/aliases, censored ratio inputs, legacy custom unit conversion, Quest/SYNLAB aliases & reaktiv" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+
+    // 1. Ratio lookup precedence: apob_apoa1 never shadowed by ApoB; derived tg_hdl never shadowed by custom.tg_hdl;
+    //    explicit custom.tg_hdl still resolves; natural & cross-unit ratio names resolve in both US and SI.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let csv_ratio_lookup: str = "date,lab,marker,value,unit
+2026-01-10,Quest,ApoB,80,mg/dL
+2026-01-10,Quest,ApoA1,160,mg/dL
+2026-01-10,Quest,Triglycerides,120,mg/dL
+2026-01-10,Quest,HDL-C,60,mg/dL
+2026-01-10,Quest,TG/HDL,2.0,ratio
+2026-01-10,Quest,BUN,15,mg/dL
+2026-01-10,Quest,Creatinine,1.00,mg/dL
+2026-06-10,Quest,ApoB,72,mg/dL
+2026-06-10,Quest,ApoA1,160,mg/dL
+2026-06-10,Quest,Triglycerides,90,mg/dL
+2026-06-10,Quest,HDL-C,60,mg/dL
+2026-06-10,Quest,BUN,14,mg/dL
+2026-06-10,Quest,Creatinine,1.00,mg/dL
+"
+        let parsed: IngestResult = parse_delimited_with_profiles(
+            std.bytes.of_str(csv_ratio_lookup).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of(),
+        )?
+        init_db()?
+        for d in parsed.draws { let _ = save_draw(d)? }
+
+        // apob_apoa1 resolves to derived ratio, not ApoB
+        let apob_ratio_out: str = exec_stats_db(.Us, .None, .None, .None, false, .Some("apob_apoa1"))?
+        assert apob_ratio_out.contains("ApoB/ApoA1 (apob_apoa1, derived ratio)")
+
+        // tg_hdl & "TG/HDL" resolve to derived ratio (SI + Lipids) even when custom.tg_hdl is stored
+        let tgh_si: str = exec_stats_db(.Si, .None, .None, .Some(.Lipids), false, .Some("tg_hdl"))?
+        assert tgh_si.contains("TG/HDL (mmol/L) (tg_hdl, derived ratio)") && tgh_si.contains("Summary (2 draws)")
+        let tgh_cross: str = exec_stats_db(.Si, .None, .None, .Some(.Lipids), false, .Some("TG/HDL (mg/dL)"))?
+        assert tgh_cross.contains("TG/HDL (mmol/L) (tg_hdl, derived ratio)")
+
+        // Explicit custom.tg_hdl still resolves to the stored custom row
+        let custom_tgh: str = exec_stats_db(.Us, .None, .None, .Some(.Custom), false, .Some("custom.tg_hdl"))?
+        assert custom_tgh.contains("(custom.tg_hdl)") && custom_tgh.contains("Summary (1 draws)")
+
+        // Natural name "BUN/Creatinine" resolves cleanly
+        let bun_cr_out: str = exec_stats_db(.Us, .None, .None, .Some(.Renal), false, .Some("BUN/Creatinine"))?
+        assert bun_cr_out.contains("BUN/Creatinine (mg/dL) (bun_cr, derived ratio)")
+
+        // "Cholesterol, HDL" resolves to built-in HDL-C (never hijacked by tc_hdl), while "Cholesterol/HDL" resolves to tc_hdl
+        let hdl_out: str = exec_stats_db(.Us, .None, .None, .Some(.Lipids), false, .Some("Cholesterol, HDL"))?
+        assert hdl_out.contains("HDL-C (hdl)")
+        assert resolve_ratio_id("Cholesterol/HDL") == .Some("tc_hdl")
+        assert resolve_ratio_id("Cholesterol:HDL") == .Some("tc_hdl")
+        assert resolve_ratio_id("Cholesterol, HDL").is_none()
+
+        // Invariant: resolve_ratio_id NEVER collides with any built-in marker's id, name, or aliases
+        for spec in builtin_markers() {
+            assert resolve_ratio_id(spec.id).is_none()
+            assert resolve_ratio_id(spec.name).is_none()
+            for alias in spec.aliases {
+                assert resolve_ratio_id(alias).is_none()
+            }
+        }
+
+        // resolve_marker never mis-resolves space-separated "ApoB ApoA1" as ApoB
+        assert resolve_marker("ApoB ApoA1").is_none()
+    }
+
+    // 2. Censored comparator inputs (<2 uIU/mL Insulin) are excluded from derived ratios (HOMA-IR)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let csv_censored: str = "date,lab,marker,value,unit
+2026-01-10,Quest,Glucose,90,mg/dL
+2026-01-10,Quest,Fasting Insulin,4.5,uIU/mL
+2026-06-10,Quest,Glucose,90,mg/dL
+2026-06-10,Quest,Fasting Insulin,<2,uIU/mL
+"
+        let parsed: IngestResult = parse_delimited_with_profiles(
+            std.bytes.of_str(csv_censored).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of(),
+        )?
+        init_db()?
+        for d in parsed.draws { let _ = save_draw(d)? }
+        let rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
+        let .Some(homa) = find_ratio_by_id(rep.ratios.view_of(), "homa_ir") else { assert false; return }
+        assert homa.points.len() == 1u64 && homa.latest_date == "2026-01-10" && homa.sd.is_none()
+    }
+
+    // 3. Legacy custom.* markers with a non-custom panel in SQLite still run convert_custom_compatible
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = save_draw(NewDraw {
+            draw_date: "2026-01-10",
+            lab_name: "LabA",
+            items: [NewMeasurement { marker_id: "custom.zinc", display_name: "Zinc", panel: "vitamins", us_value: .Some(80.0), us_unit: "ug/dL", raw_value: .Some(80.0), raw_unit: "ug/dL" }],
+        })?
+        let _ = save_draw(NewDraw {
+            draw_date: "2026-06-10",
+            lab_name: "LabB",
+            items: [NewMeasurement { marker_id: "custom.zinc", display_name: "Zinc", panel: "vitamins", us_value: .Some(0.8), us_unit: "mg/L", raw_value: .Some(0.8), raw_unit: "mg/L" }],
+        })?
+        let rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
+        let .Some(zn) = find_marker_by_id_in(rep.markers.view_of(), "custom.zinc") else { assert false; return }
+        assert zn.panel == .Nutrients
+        assert zn.latest is .Some(lat) && (lat - 80.0).abs() < 0.01
+        assert zn.delta_pct is .Some(dp) && dp.abs() < 0.01
+    }
+
+    // 4. Quest US aliases (Absolute Neutrophils, Absolute Lymphocytes, PSA, TOTAL) & SYNLAB DE "Reaktiv"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let csv_quest: str = "date,lab,marker,value,unit
+2026-03-01,Quest,Absolute Neutrophils,3600,cells/uL
+2026-03-01,Quest,Absolute Lymphocytes,1800,cells/uL
+2026-03-01,Quest,\"PSA, TOTAL\",0.85,ng/mL
+2026-03-01,SYNLAB,Anti-HCV,Reaktiv,
+"
+        let parsed: IngestResult = parse_delimited_with_profiles(
+            std.bytes.of_str(csv_quest).view_of(), false, IngestOptions { format: .Csv }, profiles.view_of(),
+        )?
+        init_db()?
+        for d in parsed.draws { let _ = save_draw(d)? }
+        let rep: AnalysisReport = analyze_measurements(load_measurements(.None, .None)?.view_of(), .Us)
+        assert find_marker_by_id_in(rep.markers.view_of(), "neutrophils") is .Some(n) && (n.latest ?? 0.0) > 3.5
+        assert find_marker_by_id_in(rep.markers.view_of(), "lymphocytes") is .Some(l) && (l.latest ?? 0.0) > 1.7
+        assert find_marker_by_id_in(rep.markers.view_of(), "psa") is .Some(p) && p.panel == .Screening
+        assert find_ratio_by_id(rep.ratios.view_of(), "nlr") is .Some(nlr) && (nlr.latest - 2.0).abs() < 0.01
+        assert resolve_marker("PSA Total (cobas pure)") is .Some(psa_c) && psa_c.id == "psa" && psa_c.panel == .Screening
+        assert resolve_marker("Free PSA").is_none()
+
+        // 5. Trailing PDF footnote superscripts on units (nmol/l¹, pmol/l², 10⁹/L¹) strip cleanly without breaking m²/mm³/L⁻¹
+        assert normalize_unit("nmol/l\u{00b9}") == "nmol/l"
+        assert normalize_unit("pmol/l\u{00b2}") == "pmol/l"
+        assert normalize_unit("mg/dl\u{00b3}") == "mg/dl"
+        assert normalize_unit("10\u{2079}/L\u{00b9}") == "10^9/l"
+        assert normalize_unit("mL/min/1.73m\u{00b2}") == "ml/min/1.73m2"
+        assert normalize_unit("10\u{00b3}/mm\u{00b3}") == "10^3/ul"
+        assert normalize_unit("mmol\u{00b7}L\u{207b}\u{00b9}") == "mmol/l"
+        assert_approx_abs(convert_marker_pair("testosterone", 26.2, "nmol/l\u{00b9}")?.us_value, 755.7, 0.5)
+
+        let .Some(hcv) = find_marker_by_id_in(rep.markers.view_of(), "custom.anti_hcv") else { assert false; return }
+        assert hcv.range_status == "ABNORMAL" && hcv.actionable
+        let md_flagged: str = render_llm_pack(rep, PackOptions { units: .Us, format: .Markdown, panel_filter: .Some(.Custom), flagged_only: true })
+        assert md_flagged.contains("Anti-HCV") && md_flagged.contains("ABNORMAL")
+    }
+}
