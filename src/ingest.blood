@@ -96,7 +96,24 @@ priv fn parse_delimited_with_profiles(data: [u8], is_tsv: bool, opts: IngestOpti
     normalize_report(parse_delimited_report(data, is_tsv, opts, profile)?, profile, opts)?
 }
 
+priv fn is_document_ir_json(trimmed: str) -> bool {
+    trimmed.starts_with("{") &&
+        !json_object_has_field(trimmed, "draws") &&
+        json_object_has_field(trimmed, "pages") &&
+        json_object_has_field(trimmed, "plain_text")
+}
+
 priv fn parse_json_with_profiles(text: str, opts: IngestOptions, profiles: [VendorProfile]) -> IngestResult fails { AppError } {
+    let trimmed: str = text.trim()
+    if is_document_ir_json(trimmed) {
+        let doc: DocumentIr = try {
+            std.json.decode<DocumentIr>(trimmed)?
+        } catch {
+            e => fail AppError { message: "DocumentIr JSON decode error: ${std.text.show(e)}" }
+        }
+        let profile: VendorProfile = select_profile(profiles, opts.profile_id, doc.plain_text, opts.default_lab)?
+        return normalize_report(parse_text_document_report(doc, profile, opts)?, profile, opts)?
+    }
     let profile: VendorProfile = select_profile(profiles, opts.profile_id, text, opts.default_lab)?
     normalize_report(decode_raw_report(text, "json")?, profile, opts)?
 }
@@ -105,6 +122,171 @@ priv fn parse_text_with_profiles(text: str, opts: IngestOptions, profiles: [Vend
     let profile: VendorProfile = select_profile(profiles, opts.profile_id, text, opts.default_lab)?
     let doc: DocumentIr = build_text_document_ir(TextDocMeta { source_path: opts.source_file.clone(), media_type: "text/plain", extractor: "text" }, text)
     normalize_report(parse_text_document_report(doc, profile, opts)?, profile, opts)?
+}
+
+priv fn should_retry_pdf_error(message: str) -> bool {
+    message.contains("no recognizable biomarkers") ||
+        message.contains("could not detect collection date") ||
+        message.contains("outside physiological sanity bounds") ||
+        message.contains("unsupported unit") ||
+        message.contains("conflicting units") ||
+        message.contains("no biomarker measurements found") ||
+        message.contains("cumulative report: no numeric")
+}
+
+priv fn line_has_alpha_and_digit(s: str) -> bool {
+    let has_alpha: bool = false
+    let has_digit: bool = false
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if std.text.is_ascii_alpha(b) { has_alpha = true }
+        else if std.text.is_ascii_digit(b) { has_digit = true }
+        if has_alpha && has_digit { return true }
+    }
+    false
+}
+
+priv fn count_candidate_result_lines(plain_text: str) -> u64 {
+    let count: u64 = 0u64
+    for raw_line in plain_text.lines() {
+        let t: str = raw_line.trim()
+        if t.is_empty() || t.starts_with("#") || is_rule_line(t) || !line_has_alpha_and_digit(t) {
+            continue
+        }
+        let low: str = " ${normalize_key(t)} "
+        if has_any(low, [
+            " dob ", " birth ", " geburt", " geb ", " entnahme", " abnahme", " eingang", " ausgang",
+            " collection date ", " date collected ", " report date ", " specimen ", " auftrag",
+            " befund", " patient ", " telefon", " tel ", " fax ", " seite ", " page ",
+            " clia ", " npi ", " mvz ", " gmbh ", " reference range ", " referenzbereich ",
+        ]) {
+            continue
+        }
+        if t.contains("/") || t.contains("%") || split_columns(t).len() >= 2u64 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pdf_ingest_quality_metrics(res: IngestResult, profile: VendorProfile) -> (u64, u64, u64, u64, u64) {
+    let rewrites: Vec<(str, str)> = str_map_pairs(profile.unit_rewrites)
+    let rw: [(str, str)] = rewrites.view_of()
+    let total_items: u64 = 0u64
+    let canonical_items: u64 = 0u64
+    let unknown_unit_items: u64 = 0u64
+    for d in res.draws {
+        for it in d.items {
+            total_items += 1u64
+            if !it.marker_id.starts_with("custom.") {
+                canonical_items += 1u64
+            }
+            let u: str = it.raw_unit.trim()
+            if !u.is_empty() && !is_known_unit_token_with(rw, u) {
+                unknown_unit_items += 1u64
+            }
+        }
+    }
+    let suspect_warns: u64 = 0u64
+    let soft_warns: u64 = 0u64
+    for w in res.warnings {
+        if w.starts_with("SUSPECT:") {
+            suspect_warns += 1u64
+        } else if w.starts_with("FLAG_MISMATCH:") || w.starts_with("INVALID_REF_RANGE:") {
+            soft_warns += 1u64
+        }
+    }
+    (total_items, canonical_items, unknown_unit_items, suspect_warns, soft_warns)
+}
+
+priv fn pdf_ingest_quality_score(res: IngestResult, profile: VendorProfile) -> i64 {
+    let (total_items, canonical_items, unknown_unit_items, suspect_warns, soft_warns): (u64, u64, u64, u64, u64) =
+        pdf_ingest_quality_metrics(res, profile)
+    let custom_items: u64 = total_items - canonical_items
+    let clean_custom: u64 = if custom_items > unknown_unit_items { custom_items - unknown_unit_items } else { 0u64 }
+    (canonical_items.to_i64() * 10i64) +
+        (clean_custom.to_i64() * 3i64) -
+        (unknown_unit_items.to_i64() * 5i64) -
+        (suspect_warns.to_i64() * 12i64) -
+        (soft_warns.to_i64() * 6i64)
+}
+
+/// Returns true when a non-OCR PDF extraction succeeded but shows signs of a severely corrupted
+/// embedded OCR layer (warnings, replacement glyphs, unknown/garbled units, or suspiciously low
+/// biomarker yield relative to candidate result lines), warranting a Vision OCR retry.
+priv fn is_suspect_pdf_parse(doc: DocumentIr, res: IngestResult, profile: VendorProfile) -> bool {
+    let (total_items, canonical_items, unknown_unit_items, suspect_warns, soft_warns): (u64, u64, u64, u64, u64) =
+        pdf_ingest_quality_metrics(res, profile)
+    if suspect_warns > 0u64 || soft_warns > 0u64 || doc.plain_text.contains("\u{fffd}") {
+        return true
+    }
+    if canonical_items == 0u64 {
+        return true
+    }
+    if unknown_unit_items >= 2u64 || (unknown_unit_items >= 1u64 && unknown_unit_items * 3u64 >= total_items) {
+        return true
+    }
+    let cand_lines: u64 = count_candidate_result_lines(doc.plain_text)
+    cand_lines >= 6u64 && (total_items * 3u64 < cand_lines || canonical_items * 4u64 < cand_lines)
+}
+
+priv service PdfTextAcquirer {
+    fn acquire(src: TextSource, path: str, raw: [u8], ocr_langs: str) -> Option<DocumentIr>
+}
+
+priv layer LivePdfTextAcquirer: PdfTextAcquirer needs { MacPdfOcr, std.sys.Env, std.sys.Process } {
+    fn acquire(src: TextSource, path: str, raw: [u8], ocr_langs: str) -> Option<DocumentIr> {
+        try_text_source(src, path, raw, ocr_langs)
+    }
+}
+
+priv fn ingest_pdf_with_acquirer(
+    path: str,
+    raw: [u8],
+    opts: IngestOptions,
+    profiles: [VendorProfile],
+) -> IngestResult needs { PdfTextAcquirer } fails { AppError } {
+    let ocr_langs: str = resolve_ocr_langs_for_opts(opts, profiles)
+    let last_err: str = ""
+    let tried_any: bool = false
+    let best_res: Option<IngestResult> = .None
+    let best_score: i64 = -1000000i64
+    let skip_embedded: bool = false
+    for src in pdf_source_order(false) {
+        if skip_embedded && !(src is .MacVisionOcr) { continue }
+        let .Some(doc) = PdfTextAcquirer.acquire(src, path, raw, ocr_langs) else { continue }
+        tried_any = true
+        let profile: VendorProfile = select_profile(profiles, opts.profile_id, doc.plain_text, opts.default_lab)?
+        match try {
+            let report: RawReport = parse_text_document_report(doc, profile, opts)?
+            normalize_report(report, profile, opts)?
+        } {
+            .Ok(res) => {
+                if !(src is .MacVisionOcr) && !is_suspect_pdf_parse(doc, res, profile) {
+                    return res
+                }
+                let score: i64 = pdf_ingest_quality_score(res, profile)
+                if best_res.is_none() || score > best_score {
+                    best_res = .Some(res)
+                    best_score = score
+                }
+                if !(src is .MacVisionOcr) {
+                    skip_embedded = true
+                }
+            }
+            .Err(AppError { message }) => {
+                if !should_retry_pdf_error(message) { fail AppError { message } }
+                last_err = message
+            }
+        }
+    }
+    if best_res is .Some(res) {
+        return res
+    }
+    if !tried_any {
+        fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
+    }
+    fail AppError { message: last_err }
 }
 
 /// Capability-pure core ingestion entry point (no filesystem profile discovery required).
@@ -119,38 +301,16 @@ priv fn ingest_bytes_with_profiles(
     match fmt {
         .Csv | .Tsv => parse_delimited_with_profiles(raw, fmt is .Tsv, opts, profiles)?
         .Json => {
-            let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail AppError { message: "JSON input is not valid UTF-8" } }
+            let start: u64 = if raw.len() >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+            let text: str = try { std.text.from_utf8_slice(raw[start..raw.len()])? } catch { std.Malformed { .. } => fail AppError { message: "JSON input is not valid UTF-8" } }
             parse_json_with_profiles(text, opts, profiles)?
         }
         .Text => {
             let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail AppError { message: "text input is not valid UTF-8" } }
             parse_text_with_profiles(text, opts, profiles)?
         }
-        .Pdf => {
-            let ocr_langs: str = resolve_ocr_langs_for_opts(opts, profiles)
-            let last_err: str = ""
-            let tried_any: bool = false
-            for src in pdf_source_order(false) {
-                let .Some(doc) = try_text_source(src, path, raw, ocr_langs) else { continue }
-                tried_any = true
-                let profile: VendorProfile = select_profile(profiles, opts.profile_id, doc.plain_text, opts.default_lab)?
-                match try {
-                    let report: RawReport = parse_text_document_report(doc, profile, opts)?
-                    normalize_report(report, profile, opts)?
-                } {
-                    .Ok(res) => return res
-                    .Err(AppError { message }) => {
-                        let can_retry: bool = message.contains("no recognizable biomarkers") ||
-                            message.contains("could not detect collection date")
-                        if !can_retry { fail AppError { message } }
-                        last_err = message
-                    }
-                }
-            }
-            if !tried_any {
-                fail AppError { message: "unable to extract text from PDF '$path': install darkline-cli or poppler, or set BLOODWORK_PDF_CMD" }
-            }
-            fail AppError { message: last_err }
+        .Pdf => provide { LivePdfTextAcquirer } {
+            ingest_pdf_with_acquirer(path, raw, opts, profiles)?
         }
         .Auto => fail AppError { message: "internal format detection error" }
     }

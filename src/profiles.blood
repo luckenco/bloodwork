@@ -334,3 +334,9 @@ priv fn render_profiles_list(profiles: [VendorProfile]) -> str {
     }
     out
 }
+
+priv fn render_profiles_json(profiles: [VendorProfile]) -> str {
+    let items: Vec<VendorProfile> = []
+    for p in profiles { items.push(p.clone()) }
+    "${std.json.encode(items)}\n"
+}

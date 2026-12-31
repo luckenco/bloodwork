@@ -404,6 +404,15 @@ priv fn render_markers_catalog(panel_filter: Option<Panel>) -> str {
     out
 }
 
+priv fn render_markers_json(panel_filter: Option<Panel>) -> str {
+    let filtered: Vec<MarkerSpec> = []
+    for s in move builtin_markers() {
+        if panel_filter is .Some(pf) && s.panel != pf { continue }
+        filtered.push(s)
+    }
+    "${std.json.encode(filtered)}\n"
+}
+
 priv fn render_dry_run_preview(res: IngestResult) -> str {
     let builtin_ranks: Map<str, u64> = Map.new()
     let builtin_panels: Map<str, Panel> = Map.new()

@@ -1807,3 +1807,229 @@ test "Stage 1 review regressions: ratio stats lookup/aliases, censored ratio inp
         assert md_flagged.contains("Anti-HCV") && md_flagged.contains("ABNORMAL")
     }
 }
+
+test "DocumentIr JSON replay preserves extractor and profile selection without breaking Canonical IR JSON" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+
+    // 1. Single-draw DocumentIr JSON (emitted by `bloodwork inspect` / sanitize) replays via .Auto and .Json
+    let synlab_text: str = "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nUntersuchung\tErgebnis\tEinheit\tReferenzbereich\nGlukose\t5,4\tmmol/L\t3,9 - 5,5\nKreatinin\t84\t\u{00b5}mol/L\t62 - 106\nFerritin\t42,5\tng/mL\t30 - 400\n"
+    let doc_ir: DocumentIr = DocumentIr {
+        source_path: "fixture.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-vision-ocr",
+        plain_text: synlab_text,
+        pages: [DocPage {
+            page_num: 1u64,
+            width: 612.0,
+            height: 792.0,
+            blocks: [TextBlock { x: 0.05, y: 0.10, w: 0.40, h: 0.02, text: "SYNLAB Laborbericht", confidence: 0.99 }],
+        }],
+    }
+    let doc_ir_json: str = std.json.encode(doc_ir)
+
+    provide { MacPdfOcr, std.sys.Env.Test, std.sys.Process.Test } {
+        let replayed: IngestResult = ingest_bytes_with_profiles(
+            "sanitized_synlab.json",
+            std.bytes.of_str(doc_ir_json).view_of(),
+            IngestOptions { source_file: "sanitized_synlab.json" },
+            profiles.view_of(),
+        )?
+        assert replayed.extractor_used == "macos-vision-ocr"
+        assert replayed.draws.len() == 1u64
+        let d: NewDraw = replayed.draws[0u64].clone()
+        assert d.draw_date == "2026-02-14" && d.lab_name == "SYNLAB" && d.source_file == "sanitized_synlab.json"
+        assert d.items.len() == 3u64
+        assert_us_approx(d.items[0u64].us_value, 97.30, 0.2)
+        assert_us_approx(d.items[1u64].us_value, 0.95, 0.02)
+        assert_us_approx(d.items[2u64].us_value, 42.5, 0.1)
+    }
+
+    // 2. Cumulative multi-date DocumentIr JSON replay splits into separate draws
+    let cum_doc: DocumentIr = DocumentIr {
+        source_path: "cum_fixture.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "Test              2026-01-10    2026-03-20    Units    Ref Range\nGlucose           94            102           mg/dL    65-99\nTSH               2.10          1.75          mIU/L    0.40-4.50\n",
+        pages: [],
+    }
+    let cum_res: IngestResult = parse_json_with_profiles(std.json.encode(cum_doc), IngestOptions {}, profiles.view_of())?
+    assert cum_res.extractor_used == "macos-pdfkit:cumulative" && cum_res.draws.len() == 2u64
+
+    // 3. Canonical IR JSON (RawReport, [RawDraw], single RawDraw) remains 100% unchanged
+    let raw_report_json: str = r#"{"extractor":"custom-pipe","draws":[{"date":"2026-04-01","lab":"Quest","measurements":[{"name":"Glucose","value":91,"unit":"mg/dL"}]}]}"#
+    let rr_res: IngestResult = parse_json_with_profiles(raw_report_json, IngestOptions {}, profiles.view_of())?
+    assert rr_res.extractor_used == "custom-pipe" && rr_res.draws.len() == 1u64
+    assert_us_approx(rr_res.draws[0u64].items[0u64].us_value, 91.0, 0.01)
+
+    let draw_arr_json: str = r#"[{"date":"2026-04-02","lab":"Quest","measurements":[{"name":"ApoB","value":72,"unit":"mg/dL"}]}]"#
+    let da_res: IngestResult = parse_json_with_profiles(draw_arr_json, IngestOptions {}, profiles.view_of())?
+    assert da_res.extractor_used == "json" && da_res.draws[0u64].draw_date == "2026-04-02"
+
+    let single_draw_json: str = r#"{"date":"2026-04-03","lab":"Quest","measurements":[{"name":"TSH","value":1.65,"unit":"mIU/L"}]}"#
+    let sd_res: IngestResult = parse_json_with_profiles(single_draw_json, IngestOptions {}, profiles.view_of())?
+    assert sd_res.extractor_used == "json" && sd_res.draws[0u64].draw_date == "2026-04-03"
+}
+
+test "catalog JSON export: bloodwork markers --json and bloodwork profiles list --json" {
+    // 1. CLI flag parsing for markers and profiles
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["markers"])? == .Markers { panel_filter: .None, as_json: false }
+        assert parse_cli(["markers", "--json"])? == .Markers { panel_filter: .None, as_json: true }
+        assert parse_cli(["markers", "--panel", "lipids", "--json"])? == .Markers { panel_filter: .Some(.Lipids), as_json: true }
+        assert parse_cli(["profiles"])? == .Profiles { validate_path: .None, as_json: false }
+        assert parse_cli(["profiles", "--json"])? == .Profiles { validate_path: .None, as_json: true }
+        assert parse_cli(["profiles", "list"])? == .Profiles { validate_path: .None, as_json: false }
+        assert parse_cli(["profiles", "list", "--json"])? == .Profiles { validate_path: .None, as_json: true }
+        assert parse_cli(["profiles", "validate", "custom.json"])? == .Profiles { validate_path: .Some("custom.json"), as_json: false }
+        assert (try parse_cli(["markers", "--bogus"])).is_err()
+        assert (try parse_cli(["profiles", "list", "--bogus"])).is_err()
+    }
+
+    // 2. markers --json emits valid JSON decoding back into all 67 MarkerSpecs (and honors panel filter)
+    let all_json: str = render_markers_json(.None)
+    let decoded_markers: Vec<MarkerSpec> = std.json.decode<Vec<MarkerSpec>>(all_json)?
+    assert decoded_markers.len() == 67u64
+    assert decoded_markers[0u64].id == "tc" && decoded_markers[0u64].panel is .Lipids
+    let apob_opt: Option<MarkerSpec> = .None
+    for m in move decoded_markers {
+        if m.id == "apob" { apob_opt = .Some(m) }
+    }
+    let .Some(apob_spec) = apob_opt else { assert false; return }
+    assert apob_spec.panel is .Lipids
+    assert apob_spec.us_unit == "mg/dL" && apob_spec.si_unit == "g/L"
+    assert apob_spec.sanity_min_us == 10.0 && apob_spec.sanity_max_us == 400.0
+    assert apob_spec.aliases.contains("apolipoprotein b")
+
+    let lipids_json: str = render_markers_json(.Some(.Lipids))
+    let decoded_lipids: Vec<MarkerSpec> = std.json.decode<Vec<MarkerSpec>>(lipids_json)?
+    assert decoded_lipids.len() == 7u64
+    for m in decoded_lipids { assert m.panel is .Lipids }
+
+    // 3. profiles list --json emits valid JSON decoding back into VendorProfiles with aliases & unit_rewrites
+    let profs_json: str = render_profiles_json(bundled_profiles().view_of())
+    let decoded_profs: Vec<VendorProfile> = std.json.decode<Vec<VendorProfile>>(profs_json)?
+    assert decoded_profs.len() == 4u64
+    assert decoded_profs[0u64].id == "quest_us" && decoded_profs[1u64].id == "synlab_de"
+    assert decoded_profs[1u64].date_order is .Dmy && decoded_profs[1u64].decimal_style is .Comma
+    assert !decoded_profs[1u64].aliases.is_empty() && !decoded_profs[1u64].unit_rewrites.is_empty()
+
+    // 4. Non-JSON human-readable catalog outputs remain intact
+    assert render_markers_catalog(.None).contains("Canonical Biomarker Registry (67 built-in")
+    assert render_profiles_list(bundled_profiles().view_of()).contains("Available Vendor Profiles (4)")
+}
+
+layer MockPdfTextAcquirer(native_doc: Option<DocumentIr>, vision_doc: Option<DocumentIr>, forbid_vision: bool): PdfTextAcquirer {
+    fn acquire(src: TextSource, _path: str, _raw: [u8], _ocr_langs: str) -> Option<DocumentIr> {
+        match src {
+            .PdfKitNative => native_doc.clone()
+            .MacVisionOcr => {
+                assert !forbid_vision
+                vision_doc.clone()
+            }
+            _ => .None
+        }
+    }
+}
+
+test "corrupted embedded-OCR PDF triggers Vision OCR fallback while clean digital PDF skips Vision OCR" {
+    let profiles: Vec<VendorProfile> = bundled_profiles()
+    let dummy_pdf: Vec<u8> = std.bytes.of_str("%PDF-1.4\n%synthetic-test\n")
+
+    let clean_vision_doc: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-vision-ocr",
+        plain_text: "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nUntersuchung\tErgebnis\tEinheit\tReferenzbereich\nGlukose\t88\tmg/dl\t65 - 99\nKreatinin\t0,95\tmg/dl\t0,70 - 1,20\nFerritin\t110\tng/ml\t30 - 400\nTSH-basal\t1,85\tmIU/l\t0,40 - 4,50\nHDL-Cholesterin\t62\tmg/dl\t>40\nLDL-Cholesterin\t95\tmg/dl\t<100\n",
+        pages: [],
+    }
+
+    // 1. Clean digital-native PDF returns native result directly and MUST NOT invoke Vision OCR
+    let clean_native_doc: DocumentIr = DocumentIr {
+        source_path: "digital.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "Quest Diagnostics\nCollection Date: 03/15/2026\n\nGlucose  92  mg/dL  65-99\nApoB  74  mg/dL  <90\nTSH  1.65  mIU/L  0.40-4.50\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(clean_native_doc), .Some(clean_vision_doc.clone()), true) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("digital.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-pdfkit"
+        assert res.draws[0u64].items.len() == 3u64
+    }
+
+    // 2. Corrupted embedded OCR causing sanity-bounds failure retries Vision OCR and succeeds
+    let sanity_fail_native: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nUntersuchung\tErgebnis\tEinheit\tReferenzbereich\nGlukose\t8800\tmg/dl\t65 - 99\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(sanity_fail_native), .Some(clean_vision_doc.clone()), false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-vision-ocr"
+        assert res.draws[0u64].items.len() == 6u64
+    }
+
+    // 3. Corrupted embedded OCR causing unsupported garbled unit (e.g. micro -> gl/ij) retries Vision OCR
+    let unit_fail_native: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "Lab Report\nCollection Date: 2026-02-14\n\nLeukocytes  4.2  x103/gl  3.5 - 9.8\nHomocysteine  9.1  ijmol/l  <12.0\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(unit_fail_native), .Some(clean_vision_doc.clone()), false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-vision-ocr"
+        assert res.draws[0u64].items.len() == 6u64
+    }
+
+    // 4. Corrupted embedded OCR with suspiciously few parsed markers out of dense rows triggers Vision OCR and picks higher quality
+    let sparse_corrupt_native: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nGlukose  88  mg/dl  65 - 99\nKreat1nin  0,95  m9/d1  0,70 - 1,20\nFerr1tin  110  n9/m1  30 - 400\nT5H-basa1  1,85  m1U/1  0,40 - 4,50\nHD1-Cho1  62  m9/d1  >40\nLD1-Cho1  95  m9/d1  <100\nTr1g1yz  80  m9/d1  <150\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(sparse_corrupt_native.clone()), .Some(clean_vision_doc.clone()), false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-vision-ocr"
+        assert res.draws[0u64].items.len() == 6u64
+    }
+
+    // 5. Corrupted embedded OCR with garbled unknown units on headed table rows or replacement glyph (\u{fffd}) triggers Vision OCR
+    let garbled_units_native: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nUntersuchung\tErgebnis\tEinheit\tReferenzbereich\nGlukose\t88\tmg/dl\t65 - 99\nKreat1nin\t0,95\tm9/d1\t0,70 - 1,20\nFerr1tin\t110\tn9/m1\t30 - 400\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(garbled_units_native), .Some(clean_vision_doc.clone()), false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-vision-ocr"
+        assert res.draws[0u64].items.len() == 6u64
+    }
+
+    let replacement_char_native: DocumentIr = DocumentIr {
+        source_path: "scan.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        plain_text: "SYNLAB Laborbericht\nEntnahmedatum: 14.02.2026\n\nGlukose\t88\tmg/dl\t65 - 99\nKreatinin\t0,95\t\u{fffd}g/dl\n",
+        pages: [],
+    }
+    provide { MockPdfTextAcquirer(.Some(replacement_char_native), .Some(clean_vision_doc.clone()), false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-vision-ocr"
+        assert res.draws[0u64].items.len() == 6u64
+    }
+
+    // 6. Suspect embedded OCR falls back gracefully to embedded result if Vision OCR is unavailable
+    provide { MockPdfTextAcquirer(.Some(sparse_corrupt_native), .None, false) } {
+        let res: IngestResult = ingest_pdf_with_acquirer("scan.pdf", dummy_pdf.view_of(), IngestOptions {}, profiles.view_of())?
+        assert res.extractor_used == "macos-pdfkit"
+        assert res.draws[0u64].items.len() == 1u64
+    }
+}
