@@ -798,3 +798,451 @@ names = ["Müller, Lukas"]
         assert sec.key_passphrase.is_none()
     }
 }
+
+priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if hay.len() < nlen { return false }
+    let limit: u64 = hay.len() - nlen
+    for i in 0u64..(limit + 1u64) {
+        let matched: bool = true
+        for j in 0u64..nlen {
+            if hay[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn assert_valid_zero_meta_pdf(pdf_bytes: [u8]) {
+    assert pdf_bytes.len() > 500u64
+    assert pdf_bytes[0u64] == '%' && pdf_bytes[1u64] == 'P' &&
+        pdf_bytes[2u64] == 'D' && pdf_bytes[3u64] == 'F' && pdf_bytes[4u64] == '-'
+    assert !bytes_contains_ascii(pdf_bytes, "/Author")
+    assert !bytes_contains_ascii(pdf_bytes, "/Title")
+    assert !bytes_contains_ascii(pdf_bytes, "/Creator")
+    assert !bytes_contains_ascii(pdf_bytes, "xmpmeta")
+}
+
+priv fn run_bloodwork_cli(cli_args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    // Build root `bloodwork` binary once into `/tmp` under an atomic mkdir lock so parallel tests
+    // never contend on `blood run` workspace compilation or leave stray binaries in the repo.
+    let ensure_script: str = r#"BIN=/tmp/bw_sanitize_test_bloodwork; LOCK=/tmp/bw_sanitize_test_bloodwork.lock; while ! mkdir "$LOCK" 2>/dev/null; do sleep 0.2; done; trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT; if [ ! -x "$BIN" ] || [ -n "$(find src native package.blood -type f -newer "$BIN" 2>/dev/null)" ]; then blood build -o "$BIN.tmp" >/dev/null && mv "$BIN.tmp" "$BIN"; fi"#
+    let build_cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.in_dir(mut build_cmd, "../..")
+    std.sys.arg(mut build_cmd, "-c")
+    std.sys.arg(mut build_cmd, ensure_script)
+    let build_out: std.sys.Output = std.sys.Process.run_status(build_cmd)?
+    if !(build_out.status is .Code { code } && code == 0u8) {
+        return build_out
+    }
+
+    let cmd: std.sys.Command = std.sys.command("/tmp/bw_sanitize_test_bloodwork")
+    std.sys.in_dir(mut cmd, "../..")
+    for a in cli_args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn synth_quest_fixture_text() -> str {
+    std.text.join([
+        "Quest Diagnostics — Comprehensive Wellness Panel",
+        "Collection Date: 12/30/2026",
+        "",
+        "Apolipoprotein B          68        mg/dL      40 - 90",
+        "Cholesterol, Total        168       mg/dL      125 - 200",
+        "LDL Chol Calc (NIH)       87        mg/dL      <100",
+        "HDL Cholesterol           68        mg/dL      40 - 100",
+        "Triglycerides             66        mg/dL      <150",
+        "Glucose                   96        mg/dL      65 - 99",
+        "Hemoglobin A1c            5.0       %          4.0 - 5.6",
+        "Insulin                   4.4       uIU/mL     2.0 - 19.6",
+        "Creatinine                0.96      mg/dL      0.70 - 1.30",
+        "ALT (SGPT)                18        U/L        0 - 44",
+        "AST (SGOT)                18        U/L        0 - 40",
+        "Ferritin                  98        ng/mL      30 - 400",
+        "TSH                       1.42      uIU/mL     0.45 - 4.50",
+    ], "\n")
+}
+
+test "15. PDF CLI flags, binary stdout guard, --out - streaming, and --out-dir .pdf batch output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let parsed: CliArgs = parse_cli_args([
+            "--format=pdf-scan", "--corrupt-ocr", "--dpi", "150", "--seed", "42", "--out", "out.pdf", "in.txt",
+        ])?
+        assert parsed.format is .PdfScan
+        assert parsed.corrupt_ocr
+        assert parsed.dpi == 150u64
+        assert parsed.out_path is .Some(op) && op == "out.pdf"
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_cli")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let in_txt: str = tmp.join("input.txt")?
+        std.sys.write_text(in_txt, synth_quest_fixture_text())?
+
+        // Reject binary PDF to stdout unless `--out -` is explicitly given
+        let no_out_pdf: Result<(), AppError> = try run_cli(parse_cli_args(["--format=pdf", "--seed", "42", in_txt.clone()])?)
+        assert no_out_pdf.is_err()
+        let no_out_scan: Result<(), AppError> = try run_cli(parse_cli_args(["--format=pdf-scan", "--seed", "42", in_txt.clone()])?)
+        assert no_out_scan.is_err()
+
+        // Reject `--corrupt-ocr` without `--format=pdf-scan`
+        let bad_corrupt: Result<(), AppError> = try run_cli(parse_cli_args([
+            "--format=pdf", "--corrupt-ocr", "--out", tmp.join("x.pdf")?, in_txt.clone(),
+        ])?)
+        assert bad_corrupt.is_err()
+
+        // Reject out-of-range `--dpi`
+        let bad_dpi: Result<(), AppError> = try run_cli(parse_cli_args([
+            "--format=pdf-scan", "--dpi", "40", "--out", tmp.join("x.pdf")?, in_txt.clone(),
+        ])?)
+        assert bad_dpi.is_err()
+
+        if std.os.target() is .MacOs {
+            // Explicit `--out -` streams valid `%PDF-` bytes to stdout
+            std.sys.Stdio.Capture.clear_stdout()
+            run_cli(parse_cli_args(["--format=pdf", "--seed", "42", "--out", "-", in_txt.clone()])?)?
+            let stdout_pdf: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+            assert_valid_zero_meta_pdf(stdout_pdf.view_of())
+
+            // `--out-dir` batch mode writes `.pdf` extension cleanly (`sanitized_01.pdf`)
+            let batch_dir: str = tmp.join("batch_out")?
+            run_cli(parse_cli_args(["--format=pdf", "--seed", "42", "--out-dir", batch_dir.clone(), in_txt.clone()])?)?
+            let batch_pdf_path: str = std.path.join(batch_dir, "sanitized_01.pdf")
+            assert std.sys.Fs.exists(batch_pdf_path)?
+            let batch_bytes: Vec<u8> = std.sys.Fs.read(batch_pdf_path)?
+            assert_valid_zero_meta_pdf(batch_bytes.view_of())
+        }
+    }
+}
+
+@target(os: "macos")
+test "16. --format=pdf digital synthetic PDF: zero metadata, German UTF-8 glyphs, and bloodwork inspect/ingest round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_digital")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_txt: str = tmp.join("synlab_de.txt")?
+        let out_pdf: str = tmp.join("synlab_digital.pdf")?
+        let german_src: str = std.text.join([
+            "SYNLAB MVZ — Übersicht Großes Blutbild (männlich, Größe)",
+            "Patient: Müller, Lukas  Geb.: 14.07.1982  Entnahme: 15.03.2025",
+            "",
+            "Untersuchung           Ergebnis  Einheit    Flag  Referenzbereich",
+            "Glukose                135.0     mg/dl      ▲     70.0 - 99.0",
+            "Homocystein            16.4      µmol/l     ▲     < 12.0",
+            "HDL-Cholesterin        31.0      mg/dl      ▼     40.0 - 90.0",
+            "eGFR (CKD-EPI)         ≥90       ml/min/1.73m2    ≥ 60",
+            "Kreatinin              0,95      mg/dl            0,70 - 1,20",
+        ], "\n")
+        std.sys.write_text(in_txt, german_src)?
+
+        run_cli(parse_cli_args([
+            "--format=pdf", "--mode=preserve-zones", "--seed", "99", "--out", out_pdf.clone(), in_txt,
+        ])?)?
+
+        let pdf_bytes: Vec<u8> = std.sys.Fs.read(out_pdf)?
+        assert_valid_zero_meta_pdf(pdf_bytes.view_of())
+
+        // Round-trip through `bloodwork inspect`
+        let insp: std.sys.Output = run_bloodwork_cli(["inspect", out_pdf.clone()])?
+        assert insp.status is .Code { code } && code == 0u8
+        let insp_doc: DocumentIr = std.json.decode<DocumentIr>(insp.stdout.trim())?
+        assert insp_doc.extractor == "macos-pdfkit"
+        assert insp_doc.pages.len() == 1u64
+        assert insp_doc.plain_text.contains("µmol/l")
+        assert insp_doc.plain_text.contains("≥90")
+        assert insp_doc.plain_text.contains("▲")
+        assert insp_doc.plain_text.contains("▼")
+        assert insp_doc.plain_text.contains("Übersicht")
+        assert insp_doc.plain_text.contains("Mustermann")
+        assert insp_doc.plain_text.contains("01.01.1970")
+        assert !insp_doc.plain_text.contains("Müller")
+        assert !insp_doc.plain_text.contains("14.07.1982")
+
+        // Round-trip through `bloodwork ingest --dry-run`
+        let ing: std.sys.Output = run_bloodwork_cli(["ingest", out_pdf, "--dry-run"])?
+        assert ing.status is .Code { code } && code == 0u8
+        assert ing.stdout.contains("extractor: macos-pdfkit")
+        assert ing.stdout.contains("Lab: SYNLAB")
+        assert ing.stdout.contains("homocysteine")
+        assert ing.stdout.contains("glucose")
+        assert ing.stdout.contains("egfr")
+        assert ing.stdout.contains("creatinine")
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "17. --format=pdf-scan raster JPEG PDF (/DCTDecode, zero metadata) triggers Vision OCR in bloodwork inspect & ingest" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_scan")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_txt: str = tmp.join("quest.txt")?
+        let out_pdf: str = tmp.join("quest_scan.pdf")?
+        std.sys.write_text(in_txt, synth_quest_fixture_text())?
+
+        run_cli(parse_cli_args([
+            "--format=pdf-scan", "--seed", "42", "--out", out_pdf.clone(), in_txt,
+        ])?)?
+
+        let pdf_bytes: Vec<u8> = std.sys.Fs.read(out_pdf)?
+        assert_valid_zero_meta_pdf(pdf_bytes.view_of())
+        assert bytes_contains_ascii(pdf_bytes.view_of(), "/DCTDecode")
+
+        // `bloodwork inspect` triggers Apple Vision OCR (`macos-vision-ocr`) since there is zero text layer
+        let insp: std.sys.Output = run_bloodwork_cli(["inspect", out_pdf.clone()])?
+        assert insp.status is .Code { code } && code == 0u8
+        let insp_doc: DocumentIr = std.json.decode<DocumentIr>(insp.stdout.trim())?
+        assert insp_doc.extractor == "macos-vision-ocr"
+        assert insp_doc.pages.len() == 1u64
+
+        // `bloodwork ingest --dry-run` parses the raster scan via Vision OCR end-to-end
+        let ing: std.sys.Output = run_bloodwork_cli(["ingest", out_pdf, "--dry-run"])?
+        assert ing.status is .Code { code } && code == 0u8
+        assert ing.stdout.contains("extractor: macos-vision-ocr")
+        assert ing.stdout.contains("Quest Diagnostics")
+        assert ing.stdout.contains("apob")
+        assert ing.stdout.contains("glucose")
+        assert ing.stdout.contains("creatinine")
+        assert ing.stdout.contains("tsh")
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "18. --format=pdf-scan --corrupt-ocr embeds /DCTDecode + invisible corrupted text layer and triggers Vision OCR fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_corrupt")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_txt: str = tmp.join("quest.txt")?
+        let out_pdf: str = tmp.join("quest_corrupt.pdf")?
+        std.sys.write_text(in_txt, synth_quest_fixture_text())?
+
+        run_cli(parse_cli_args([
+            "--format=pdf-scan", "--corrupt-ocr", "--seed", "42", "--out", out_pdf.clone(), in_txt,
+        ])?)?
+
+        let pdf_bytes: Vec<u8> = std.sys.Fs.read(out_pdf)?
+        assert_valid_zero_meta_pdf(pdf_bytes.view_of())
+        assert bytes_contains_ascii(pdf_bytes.view_of(), "/DCTDecode")
+
+        // `bloodwork inspect` reads the invisible corrupted embedded OCR text layer via PDFKit
+        let insp: std.sys.Output = run_bloodwork_cli(["inspect", out_pdf.clone()])?
+        assert insp.status is .Code { code } && code == 0u8
+        let insp_doc: DocumentIr = std.json.decode<DocumentIr>(insp.stdout.trim())?
+        assert insp_doc.extractor == "macos-pdfkit"
+        assert insp_doc.plain_text.contains("rng/d1")
+        assert insp_doc.plain_text.contains("G1uc0se")
+        assert insp_doc.plain_text.contains("Hernoglobin AIc")
+
+        // `bloodwork ingest --dry-run` detects the corrupted OCR layer and automatically falls back to Vision OCR!
+        let ing: std.sys.Output = run_bloodwork_cli(["ingest", out_pdf, "--dry-run"])?
+        assert ing.status is .Code { code } && code == 0u8
+        assert ing.stdout.contains("extractor: macos-vision-ocr")
+        assert ing.stdout.contains("Quest Diagnostics")
+        assert ing.stdout.contains("glucose")
+        assert ing.stdout.contains("creatinine")
+    }
+}
+
+@target(os: "macos")
+test "19. fail-closed audit rejects output BEFORE creating any digital or scan PDF file on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_audit_gate")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_txt: str = tmp.join("quest.txt")?
+        std.sys.write_text(in_txt, synth_quest_fixture_text())?
+
+        let reject_script: str = tmp.join("reject_audit.sh")?
+        std.sys.write_text(
+            reject_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"pass\":false,\"findings\":[{\"kind\":\"person\",\"quote\":\"SECRET_LEAK_XYZ\",\"reason\":\"residual name in header\"}]}'\n",
+        )?
+
+        let digital_out: str = tmp.join("must_not_exist_digital.pdf")?
+        let digital_res: Result<(), AppError> = try run_cli(parse_cli_args([
+            "--format=pdf",
+            "--seed", "42",
+            "--audit-cmd", "/bin/sh $reject_script",
+            "--out", digital_out.clone(),
+            in_txt.clone(),
+        ])?)
+        assert digital_res.is_err()
+        if digital_res is .Err(err) {
+            assert err.message.contains("[person] residual name in header")
+            assert !err.message.contains("SECRET_LEAK_XYZ")
+        }
+        assert !(std.sys.Fs.exists(digital_out)?)
+
+        let scan_out: str = tmp.join("must_not_exist_scan.pdf")?
+        let scan_res: Result<(), AppError> = try run_cli(parse_cli_args([
+            "--format=pdf-scan",
+            "--seed", "42",
+            "--audit-cmd", "/bin/sh $reject_script",
+            "--out", scan_out.clone(),
+            in_txt,
+        ])?)
+        assert scan_res.is_err()
+        assert !(std.sys.Fs.exists(scan_out)?)
+    }
+}
+
+priv fn synth_german_hormone_docir() -> DocumentIr {
+    let blocks: Vec<TextBlock> = [
+        TextBlock { x: 0.06, y: 0.06, w: 0.30, h: 0.014, text: "SYNLAB MVZ Endokrinologie" },
+        TextBlock { x: 0.06, y: 0.09, w: 0.32, h: 0.013, text: "Patient: Muster, Max" },
+        TextBlock { x: 0.42, y: 0.09, w: 0.22, h: 0.013, text: "Geb.: 14.07.1982" },
+        TextBlock { x: 0.68, y: 0.09, w: 0.24, h: 0.013, text: "Entnahme: 15.03.2025" },
+        TextBlock { x: 0.06, y: 0.14, w: 0.24, h: 0.012, text: "Untersuchung" },
+        TextBlock { x: 0.36, y: 0.14, w: 0.10, h: 0.012, text: "Ergebnis" },
+        TextBlock { x: 0.50, y: 0.14, w: 0.10, h: 0.012, text: "Einheit" },
+        TextBlock { x: 0.65, y: 0.14, w: 0.22, h: 0.012, text: "Referenzbereich" },
+        // Tight proportional widths (`w: 0.012..0.04`) matching real German PDFs
+        TextBlock { x: 0.06, y: 0.18, w: 0.22, h: 0.010, text: "Testosteron gesamt" },
+        TextBlock { x: 0.36, y: 0.18, w: 0.04, h: 0.010, text: "18.5" },
+        TextBlock { x: 0.50, y: 0.18, w: 0.045, h: 0.010, text: "nmol/l" },
+        TextBlock { x: 0.65, y: 0.18, w: 0.14, h: 0.010, text: "8.6 - 29.0" },
+        TextBlock { x: 0.06, y: 0.21, w: 0.22, h: 0.010, text: "Freies Testosteron" },
+        TextBlock { x: 0.36, y: 0.21, w: 0.045, h: 0.010, text: "380.0" },
+        TextBlock { x: 0.50, y: 0.21, w: 0.045, h: 0.010, text: "pmol/l" },
+        TextBlock { x: 0.65, y: 0.21, w: 0.16, h: 0.010, text: "170.0 - 700.0" },
+        TextBlock { x: 0.06, y: 0.24, w: 0.12, h: 0.010, text: "SHBG" },
+        TextBlock { x: 0.36, y: 0.24, w: 0.04, h: 0.010, text: "36.4" },
+        TextBlock { x: 0.50, y: 0.24, w: 0.045, h: 0.010, text: "nmol/l" },
+        TextBlock { x: 0.65, y: 0.24, w: 0.14, h: 0.010, text: "18.3 - 54.1" },
+        TextBlock { x: 0.06, y: 0.27, w: 0.06, h: 0.010, text: "LH" },
+        TextBlock { x: 0.36, y: 0.27, w: 0.012, h: 0.010, text: "5" },
+        TextBlock { x: 0.50, y: 0.27, w: 0.030, h: 0.010, text: "iU/l" },
+        TextBlock { x: 0.65, y: 0.27, w: 0.12, h: 0.010, text: "1.7 - 8.6" },
+        TextBlock { x: 0.06, y: 0.30, w: 0.14, h: 0.010, text: "Albumin" },
+        TextBlock { x: 0.36, y: 0.30, w: 0.03, h: 0.010, text: "4.6" },
+        TextBlock { x: 0.50, y: 0.30, w: 0.032, h: 0.010, text: "g/dl" },
+        TextBlock { x: 0.65, y: 0.30, w: 0.12, h: 0.010, text: "3.5 - 5.2" },
+        TextBlock { x: 0.06, y: 0.33, w: 0.10, h: 0.010, text: "MCV" },
+        TextBlock { x: 0.36, y: 0.33, w: 0.04, h: 0.010, text: "88.4" },
+        TextBlock { x: 0.50, y: 0.33, w: 0.014, h: 0.010, text: "fl" },
+        TextBlock { x: 0.65, y: 0.33, w: 0.14, h: 0.010, text: "80.0 - 96.0" },
+        TextBlock { x: 0.06, y: 0.36, w: 0.20, h: 0.010, text: "HDL-Cholesterin" },
+        TextBlock { x: 0.36, y: 0.36, w: 0.025, h: 0.010, text: "58" },
+        TextBlock { x: 0.50, y: 0.36, w: 0.042, h: 0.010, text: "mg/dl" },
+        TextBlock { x: 0.65, y: 0.36, w: 0.012, h: 0.010, text: ">" },
+        TextBlock { x: 0.68, y: 0.36, w: 0.025, h: 0.010, text: "40" },
+        TextBlock { x: 0.06, y: 0.39, w: 0.14, h: 0.010, text: "Natrium" },
+        TextBlock { x: 0.36, y: 0.39, w: 0.032, h: 0.010, text: "140" },
+        TextBlock { x: 0.50, y: 0.39, w: 0.048, h: 0.010, text: "mmol/l" },
+        TextBlock { x: 0.65, y: 0.39, w: 0.12, h: 0.010, text: "136 - 145" },
+        TextBlock { x: 0.06, y: 0.42, w: 0.10, h: 0.010, text: "ALT" },
+        TextBlock { x: 0.36, y: 0.42, w: 0.025, h: 0.010, text: "24" },
+        TextBlock { x: 0.50, y: 0.42, w: 0.024, h: 0.010, text: "U/l" },
+        TextBlock { x: 0.65, y: 0.42, w: 0.12, h: 0.010, text: "10 - 50" },
+    ]
+    let doc: DocumentIr = DocumentIr {
+        source_path: "/private/german_hormone_panel.pdf",
+        media_type: "application/pdf",
+        extractor: "macos-pdfkit",
+        pages: [
+            DocPage {
+                page_num: 1u64,
+                width: 595.28,
+                height: 841.89,
+                blocks,
+            },
+        ],
+    }
+    doc.plain_text = reconstruct_docir_plain_text(doc)
+    doc
+}
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "20. --format=pdf-scan preserves German lowercase-l units (nmol/l, pmol/l, mg/dl, fl) and tiny tokens under Vision OCR" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_de_scan")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_json: str = tmp.join("de_hormone.docir.json")?
+        let out_pdf: str = tmp.join("de_hormone_scan.pdf")?
+        std.sys.write_text(in_json, std.json.encode(synth_german_hormone_docir()))?
+
+        run_cli(parse_cli_args([
+            "--format=pdf-scan", "--mode=preserve-zones", "--seed", "42", "--out", out_pdf.clone(), in_json,
+        ])?)?
+
+        let pdf_bytes: Vec<u8> = std.sys.Fs.read(out_pdf)?
+        assert_valid_zero_meta_pdf(pdf_bytes.view_of())
+        assert bytes_contains_ascii(pdf_bytes.view_of(), "/DCTDecode")
+
+        let insp: std.sys.Output = run_bloodwork_cli(["inspect", out_pdf.clone()])?
+        assert insp.status is .Code { code } && code == 0u8
+        let insp_doc: DocumentIr = std.json.decode<DocumentIr>(insp.stdout.trim())?
+        assert insp_doc.extractor == "macos-vision-ocr"
+        assert !insp_doc.plain_text.contains("pmo1/l")
+        assert !insp_doc.plain_text.contains("nmo1/l")
+        assert !insp_doc.plain_text.contains("mmo1/l")
+
+        let ing: std.sys.Output = run_bloodwork_cli(["ingest", out_pdf, "--dry-run"])?
+        assert ing.status is .Code { code } && code == 0u8
+        assert ing.stdout.contains("extractor: macos-vision-ocr")
+        assert ing.stdout.contains("testosterone")
+        assert ing.stdout.contains("free_testosterone")
+        assert ing.stdout.contains("shbg")
+        assert ing.stdout.contains("lh")
+        assert ing.stdout.contains("albumin")
+        assert ing.stdout.contains("mcv")
+        assert ing.stdout.contains("hdl")
+        assert ing.stdout.contains("sodium")
+        assert ing.stdout.contains("alt")
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "21. --format=pdf-scan --corrupt-ocr on German hormone panel triggers .PdfKitNative -> .MacVisionOcr fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.Stdio.Capture, MacPdfSynth } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanitize_pdf_de_corrupt")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let in_json: str = tmp.join("de_hormone.docir.json")?
+        let out_pdf: str = tmp.join("de_hormone_corrupt.pdf")?
+        std.sys.write_text(in_json, std.json.encode(synth_german_hormone_docir()))?
+
+        run_cli(parse_cli_args([
+            "--format=pdf-scan", "--corrupt-ocr", "--mode=preserve-zones", "--seed", "42", "--out", out_pdf.clone(), in_json,
+        ])?)?
+
+        let pdf_bytes: Vec<u8> = std.sys.Fs.read(out_pdf)?
+        assert_valid_zero_meta_pdf(pdf_bytes.view_of())
+        assert bytes_contains_ascii(pdf_bytes.view_of(), "/DCTDecode")
+
+        // PDFKit reads the invisible corrupted German hormone OCR layer
+        let insp: std.sys.Output = run_bloodwork_cli(["inspect", out_pdf.clone()])?
+        assert insp.status is .Code { code } && code == 0u8
+        let insp_doc: DocumentIr = std.json.decode<DocumentIr>(insp.stdout.trim())?
+        assert insp_doc.extractor == "macos-pdfkit"
+        assert insp_doc.plain_text.contains("Test0ster0n")
+        assert insp_doc.plain_text.contains("A1burnin")
+        assert insp_doc.plain_text.contains("5HBG")
+        assert insp_doc.plain_text.contains("nrno1/1")
+        assert insp_doc.plain_text.contains("prno1/1")
+        assert insp_doc.plain_text.contains("iU/!")
+        assert insp_doc.plain_text.contains("g/d!")
+
+        // `bloodwork ingest --dry-run` rejects the corrupted PDFKit layer and falls back to Vision OCR!
+        let ing: std.sys.Output = run_bloodwork_cli(["ingest", out_pdf, "--dry-run"])?
+        assert ing.status is .Code { code } && code == 0u8
+        assert ing.stdout.contains("extractor: macos-vision-ocr")
+        assert ing.stdout.contains("testosterone")
+        assert ing.stdout.contains("free_testosterone")
+        assert ing.stdout.contains("shbg")
+        assert ing.stdout.contains("lh")
+        assert ing.stdout.contains("albumin")
+        assert ing.stdout.contains("mcv")
+        assert ing.stdout.contains("hdl")
+    }
+}

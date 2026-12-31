@@ -7,6 +7,8 @@ pub enum CliFormat {
     Auto
     DocIr
     Text
+    Pdf
+    PdfScan
 }
 
 @derive(Copy, Eq, Show)
@@ -19,6 +21,7 @@ pub enum CliMode {
 @derive(Eq)
 pub struct CliArgs {
     pub inputs: Vec<str> = []
+    pub out_path: Option<str> = .None
     pub out_dir: Option<str> = .None
     pub secrets_path: Option<str> = .None
     pub catalog_markers_path: Option<str> = .None
@@ -26,6 +29,8 @@ pub struct CliArgs {
     pub mode: CliMode = .ParserDebug
     pub seed: Option<u64> = .None
     pub format: CliFormat = .Auto
+    pub corrupt_ocr: bool = false
+    pub dpi: u64 = 300u64
     pub audit_name: Option<str> = .None
     pub audit_config_path: Option<str> = .None
     pub audit_cmd: Option<str> = .None
@@ -39,13 +44,16 @@ priv fn usage_text() -> str {
     s.push("  sanitize [OPTIONS] [INPUT...]\n\n")
     s.push("OPTIONS:\n")
     s.push("  --input <PATH|->             Input file or '-' for stdin (repeatable for multi-file batches)\n")
+    s.push("  --out <PATH|->               Write single output file to PATH (use '-' for explicit stdout)\n")
     s.push("  --out-dir <DIR>              Write sanitized batch files to DIR (scrubbed filenames)\n")
     s.push("  --secrets <TOML>             Personal PII blocklist TOML (gitignored; zeroized in memory)\n")
     s.push("  --catalog-markers <JSON>     Live catalog JSON from `bloodwork markers --json`\n")
     s.push("  --catalog-profiles <JSON>    Live catalog JSON from `bloodwork profiles list --json`\n")
     s.push("  --mode=parser-debug|preserve-zones|redact-only   Perturbation mode (default: parser-debug)\n")
     s.push("  --seed <U64>                 Deterministic seed (default: OS CSPRNG)\n")
-    s.push("  --format=auto|docir|text     Input/output format (default: auto)\n")
+    s.push("  --format=auto|docir|text|pdf|pdf-scan   Output format (default: auto)\n")
+    s.push("  --corrupt-ocr                With --format=pdf-scan: embed invisible corrupted OCR layer\n")
+    s.push("  --dpi <N>                    Raster DPI for --format=pdf-scan (default: 300, range: 72..600)\n")
     s.push("  --audit <NAME>               Run allowlisted local ML auditor from ~/.config/bloodwork/audit.json\n")
     s.push("  --audit-config <JSON>        Explicit audit allowlist JSON path\n")
     s.push("  --audit-cmd <CMD>            Explicit local ML auditor command (fail-closed stdio JSON)\n")
@@ -68,7 +76,9 @@ priv fn parse_format(raw: str) -> CliFormat fails { AppError } {
         "auto" => .Auto
         "docir" | "docir-json" | "json" => .DocIr
         "text" | "txt" => .Text
-        _ => fail AppError { message: "invalid --format '$raw' (expected auto, docir, or text)" }
+        "pdf" | "pdf-digital" => .Pdf
+        "pdf-scan" | "pdf_scan" | "scan" => .PdfScan
+        _ => fail AppError { message: "invalid --format '$raw' (expected auto, docir, text, pdf, or pdf-scan)" }
     }
 }
 
@@ -90,12 +100,36 @@ pub fn parse_cli_args(raw_args: Vec<str>) -> CliArgs fails { AppError } {
         } else if a.starts_with("--input=") {
             args.inputs.push(a[8u64..a.len()].clone())
             i += 1u64
+        } else if a == "--out" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --out" } }
+            args.out_path = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--out=") {
+            args.out_path = .Some(a[6u64..a.len()].clone())
+            i += 1u64
         } else if a == "--out-dir" || a == "-o" {
             if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --out-dir" } }
             args.out_dir = .Some(raw_args[i + 1u64].clone())
             i += 2u64
         } else if a.starts_with("--out-dir=") {
             args.out_dir = .Some(a[10u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--corrupt-ocr" {
+            args.corrupt_ocr = true
+            i += 1u64
+        } else if a == "--dpi" {
+            if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --dpi" } }
+            let dv: u64 = try { std.num.parse_u64(raw_args[i + 1u64].trim())? } catch {
+                _ => fail AppError { message: "invalid --dpi '${raw_args[i + 1u64]}' (expected integer 72..600)" }
+            }
+            args.dpi = dv
+            i += 2u64
+        } else if a.starts_with("--dpi=") {
+            let draw: str = a[6u64..a.len()].trim()
+            let dv: u64 = try { std.num.parse_u64(draw)? } catch {
+                _ => fail AppError { message: "invalid --dpi '$draw' (expected integer 72..600)" }
+            }
+            args.dpi = dv
             i += 1u64
         } else if a == "--secrets" {
             if i + 1u64 >= raw_args.len() { fail AppError { message: "missing value for --secrets" } }
@@ -225,14 +259,44 @@ priv fn mode_label(m: CliMode) -> str {
     }
 }
 
+priv fn is_pdf_output_format(fmt: CliFormat) -> bool {
+    match fmt {
+        .Pdf | .PdfScan => true
+        _ => false
+    }
+}
+
+priv fn resolve_pdf_synth_options(args: CliArgs) -> PdfSynthOptions {
+    let mode: PdfSynthMode = match args.format {
+        .PdfScan => if args.corrupt_ocr { .ScanCorruptOcr } else { .Scan }
+        _ => .Digital
+    }
+    PdfSynthOptions { mode, dpi: args.dpi }
+}
+
 /// Runs the full batch sanitization pipeline (single consistent `Δdays` across all inputs).
-pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { AppError } {
+pub fn run_cli(args: CliArgs) needs { MacPdfSynth, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { AppError } {
     if args.show_help {
         let help_bytes: Vec<u8> = std.bytes.of_str(usage_text())
         try { std.sys.Stdio.write_out(help_bytes.view_of())? } catch {
             e => fail AppError { message: "failed writing help to stdout: ${std.text.show(e)}" }
         }
         return
+    }
+
+    if args.out_path.is_some() && args.out_dir.is_some() {
+        fail AppError { message: "cannot specify both --out and --out-dir" }
+    }
+    if args.corrupt_ocr && !(args.format is .PdfScan) {
+        fail AppError { message: "--corrupt-ocr requires --format=pdf-scan" }
+    }
+    if args.dpi < 72u64 || args.dpi > 600u64 {
+        fail AppError { message: "invalid --dpi ${args.dpi} (expected 72..600)" }
+    }
+    if is_pdf_output_format(args.format) && args.out_path.is_none() && args.out_dir.is_none() {
+        fail AppError {
+            message: "--format=pdf and --format=pdf-scan emit binary PDFs and require --out <PATH> (or --out - for stdout) or --out-dir <DIR>",
+        }
     }
 
     // 1. Build ClinicalCatalog (built-in fallback + optional live JSON catalogs)
@@ -306,8 +370,13 @@ pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
             }
         }
 
-        let eff_fmt: CliFormat = match args.format {
-            .Auto => if is_docir_json_text(raw_content) { .DocIr } else { .Text }
+        let input_is_docir: bool = match args.format {
+            .DocIr => true
+            .Text => false
+            .Auto | .Pdf | .PdfScan => is_docir_json_text(raw_content)
+        }
+        let out_fmt: CliFormat = match args.format {
+            .Auto => if input_is_docir { .DocIr } else { .Text }
             other => other
         }
 
@@ -318,16 +387,13 @@ pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
             scrub_unshifted_dates: true,
         }
 
-        let (classified, r_stats): (ClassifiedDocument, RedactStats) = match eff_fmt {
-            .DocIr => {
-                let doc: DocumentIr = try { std.json.decode<DocumentIr>(raw_content.trim())? } catch {
-                    e => fail AppError { message: "failed decoding DocumentIr JSON from '$in_path': ${std.text.show(e)}" }
-                }
-                redact_document(doc, secrets, cat, r_opts)?
+        let (classified, r_stats): (ClassifiedDocument, RedactStats) = if input_is_docir {
+            let doc: DocumentIr = try { std.json.decode<DocumentIr>(raw_content.trim())? } catch {
+                e => fail AppError { message: "failed decoding DocumentIr JSON from '$in_path': ${std.text.show(e)}" }
             }
-            .Text | .Auto => {
-                redact_raw_text(in_path, raw_content, secrets, cat, r_opts)?
-            }
+            redact_document(doc, secrets, cat, r_opts)?
+        } else {
+            redact_raw_text(in_path, raw_content, secrets, cat, r_opts)?
         }
 
         let p_stats: PerturbStats = PerturbStats {}
@@ -356,7 +422,7 @@ pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         }
         p_stats.date_shift_days = batch_delta_days ?? 0i64
 
-        // Fail-closed local ML audit gate BEFORE writing any output!
+        // Fail-closed local ML audit gate BEFORE writing any output (text, JSON, or PDF)!
         if auditor_opt is .Some(entry) {
             let req: AuditRequest = AuditRequest {
                 text: classified.doc.plain_text.clone(),
@@ -367,25 +433,48 @@ pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
             for w in audit_warns { std.sys.Stdio.eprintln(w) }
         }
 
-        let rendered_out: str = match eff_fmt {
-            .DocIr => {
-                let raw_json: str = std.json.encode(classified.doc)
-                (try std.json.format_pretty(raw_json)).ok() ?? raw_json
-            }
-            .Text | .Auto => classified.doc.plain_text.clone()
-        }
-
-        if args.out_dir is .Some(odir) {
-            let num_s: str = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
-            let ext: str = match eff_fmt { .DocIr => "docir.json", _ => "txt" }
-            let out_path: str = std.path.join(odir, "sanitized_$num_s.$ext")
-            try { std.sys.write_text(out_path, rendered_out)? } catch {
-                e => fail AppError { message: "failed writing '$out_path': ${std.text.show(e)}" }
+        if is_pdf_output_format(out_fmt) {
+            let synth_doc: DocumentIr = prepare_docir_for_pdf(classified)
+            let synth_opts: PdfSynthOptions = resolve_pdf_synth_options(args)
+            if args.out_dir is .Some(odir) {
+                let num_s: str = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
+                let pdf_out: str = std.path.join(odir, "sanitized_$num_s.pdf")
+                synthesize_pdf_file(synth_doc, pdf_out, synth_opts)?
+            } else if args.out_path is .Some(op) {
+                if op == "-" {
+                    let pdf_bytes: Vec<u8> = synthesize_pdf_bytes(synth_doc, synth_opts)?
+                    try { std.sys.Stdio.write_out(pdf_bytes.view_of())? } catch {
+                        e => fail AppError { message: "failed writing PDF bytes to stdout: ${std.text.show(e)}" }
+                    }
+                } else {
+                    synthesize_pdf_file(synth_doc, op, synth_opts)?
+                }
             }
         } else {
-            let out_bytes: Vec<u8> = std.bytes.of_str(rendered_out)
-            try { std.sys.Stdio.write_out(out_bytes.view_of())? } catch {
-                e => fail AppError { message: "failed writing output to stdout: ${std.text.show(e)}" }
+            let rendered_out: str = match out_fmt {
+                .DocIr => {
+                    let raw_json: str = std.json.encode(classified.doc)
+                    (try std.json.format_pretty(raw_json)).ok() ?? raw_json
+                }
+                _ => classified.doc.plain_text.clone()
+            }
+
+            if args.out_dir is .Some(odir) {
+                let num_s: str = if idx + 1u64 < 10u64 { "0${idx + 1u64}" } else { "${idx + 1u64}" }
+                let ext: str = match out_fmt { .DocIr => "docir.json", _ => "txt" }
+                let out_path: str = std.path.join(odir, "sanitized_$num_s.$ext")
+                try { std.sys.write_text(out_path, rendered_out)? } catch {
+                    e => fail AppError { message: "failed writing '$out_path': ${std.text.show(e)}" }
+                }
+            } else if args.out_path is .Some(op) && op != "-" {
+                try { std.sys.write_text(op, rendered_out)? } catch {
+                    e => fail AppError { message: "failed writing '$op': ${std.text.show(e)}" }
+                }
+            } else {
+                let out_bytes: Vec<u8> = std.bytes.of_str(rendered_out)
+                try { std.sys.Stdio.write_out(out_bytes.view_of())? } catch {
+                    e => fail AppError { message: "failed writing output to stdout: ${std.text.show(e)}" }
+                }
             }
         }
 
@@ -401,7 +490,7 @@ pub fn run_cli(args: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, MacPdfSynth } {
         let raw: Vec<str> = std.os.args()
         let res: Result<(), AppError> = try {
             let parsed: CliArgs = parse_cli_args(raw)?

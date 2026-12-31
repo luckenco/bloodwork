@@ -8,6 +8,14 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Random]
+    ffi: Ffi {
+        symbols: ["bw_synth_*"]
+        macos: Link {
+            c_sources: ["native/pdf_synth_mac.m"]
+            c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["CoreGraphics", "CoreText", "Foundation", "ImageIO", "UniformTypeIdentifiers"]
+        }
+    }
     deps: [
         Dep { name: "regex", source: .Blood }
         Dep { name: "toml", source: .Blood }

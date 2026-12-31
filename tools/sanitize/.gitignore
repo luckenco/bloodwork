@@ -1,4 +1,5 @@
 # Never commit real personal PII blocklists or local build outputs
+sanitize
 sanitize.toml
 *.local.toml
 target/
